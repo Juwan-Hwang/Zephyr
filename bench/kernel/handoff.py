@@ -8,9 +8,8 @@ import threading
 import time
 
 from baseline import clock, confirmed, coverage, handoff, tick
-from idle_tree import executable_digest, identity, sample, tree
+from idle_tree import executable_digest, identity, listener, sample, tree
 from loopback import TIMEOUT, receiver, request, tunnel
-from traffic import listener
 
 ACK_LIMIT = 10
 APPLY_OBSERVATION = 45

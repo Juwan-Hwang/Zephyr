@@ -7,9 +7,8 @@ import subprocess
 import time
 
 from baseline import cold_start
-from idle_tree import executable_digest, identity, sample, tree
+from idle_tree import executable_digest, identity, listener, sample, tree
 from loopback import HOST, receiver
-from traffic import listener
 
 
 def measure(command, proxy, node, scenario):

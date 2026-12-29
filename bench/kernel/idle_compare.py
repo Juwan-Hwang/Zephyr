@@ -7,6 +7,7 @@ import re
 from typing import NamedTuple
 
 from idle_tree import summarize
+from paired import evidence
 
 
 class Window(NamedTuple):
@@ -20,9 +21,9 @@ class Window(NamedTuple):
 def read_window(path):
     with path.open('rb') as stream:
         header = json.loads(stream.readline())
-        if (not isinstance(header, dict) or header.keys() != {'scenario', 'session', 'build', 'hz'}
+        if (not isinstance(header, dict) or header.keys() != {'scenario', 'session', 'build', 'kernel', 'hz'}
                 or not all(isinstance(header[k], str) and re.fullmatch('[0-9a-f]{64}', header[k])
-                           for k in ('scenario', 'session', 'build'))):
+                           for k in ('scenario', 'session', 'build', 'kernel'))):
             raise ValueError('missing identity')
         rows = [json.loads(stream.readline()) for _ in range(301)]
         summary = summarize(rows, header['hz'])
@@ -36,11 +37,7 @@ def read_window(path):
 
 def compare(paths):
     first, second, third, fourth = windows = [read_window(path) for path in paths]
-    if (first.header != third.header or second.header != fourth.header
-            or any(first.header[k] != second.header[k] for k in ('scenario', 'session', 'hz'))
-            or first.header['build'] == second.header['build']
-            or any(a.end >= b.start for a, b in zip(windows, windows[1:]))):
-        raise ValueError('unmatched measurements')
+    identity = evidence([w.header for w in windows], [(w.start, w.end) for w in windows])
     batches = []
     for baseline, candidate in ((first, second), (third, fourth)):
         pss = baseline.summary['pss_kib']['p95']
@@ -55,8 +52,7 @@ def compare(paths):
                         'pss_delta_kib': delta, 'pss_delta_pct': delta * 100 / pss,
                         'cpu_delta_points': float(cpu), 'exceeded': exceeded})
     failed = sum(bool(batch['exceeded']) for batch in batches)
-    return {'scenario': first.header['scenario'], 'baseline_build': first.header['build'],
-            'candidate_build': second.header['build'], 'batches': batches,
+    return {**identity, 'batches': batches,
             'idle_only': ('within_limits', 'retest', 'blocked')[failed]}
 
 

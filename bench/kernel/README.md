@@ -20,11 +20,11 @@ Linux CI 先下载并核对固定构建，设置 `ZEPHYR_RELEASE_DIR`，再以�
 
 ### 连续两批空闲预算
 
-在专用 Linux 性能机同一次开机内，依次独立运行上次通过的 Zephyr、候选、基线、候选，每次退出后再启动下一个。四次均用同一份非空场景清单，记录硬件、系统、内核构建、网络模式、节点样本摘要、缓存、日志和窗口状态。不要写入订阅内容或凭据。采样器只记录清单和根进程可执行文件的 SHA-256、会话摘要及计时频率。外部服务或不完整的进程树不能用作对照。
+在专用 Linux 性能机同一次开机内，依次独立运行上次通过的 Zephyr、候选、基线、候选，每次退出后再启动下一个。四次均用同一份非空场景清单，记录硬件、系统、内核构建、网络模式、节点样本摘要、缓存、日志和窗口状态。不要写入订阅内容或凭据。传入与热负载相同的回环入口 `PROXY`，采样前后核对进程树内监听者与套接字，记录清单、根进程和监听者可执行文件的 SHA-256、会话摘要及计时频率。外部服务或不完整的进程树不能用作对照。
 
 ```sh
 # 每次启动后分别令 NAME 为 base1、new1、base2、new2
-python3 -B bench/kernel/idle_tree.py "$PID" --scenario "$SCENARIO" > "$LOG_DIR/$NAME.jsonl"
+python3 -B bench/kernel/idle_tree.py "$PID" --proxy "$PROXY" --scenario "$SCENARIO" > "$LOG_DIR/$NAME.jsonl"
 python3 -B bench/kernel/idle_compare.py "$LOG_DIR"/{base1,new1,base2,new2}.jsonl
 ```
 
@@ -53,6 +53,16 @@ python3 -B bench/kernel/cold.py --proxy "$PROXY" --node "$NODE" --scenario "$SCE
 从创建进程前的 `start_ns` 至收到第一个正确出口完整应答的 `first_ns`，限时 10 秒，记录尝试次数。首次成功后核对新进程树、入口所属进程及构建摘要，拒绝旧监听、意外直连和错误路由。`usage` 是首答后单次采样，不是启动峰值。每轮新进程，页缓存可能已热。默认 30 轮；不足退出 2，失败记录轮次和错误类别并退出 1。无法直接启动或核对归属的 GUI 不纳入对照。
 
 在同一次开机内按基线、候选、基线、候选顺序测量，用 `python3 -B bench/kernel/cold_compare.py "$LOG_DIR"/{base1,new1,base2,new2}-cold.jsonl` 复算。四个窗口不重叠，各至少 30 轮、轮数相同、场景与内核一致。按每轮首答耗时的最近秩计算 p50 和 p95，另列首答后进程树采样的 CPU 时间总和和最大 RSS、PSS。两批 p95 增幅均 ≤5% 退出 0，均超限退出 1，一批超限或记录无效（包括启动失败）退出 2。该项不覆盖交接或故障恢复。
+
+## Linux 单核合并复算
+
+在独占性能机上先完成第一批空闲、热负载和冷启动的基线与候选，再重复一整批。每项均用上述命令，`NAME` 依次取 `base1`、`new1`、`base2`、`new2`，保留全部 12 份原始记录。各窗口不得并行。传入采样使用的两个 GUI 可执行文件、同一个监听内核可执行文件和场景清单：
+
+```sh
+python3 -B bench/kernel/single_report.py "$LOG_DIR" --baseline "$BASE_APP" --candidate "$APP" --kernel "$KERNEL" --scenario "$SCENARIO"
+```
+
+按原始计数重新计算各项，核对文件摘要、开机会话、计时频率、批次顺序与采样区间。任一指标超限即该批超限，连续两批超限退出 1；仅一批超限需复测，或证据不完整、错配，退出 2。两批均达标退出 0。该结果只覆盖单核三项预算，不验证现场清单、机器独占、切换连续性或联邦默认条件。裸核不充当 GUI，其他客户端需另列版本和同任务实测，未测不排名。
 
 ## Linux 桌面交接
 

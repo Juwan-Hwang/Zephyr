@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 
+from paired import evidence
 from traffic import BURST, CHUNK, CHUNKS, summarize
 
 
@@ -27,16 +28,13 @@ def read(path):
 
 def compare(paths):
     windows = [read(path) for path in paths]
-    a, b, c, d = [entry[0] for entry in windows]
-    if (a != c or b != d or a['build'] == b['build'] or dict(a, build=b['build']) != b
-            or any(first[1][-1]['after']['at_ns'] >= second[1][0]['before']['at_ns']
-                   for first, second in zip(windows, windows[1:]))):
-        raise ValueError('unmatched runs')
+    identity = evidence([entry[0] for entry in windows],
+                        [(rows[0]['before']['at_ns'], rows[-1]['after']['at_ns']) for _, rows, _ in windows])
     batches = []
     for baseline, candidate in (windows[:2], windows[2:]):
         base, new = (sum(row['bulk_ns'] for row in run[1]) for run in (baseline, candidate))
         # Compare the integer timings at the nearest-rank percentile, not rounded ms.
-        rank = (a['rounds'] * BURST * 95 + 99) // 100
+        rank = (len(baseline[1]) * BURST * 95 + 99) // 100
         old_ns, new_ns = (sorted(ns for row in run[1] for ns in row['latency_ns'])[rank - 1]
                           for run in (baseline, candidate))
         exceeded = []
@@ -48,8 +46,7 @@ def compare(paths):
         batches.append({'baseline': baseline[2], 'candidate': candidate[2], 'exceeded': exceeded,
                         'latency_delta_ns': new_ns - old_ns, 'throughput_loss_pct': (new - base) * 100 / new})
     failures = sum(bool(batch['exceeded']) for batch in batches)
-    return {'scenario': a['scenario'], 'kernel': a['kernel'], 'baseline_build': a['build'],
-            'candidate_build': b['build'], 'batches': batches,
+    return {**identity, 'batches': batches,
             'warm_only': ('within_limits', 'retest', 'blocked')[failures]}
 
 

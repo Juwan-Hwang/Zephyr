@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import time
 
-from idle_tree import executable_digest, identity, sample, tree, validate_readings
+from idle_tree import executable_digest, identity, listener, sample, tree, validate_readings
 from loopback import Receiver, REQUEST, RESPONSE, receive, receiver, request, tunnel
 
 CHUNK = bytes(range(256)) * 256
@@ -26,25 +26,6 @@ class Source(Receiver):
             stream.sendall(RESPONSE + self.server.label)
         else:
             raise ValueError('invalid request')
-
-
-def listener(members, port):
-    # Do not attribute an external service or another application's traffic
-    # to a GUI tree. Only an exclusive IPv4 loopback listener is comparable.
-    lines = Path('/proc/net/tcp').read_bytes().splitlines()[1:]
-    address = f'0100007F:{port:04X}'.encode()
-    sockets = [row[9] for row in map(bytes.split, lines) if row[1] == address and row[3] == b'0A']
-    if len(sockets) != 1:
-        raise ValueError('no unique loopback listener')
-    for proc in members:
-        for fd in (proc / 'fd').iterdir():
-            try:
-                target = os.readlink(bytes(fd))
-            except FileNotFoundError:
-                continue
-            if target == b'socket:[' + sockets[0] + b']':
-                return proc, sockets[0]
-    raise ValueError('unowned listener')
 
 
 def load(proxy, destination):

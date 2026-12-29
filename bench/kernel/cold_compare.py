@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 from baseline import COLD_LIMIT_NS
 from idle_tree import validate_readings
+from paired import evidence
 
 
 class Window(NamedTuple):
@@ -56,19 +57,14 @@ def read_window(path):
 
 def compare(paths):
     a, b, c, d = windows = [read_window(path) for path in paths]
-    if (a.identity != c.identity or b.identity != d.identity or a.identity['build'] == b.identity['build']
-            or dict(a.identity, build=b.identity['build']) != b.identity
-            or any(left.end >= right.start for left, right in zip(windows, windows[1:]))):
-        raise ValueError('unmatched measurements')
+    identity = evidence([w.identity for w in windows], [(w.start, w.end) for w in windows])
     batches = []
     for baseline, candidate in ((a, b), (c, d)):
         old, new = baseline.summary['p95_ns'], candidate.summary['p95_ns']
         batches.append({'baseline': baseline.summary, 'candidate': candidate.summary,
                         'p95_delta_pct': (new - old) * 100 / old, 'exceeded': new * 100 > old * 105})
     failed = sum(batch['exceeded'] for batch in batches)
-    return {'scenario': a.identity['scenario'], 'kernel': a.identity['kernel'],
-            'baseline_build': a.identity['build'], 'candidate_build': b.identity['build'],
-            'batches': batches, 'cold_only': ('within_limits', 'retest', 'blocked')[failed]}
+    return {**identity, 'batches': batches, 'cold_only': ('within_limits', 'retest', 'blocked')[failed]}
 
 
 def main():

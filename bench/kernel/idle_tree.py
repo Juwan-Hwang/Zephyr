@@ -29,6 +29,25 @@ def tree(root):
     return result
 
 
+def listener(members, port):
+    # Do not attribute an external service or another application's traffic
+    # to a GUI tree. Only an exclusive IPv4 loopback listener is comparable.
+    lines = Path('/proc/net/tcp').read_bytes().splitlines()[1:]
+    address = f'0100007F:{port:04X}'.encode()
+    sockets = [row[9] for row in map(bytes.split, lines) if row[1] == address and row[3] == b'0A']
+    if len(sockets) != 1:
+        raise ValueError('no unique loopback listener')
+    for proc in members:
+        for fd in (proc / 'fd').iterdir():
+            try:
+                target = os.readlink(bytes(fd))
+            except FileNotFoundError:
+                continue
+            if target == b'socket:[' + sockets[0] + b']':
+                return proc, sockets[0]
+    raise ValueError('unowned listener')
+
+
 def sample(root, expected):
     if tree(root) != expected:
         raise ValueError('process tree changed')
@@ -103,25 +122,33 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('pid', type=int)
     parser.add_argument('--scenario', type=Path, help='fixed runner and workload manifest, hashed only')
+    parser.add_argument('--proxy', type=int, help='loopback SOCKS port for paired comparisons')
     args = parser.parse_args()
+    if ((args.proxy is None) != (args.scenario is None)
+            or args.proxy is not None and not 0 < args.proxy < 65536):
+        parser.error('comparison requires both --scenario and a valid --proxy')
     root = Path('/proc') / str(args.pid)
     try:
         start = counters(root)[0]
         hz = os.sysconf('SC_CLK_TCK')
         if args.scenario:
             header = identity(root, args.scenario)
-            print(json.dumps(header), flush=True)
         time.sleep(60)
         expected = tree(root)
         if expected[root] != start or root.parent / str(os.getpid()) in expected:
             raise ValueError('invalid root')
+        if args.scenario:
+            owner, inode = listener(expected, args.proxy)
+            kernel = executable_digest(owner)
+            print(json.dumps({**header, 'kernel': kernel}), flush=True)
         rows = []
         begin = time.monotonic()
         for index in range(301):
             time.sleep(max(0, begin + index - time.monotonic()))
             rows.append(sample(root, expected))
             print(json.dumps(rows[-1]), flush=True)
-        if args.scenario and (identity(root, args.scenario) != header or counters(root)[0] != start):
+        if args.scenario and (identity(root, args.scenario) != header or executable_digest(owner) != kernel
+                              or listener(expected, args.proxy) != (owner, inode) or tree(root) != expected):
             raise ValueError('executable changed')
         print(json.dumps({'summary': summarize(rows, hz)}))
     except (OSError, ValueError, IndexError, KeyError) as error:

@@ -1,10 +1,12 @@
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from idle_compare import compare
-from idle_tree import sample, summarize, tree
+from idle_tree import main, sample, summarize, tree
 
 
 def process(root, pid, start):
@@ -17,6 +19,24 @@ def process(root, pid, start):
 
 
 class IdleTree(unittest.TestCase):
+    def test_paired_idle_rejects_listener_replacement_before_summary(self):
+        root = Path('/proc/12345678')
+        child = Path('/proc/12345679')
+        rows = [dict(at_ns=i*10**9, members=2, cpu_ticks=i, pss_kib=100, rss_kib=200) for i in range(301)]
+        for inode, code in ((b'1', 0), (b'2', 1)):
+            with (patch('sys.argv', ['idle_tree', root.name, '--scenario', 'test', '--proxy', '8080']),
+                  patch('sys.stdout', new_callable=io.StringIO) as output,
+                  patch('idle_tree.time.sleep'), patch('idle_tree.counters', return_value=(1, 0)),
+                  patch('idle_tree.tree', return_value={root: 1, child: 2}),
+                  patch('idle_tree.identity', return_value={'build': 'a'*64, 'hz': 100}),
+                  patch('idle_tree.executable_digest', return_value='b'*64),
+                  patch('idle_tree.listener', side_effect=[(child, b'1'), (child, inode)]),
+                  patch('idle_tree.sample', side_effect=rows)):
+                self.assertEqual(main(), code)
+            lines = output.getvalue().splitlines()
+            self.assertEqual(json.loads(lines[0])['kernel'], 'b'*64)
+            self.assertIn('failed' if code else 'summary', json.loads(lines[-1]))
+
     def test_includes_worker_children_and_rejects_reuse_or_missing_data(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -56,7 +76,7 @@ class IdleComparison(unittest.TestCase):
             self.window(i)
 
     def window(self, index, pss=200 * 1024, ticks=300, **changes):
-        header = {'scenario': 'a' * 64, 'session': 'b' * 64, 'hz': 100,
+        header = {'scenario': 'a' * 64, 'session': 'b' * 64, 'kernel': 'e' * 64, 'hz': 100,
                   'build': ('c' if index % 2 else 'd') * 64, **changes}
         rows = [{'at_ns': (index * 400 + i) * 10**9, 'members': 5, 'cpu_ticks': ticks * i // 300,
                  'pss_kib': pss, 'rss_kib': pss + 1024} for i in range(301)]
@@ -83,7 +103,7 @@ class IdleComparison(unittest.TestCase):
     def test_rejects_mismatched_replayed_and_corrupt_evidence(self):
         with self.assertRaises(ValueError):
             compare(self.paths[:2] * 2)
-        for key in ('scenario', 'session', 'build', 'hz'):
+        for key in ('scenario', 'session', 'kernel', 'build', 'hz'):
             self.window(3, **{key: 200 if key == 'hz' else 'f' * 64})
             with self.assertRaises(ValueError):
                 compare(self.paths)
