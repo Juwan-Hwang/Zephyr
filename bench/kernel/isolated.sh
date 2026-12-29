@@ -3,6 +3,7 @@
 set -euo pipefail
 mode=supervised
 case ${1:-} in
+    --install) mode=install; shift ;;
     --xvfb) mode=desktop; shift ;;
     --traffic) mode=traffic; shift ;;
 esac
@@ -22,7 +23,7 @@ fi
 exec sudo -n unshare --mount --propagation private --net -- /bin/sh -ec '
     export PATH=/usr/sbin:/usr/bin:/sbin:/bin
     ip link set lo up
-    if [ "$1" != traffic ]; then
+    if [ "$1" = desktop ] || [ "$1" = supervised ]; then
         ip address add 10.231.255.1/32 dev lo
     fi
     if [ "$1" = desktop ]; then

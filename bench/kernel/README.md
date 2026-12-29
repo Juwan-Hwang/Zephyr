@@ -6,7 +6,11 @@
 python3 -B -m unittest discover -s bench/kernel
 ```
 
-Linux CI 先下载并核对固定构建，再以普通用户运行 `bash bench/kernel/isolated.sh --traffic "$(command -v python3)" -B -m unittest discover -v -s bench/kernel`。须设置 `ZEPHYR_RELEASE_DIR`、`ZEPHYR_SINGBOX_DIR` 和 `ZEPHYR_RENDER_FIXTURE`。新网络命名空间仅启用 lo，无外网路由。`--xvfb` 模式接收桌面测试程序，另需独立的 `XDG_DATA_HOME`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`，每个 Tauri 用例单独启动。比较探测所需的 192.0.2.1 路由只指向该空间的 lo。两种模式均不替换证书目录，降权后再执行测试。
+Linux CI 先下载并核对固定构建，设置 `ZEPHYR_RELEASE_DIR`，再以普通用户通过 `bash bench/kernel/isolated.sh` 运行实核测试。新网络命名空间仅启用 lo，无外网路由。以下模式均不替换证书目录，降权后再执行测试：
+
+- `--install` 接收安装库测试程序及其参数，不需要已解包的扩展或渲染器。
+- `--traffic "$(command -v python3)" -B -m unittest discover -v -s bench/kernel` 另需 `ZEPHYR_SINGBOX_DIR` 和 `ZEPHYR_RENDER_FIXTURE`。
+- `--xvfb` 接收桌面测试程序，另需独立的 `XDG_DATA_HOME`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`，每个 Tauri 用例单独启动。比较探测所需的 192.0.2.1 路由只指向该空间的 lo。
 
 ## Linux 桌面进程树空闲采样
 
