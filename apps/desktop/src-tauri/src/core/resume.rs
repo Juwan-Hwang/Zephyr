@@ -32,6 +32,20 @@ fn challenge(
     }
 }
 
+/// Missing settings default to off. A failed parse or a non-boolean switch
+/// must not exempt a stalled controller from route verification.
+fn delivered_tun(text: &str) -> Option<bool> {
+    use zephyr_core::config::sanitizer::merged_mapping_get;
+    let document = serde_yaml::from_str::<serde_yaml::Value>(text).ok()?;
+    let Some(tun) = merged_mapping_get(document.as_mapping()?, "tun", 0) else {
+        return Some(false);
+    };
+    match merged_mapping_get(tun.as_mapping()?, "enable", 0) {
+        Some(value) => value.as_bool(),
+        None => Some(false),
+    }
+}
+
 pub(super) struct Wake {
     pub(super) stops: u64,
     pub(super) started: std::time::Instant,
@@ -41,6 +55,7 @@ pub(super) struct Wake {
     proxy: Option<ProxyEndpoint>,
     text: Arc<AcceptedText>,
     tun_patch: Option<(u64, bool)>,
+    delivered_tun: tokio::sync::OnceCell<Option<bool>>,
     secret: String,
     peer: PrimaryPeer,
 }
@@ -68,6 +83,7 @@ impl Wake {
             proxy: core.last_proxy_endpoint(),
             text: Arc::clone(&applied.text),
             tun_patch: applied.tun_patch,
+            delivered_tun: tokio::sync::OnceCell::new(),
             secret: core.last_secret().to_owned(),
             peer,
         };
@@ -78,6 +94,7 @@ impl Wake {
     pub(super) fn current(&self, state: &CoreState) -> bool {
         network::awake_at(self.network)
             && !core_process::user_stopped_since(self.stops)
+            && !super::tun_manager::is_tun_toggling()
             && state.0.lock().is_ok_and(|core| {
                 same_delivery(&core, self.run, self.started, self.port, &self.secret)
                     && core.last_proxy_endpoint() == self.proxy
@@ -165,15 +182,17 @@ impl Wake {
         if let Some((_, enabled)) = self.tun_patch {
             return Some(enabled);
         }
-        let text = Arc::clone(&self.text);
-        tokio::task::spawn_blocking(move || {
-            zephyr_core::config::tun::extract_tun_enabled_from_yaml(text.delivered())
-        })
-        .await
-        .ok()
+        *self
+            .delivered_tun
+            .get_or_init(|| async {
+                let text = Arc::clone(&self.text);
+                tokio::task::spawn_blocking(move || delivered_tun(text.delivered()))
+                    .await
+                    .ok()?
+            })
+            .await
     }
 
-    #[cfg(target_os = "linux")]
     async fn routes_current(&self, state: &CoreState) -> bool {
         let deadline = Instant::now() + Duration::from_secs(4);
         let Ok(Some(enabled)) = tokio::time::timeout_at(deadline, self.tun_enabled()).await else {
@@ -182,6 +201,16 @@ impl Wake {
         if !enabled {
             return self.current(state);
         }
+        // A privileged process receipt alone cannot attest routes or DNS.
+        #[cfg(not(target_os = "linux"))]
+        return false;
+        #[cfg(target_os = "linux")]
+        Self::sample_routes(state, deadline).await
+            && self.current(state)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn sample_routes(state: &CoreState, deadline: Instant) -> bool {
         let owner = state
             .0
             .lock()
@@ -194,14 +223,14 @@ impl Wake {
             }),
         )
         .await;
-        self.current(state) && matches!(result, Ok(Ok(Some(()))))
+        matches!(result, Ok(Ok(Some(()))))
     }
 
-    async fn network_current(&self, app: &AppHandle, state: &CoreState) -> bool {
-        #[cfg(target_os = "linux")]
+    pub(super) async fn network_current(&self, app: &AppHandle, state: &CoreState) -> bool {
+        if !self.current(state) {
+            return false;
+        }
         let routes = self.routes_current(state).await;
-        #[cfg(not(target_os = "linux"))]
-        let routes = true;
         if !self.current(state) {
             return false;
         }
@@ -401,6 +430,24 @@ mod tests {
     use hyper::StatusCode;
 
     #[test]
+    fn only_a_known_tun_off_delivery_can_skip_route_checks() {
+        for off in ["rules: []", "tun: {}", "tun: {enable: false}"] {
+            assert_eq!(delivered_tun(off), Some(false));
+        }
+        for on in [
+            "<<: {tun: {enable: true}}",
+            "tun: {<<: {enable: true}}",
+            "!custom tun: { !custom enable: true }",
+            "tun: {<<: {enable: false}, enable: true}",
+        ] {
+            assert_eq!(delivered_tun(on), Some(true));
+        }
+        for unknown in ["tun: [", "[]", "tun: true", "tun: {enable: 'yes'}"] {
+            assert_eq!(delivered_tun(unknown), None);
+        }
+    }
+
+    #[test]
     fn a_replaced_controller_or_failed_challenge_never_counts_as_a_stall() {
         assert_eq!(
             challenge(Err(DispatchError::Unsent), StatusCode::OK),
@@ -508,11 +555,13 @@ mod tests {
         assert!(!wake.current(&state));
         let patched = Wake::capture(&state, revision).unwrap();
         assert_eq!(patched.probe(&state).await, Health::Unknown);
+        assert!(!patched.routes_current(&state).await);
         patch(false);
         assert!(!patched.current(&state));
         assert!(!wake.current(&state));
         let wake = Wake::capture(&state, revision).unwrap();
         assert_eq!(wake.probe(&state).await, Health::Verified);
+        assert!(wake.routes_current(&state).await);
 
         // A valid controller cannot confirm a different protocol on the same port.
         let proxy = wake.proxy.unwrap();

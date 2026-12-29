@@ -3265,6 +3265,18 @@ async fn start_core_locked(
         .as_ref()
         .map(|selected| selected.source.name.clone());
 
+    // Route and proxy ownership may have changed during preflight without
+    // advancing the network clock. Repeat the OS reads outside lifecycle locks.
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    if let StartAdmission::Wake(_, wake) = &admission {
+        let changes = crate::kernel::supervisor::network::observe();
+        if crate::kernel::supervisor::network::sample(&changes, wake.network_current(&app, &state))
+            .await
+            != Some(true)
+        {
+            return Err(CORE_START_SUPERSEDED.to_owned());
+        }
+    }
     admission.reacquire(&CORE_START_LOCK).await?;
     if !intent.current() {
         return Err(CORE_START_SUPERSEDED.to_owned());
