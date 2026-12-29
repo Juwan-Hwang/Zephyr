@@ -47,7 +47,7 @@ jobs:
           ZEPHYR_SINGBOX_DIR: ${{ runner.temp }}/singbox-fixture
         shell: bash
         run: |
-          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y bubblewrap iproute2
           python3 scripts/kernel_manifest.py fetch-host-extension "$ZEPHYR_RELEASE_DIR"
           python3 scripts/kernel_manifest.py fetch-host-xray "$ZEPHYR_RELEASE_DIR"
           python3 scripts/kernel_manifest.py fetch-host-mihomo "$ZEPHYR_RELEASE_DIR"
@@ -70,7 +70,8 @@ jobs:
           tar -xzf "$ZEPHYR_RELEASE_DIR"/sing-box-*-linux-*.tar.gz -C "$ZEPHYR_SINGBOX_DIR" \
             --strip-components=1 --wildcards --no-wildcards-match-slash '*/sing-box' '*/libcronet.so'
           # The DNS fixture verifies both extracted file digests before execution.
-          python3 -B -m unittest discover -v -s bench/kernel 2>&1 | tee "$RUNNER_TEMP/kernel-traffic.log"
+          bash bench/kernel/isolated.sh --traffic "$(command -v python3)" -B -m unittest discover -v -s bench/kernel \
+            2>&1 | tee "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_first_dial_waits_and_failure_does_not_move_native_connections .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_dns_inbound .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_mode_and_selection_keep_established_flow .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
@@ -242,6 +243,7 @@ jobs:
       - name: Verify desktop dependency preparation against the pinned build
         env:
           ZEPHYR_RELEASE_DIR: ${{ runner.temp }}/kernels
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/bench/kernel/isolated.sh --xvfb
         shell: bash
         run: |
           python3 scripts/kernel_manifest.py fetch-host-extension "$ZEPHYR_RELEASE_DIR"
@@ -253,7 +255,7 @@ jobs:
           export XDG_CONFIG_HOME="$RUNNER_TEMP/zephyr-test-settings"
           export XDG_CACHE_HOME="$RUNNER_TEMP/zephyr-test-cache"
           mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
-          xvfb-run -a cargo llvm-cov --workspace --locked --no-report --lib -j 2 -- \
+          cargo llvm-cov -p Zephyr --locked --no-report --lib -j 2 -- \
             --ignored --exact --color never --test-threads=1 \
             kernel::providers::tests::official_managed_dependencies_are_pinned_before_check \
             kernel::supervisor::bundled::tests::official_candidate_check_preserves_the_live_config_and_stream \
@@ -275,13 +277,16 @@ jobs:
 
           # A second Tauri fixture cannot own the event loop in the same process.
           for case in \
+            official_cold_profile_reaches_the_remembered_member_until_static_confirmation \
+            official_routed_switch_reverts_the_preference_and_routes_after_a_crash \
+            official_profile_activation_routed_preserves_both_profiles_through_undo \
             official_comparison_preserves_primary_and_reclaims_probes \
             interrupted::official_bundled_interrupted_after_write \
             bundled_cases::official_bundled_stale_and_busy_preserve_stream_and_allow_retry; do
             home=$(mktemp -d "$RUNNER_TEMP/zephyr-switch.XXXXXXXX")
             export XDG_DATA_HOME="$home/data" XDG_CONFIG_HOME="$home/config" XDG_CACHE_HOME="$home/cache"
             mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
-            xvfb-run -a cargo llvm-cov --workspace --locked --no-report --lib -j 2 -- \
+            cargo llvm-cov -p Zephyr --locked --no-report --lib -j 2 -- \
               --ignored --exact --color never --test-threads=1 "kernel::prepared::switch::live::$case" \
               | tee "$home/result.log"
             grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored' "$home/result.log"

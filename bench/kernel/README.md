@@ -6,6 +6,8 @@
 python3 -B -m unittest discover -s bench/kernel
 ```
 
+Linux CI 先下载并核对固定构建，再以普通用户运行 `bash bench/kernel/isolated.sh --traffic "$(command -v python3)" -B -m unittest discover -v -s bench/kernel`。须设置 `ZEPHYR_RELEASE_DIR`、`ZEPHYR_SINGBOX_DIR` 和 `ZEPHYR_RENDER_FIXTURE`。新网络命名空间仅启用 lo，无外网路由。`--xvfb` 模式接收桌面测试程序，另需独立的 `XDG_DATA_HOME`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`，每个 Tauri 用例单独启动。比较探测所需的 192.0.2.1 路由只指向该空间的 lo。两种模式均不替换证书目录，降权后再执行测试。
+
 ## Linux 桌面进程树空闲采样
 
 在被测 GUI 进程树以外执行 `python3 -B bench/kernel/idle_tree.py PID`，指定桌面主进程，输出 JSONL 到仓库外。对 Zephyr、基线和可比 GUI 使用相同硬件、系统、核心构建、网络、节点、日志级别和窗口状态。等待 60 秒后每秒采集一次，共 300 秒。逐次累加树内进程 PSS 和 RSS，再报告 p50、p95 和采样峰值；CPU 按各成员用户与系统时间之和的增量计算，100% 表示一个核。成员按 PID 和启动 tick 固定，成员变化、数据缺失或采样延迟超限则整轮无效。独立服务、两次采样之间的短命进程不在此口径内，需另行记录，不得将不完整的树用于判胜。此工具不提供性能放行结论。
