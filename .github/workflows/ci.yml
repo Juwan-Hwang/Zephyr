@@ -287,7 +287,7 @@ jobs:
             grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored' "$home/result.log"
           done
 
-      - name: Verify wake, handoff and supervised federation in an isolated network
+      - name: Verify wake, handoff, Xray controls and supervised federation in an isolated network
         env:
           ZEPHYR_RELEASE_DIR: ${{ runner.temp }}/kernels
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/bench/kernel/isolated.sh
@@ -296,9 +296,11 @@ jobs:
           cargo llvm-cov --locked --no-report --lib -p Zephyr -j 2 -- \
             --ignored --exact --color never --test-threads=1 \
             core_manager::core::resume::tests::official_wake_requires_a_current_owned_controller \
+            kernel::control::rpc::tests::official_rpc_observes_and_resets_only_the_delivered_group \
             kernel::supervisor::extension_tests::official_managed_handoff_rechecks_snapshot_after_commit_failure \
             kernel::supervisor::extension_tests::official_managed_handoff_restarts_after_unexpected_exit \
             kernel::supervisor::extension_tests::official_cold_retry_reauthorizes_previous_snapshot_at_limit \
+            kernel::supervisor::routed::tests::official_routed_child_checks_the_real_destination_and_retires_controls \
             kernel::supervisor::routed::tests::official_routed_journal_replays_the_checked_selection_with_a_fresh_endpoint \
             kernel::supervisor::federation::supervised::official_supervised_federation \
             kernel::supervisor::federation::supervised::official_supervised_network \
@@ -308,7 +310,7 @@ jobs:
             kernel::supervisor::federation::supervised::official_supervised_multi_ua \
             kernel::supervisor::federation::supervised::official_supervised_start_timeout \
             | tee "$RUNNER_TEMP/supervised.log"
-          grep -F 'test result: ok. 12 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/supervised.log"
+          grep -F 'test result: ok. 14 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/supervised.log"
 
       - name: Check desktop wake evidence against isolated TUN loss and misroutes
         env:
