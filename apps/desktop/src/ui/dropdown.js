@@ -4,6 +4,8 @@
  * Supports portal positioning, wheel event passthrough, and keyboard navigation.
  */
 
+import { scrollByDelta, stopSmoothScrollAround } from './smooth-scroll.js';
+
 /**
  * Whether an element is laid out (not display:none itself or through an ancestor,
  * and not visibility:hidden), so focus() on it can succeed.
@@ -115,6 +117,11 @@ export function initCustomDropdown({ wrapId, triggerId, menuId, labelId, selectI
             // overscroll-behavior:contain on .menu-scroll (CSS) prevents
             // scroll chaining when the menu reaches its top/bottom edge.
             e.stopPropagation();
+            // The menu sits in <body>, so a page still gliding behind it
+            // never sees this wheel: stop that glide here (through the
+            // wrapper, which stays in the page), or the page would carry the
+            // menu away from the pointer while its options scroll.
+            stopSmoothScrollAround(wrap);
         } else {
             // Menu content fits — use the cached scroll parent from
             // openMenu(), but re-walk if it's no longer scrollable
@@ -135,9 +142,12 @@ export function initCustomDropdown({ wrapId, triggerId, menuId, labelId, selectI
                 } else if (e.deltaMode === 2) {  // DOM_DELTA_PAGE
                     dy *= target.clientHeight;
                 }
-                // Use 'auto' (not 'smooth') so successive wheel events apply
-                // immediately without queued animation conflicts.
-                target.scrollBy({ top: dy });
+                // A page that glides (ui/smooth-scroll.js) takes the delta on
+                // its own curve, so the page moves the same way under the
+                // menu as beside it; otherwise scrollBy 'auto' (not 'smooth')
+                // so successive wheel events apply immediately without
+                // queued animation conflicts.
+                scrollByDelta(/** @type {HTMLElement} */ (target), dy, e);
             }
         }
     }, { passive: false, signal });

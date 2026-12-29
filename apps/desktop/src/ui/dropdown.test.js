@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { initCustomDropdown } from './dropdown.js';
+import { initSmoothScroll } from './smooth-scroll.js';
 import { createFocusTrap } from '../utils/focus-trap.js';
 
 function mount() {
@@ -143,5 +144,108 @@ describe('custom dropdown keyboard', () => {
         expect(dialogClosed).toBe(true);
         trap.deactivate();
         dd?.dispose();
+    });
+});
+
+describe('custom dropdown wheel passthrough', () => {
+    /** A short (non-scrolling) menu over a scrolling page: the wheel goes to the page. */
+    function mountInPage() {
+        document.body.innerHTML = `
+            <div data-page="settings" data-smooth-scroll id="page" style="overflow-y:auto">
+                <div id="wrap">
+                    <select id="sel"><option value="a">A</option></select>
+                    <button id="trig" type="button"><span id="lbl"></span></button>
+                    <div id="menu" class="hidden"><div class="menu-scroll"><button type="button" data-value="a">A</button></div></div>
+                </div>
+            </div>`;
+        const page = /** @type {HTMLElement} */ (document.getElementById('page'));
+        Object.defineProperty(page, 'scrollHeight', { configurable: true, get: () => 2000 });
+        Object.defineProperty(page, 'clientHeight', { configurable: true, get: () => 500 });
+        return page;
+    }
+    /** Open the menu so the wheel lands on it where it really is: portaled into <body>. */
+    const openMenu = () => {
+        document.getElementById('trig')?.click();
+        expect(document.getElementById('menu')?.parentElement).toBe(document.body);
+    };
+    /** @param {number} dy */
+    const wheelOn = (dy) => {
+        const e = new WheelEvent('wheel', { deltaY: dy, deltaMode: 0, bubbles: true, cancelable: true });
+        Object.defineProperty(e, 'wheelDeltaY', { value: -1.2 * dy });
+        document.getElementById('menu')?.dispatchEvent(e);
+        return e;
+    };
+
+    it('scrolls the page behind with scrollBy when the page does not glide', () => {
+        const page = mountInPage();
+        page.scrollBy = vi.fn();
+        const dd = initCustomDropdown({ wrapId: 'wrap', triggerId: 'trig', menuId: 'menu', labelId: 'lbl', selectId: 'sel' });
+        openMenu();
+        const e = wheelOn(100);
+        expect(e.defaultPrevented).toBe(true);
+        expect(page.scrollBy).toHaveBeenCalledWith({ top: 100 });
+        dd?.dispose();
+    });
+
+    it('hands the delta to the page\'s Lenis so it follows the same curve, adding up successive notches', () => {
+        const page = mountInPage();
+        page.scrollBy = vi.fn();
+        /** @type {any[]} */
+        const calls = [];
+        class FakeLenis {
+            /** @param {any} o */
+            constructor(o) { this.options = o; this.targetScroll = 0; this.dimensions = { resize() {} }; }
+            /** @param {number} to @param {any} opts */
+            scrollTo(to, opts) { calls.push([to, opts]); if (opts?.programmatic === false) this.targetScroll = to; }
+            reset() {}
+            destroy() {}
+        }
+        vi.stubGlobal('matchMedia', (/** @type {string} */ q) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} }));
+        const stop = initSmoothScroll({ LenisClass: /** @type {any} */ (FakeLenis), navigator: { platform: 'Win32' } });
+        const dd = initCustomDropdown({ wrapId: 'wrap', triggerId: 'trig', menuId: 'menu', labelId: 'lbl', selectId: 'sel' });
+        openMenu();
+        const now = vi.spyOn(performance, 'now').mockReturnValue(5e9);
+        wheelOn(100);
+        now.mockReturnValue(5e9 + 30);
+        wheelOn(100);
+        expect(page.scrollBy).not.toHaveBeenCalled();
+        expect(calls.map((c) => c[0])).toEqual([100, 200]);
+        expect(calls[0][1]).toMatchObject({ programmatic: false });
+        dd?.dispose();
+        stop();
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+    });
+    it('a scrollable menu keeps its wheel and stops the page gliding behind it', () => {
+        const page = mountInPage();
+        const scroller = /** @type {HTMLElement} */ (document.querySelector('#menu .menu-scroll'));
+        Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => 600 });
+        Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 300 });
+        page.scrollBy = vi.fn();
+        let resets = 0;
+        class FakeLenis {
+            /** @param {any} o */
+            constructor(o) { this.options = o; this.targetScroll = 0; this.isScrolling = 'smooth'; this.dimensions = { resize() {} }; }
+            scrollTo() {}
+            reset() { resets++; this.isScrolling = false; }
+            destroy() {}
+        }
+        vi.stubGlobal('matchMedia', (/** @type {string} */ q) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} }));
+        const stop = initSmoothScroll({ LenisClass: /** @type {any} */ (FakeLenis), navigator: { platform: 'Win32' } });
+        const dd = initCustomDropdown({ wrapId: 'wrap', triggerId: 'trig', menuId: 'menu', labelId: 'lbl', selectId: 'sel' });
+        openMenu();
+        // The page is mid-glide (mounted by an earlier wheel on it).
+        const pageWheel = new WheelEvent('wheel', { deltaY: 100, deltaMode: 0, bubbles: true, cancelable: true });
+        Object.defineProperty(pageWheel, 'wheelDeltaY', { value: -120 });
+        page.dispatchEvent(pageWheel);
+        const before = resets;
+        const e = wheelOn(100);
+        expect(e.defaultPrevented).toBe(false);
+        expect(page.scrollBy).not.toHaveBeenCalled();
+        expect(resets).toBe(before + 1);
+        dd?.dispose();
+        stop();
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
     });
 });
