@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+use crate::backend_event::BackendEvent;
+
 /// Payload sent to the frontend when a deep link is received.
 #[derive(Debug, Clone, Serialize)]
 pub struct DeepLinkPayload {
@@ -10,6 +12,11 @@ pub struct DeepLinkPayload {
 
 /// Maximum length for the `name` parameter in deep links.
 const MAX_NAME_LEN: usize = 128;
+
+/// Longest subscription URL (in bytes, after decoding) a deep link may carry.
+/// Longer links are rejected whole; this only bounds memory, real subscription
+/// links are far shorter.
+const MAX_URL_LEN: usize = 8192;
 
 /// Characters that could enable path traversal, injection, or invalid filenames.
 const DANGEROUS_CHARS: &[char] = &[
@@ -42,24 +49,59 @@ fn sanitize_name(raw: &str) -> String {
     }
 }
 
+/// Why a `clash://` link was not imported. Reported in the log so a click
+/// that does nothing can be diagnosed; never carries the link itself, which
+/// may hold a subscription token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeepLinkRejection {
+    /// Not a parseable `clash://<action>` link.
+    Malformed,
+    /// The link has no `url` parameter.
+    MissingUrl,
+    /// The `url` parameter is longer than [`MAX_URL_LEN`] bytes.
+    UrlTooLong,
+    /// The `url` parameter is not an `http(s)://` address with a host.
+    UrlNotHttp,
+}
+
+impl std::fmt::Display for DeepLinkRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed => f.write_str("not a valid clash://<action> link"),
+            Self::MissingUrl => f.write_str("no url parameter"),
+            Self::UrlTooLong => write!(f, "subscription url longer than {MAX_URL_LEN} bytes"),
+            Self::UrlNotHttp => f.write_str("subscription url is not an http(s) address"),
+        }
+    }
+}
+
 /// Parse a `clash://install-config?url=<encoded>&name=<encoded>` deep link.
 ///
-/// Returns `None` if the URL is malformed or the `url` parameter is not
-/// `http://` or `https://`.
+/// Rejects the link if it is malformed, has no `url` parameter, or that
+/// parameter is longer than [`MAX_URL_LEN`] bytes or not `http://` /
+/// `https://`.
 ///
 /// S6: Uses `url::Url::parse()` for protocol validation instead of `starts_with`.
 /// S3: Sanitizes the `name` parameter to prevent path traversal attacks.
-#[must_use]
-pub fn parse_deep_link(raw: &str) -> Option<DeepLinkPayload> {
-    let parsed = url::Url::parse(raw).ok()?;
+///
+/// # Errors
+///
+/// Returns why the link was rejected.
+pub fn parse_deep_link(raw: &str) -> Result<DeepLinkPayload, DeepLinkRejection> {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return Err(DeepLinkRejection::Malformed);
+    };
 
     // S6: Only accept clash:// scheme (validated via url crate)
     if parsed.scheme() != "clash" {
-        return None;
+        return Err(DeepLinkRejection::Malformed);
     }
 
     // Action is the host part (e.g. "install-config" in clash://install-config?...)
-    let action = parsed.host_str()?.to_owned();
+    let action = parsed
+        .host_str()
+        .ok_or(DeepLinkRejection::Malformed)?
+        .to_owned();
 
     let params = parsed.query_pairs();
 
@@ -74,43 +116,30 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLinkPayload> {
         }
     }
 
-    let url = url_val?;
+    let url = url_val.ok_or(DeepLinkRejection::MissingUrl)?;
 
-    // Truncate URL to prevent memory abuse
-    const MAX_URL_LEN: usize = 2048;
-    let safe_url = if url.len() > MAX_URL_LEN {
-        // Find the nearest UTF-8 char boundary to avoid panic on multi-byte chars
-        let mut end = MAX_URL_LEN;
-        while end > 0 && !url.is_char_boundary(end) {
-            end -= 1;
-        }
-        &url[..end]
-    } else {
-        &url
-    };
+    // Reject oversized links rather than truncating them: a shortened URL is
+    // a different destination (a signed link can lose its signature yet still
+    // parse), so the dialog and the download would use the wrong address.
+    if url.len() > MAX_URL_LEN {
+        return Err(DeepLinkRejection::UrlTooLong);
+    }
 
     // Security: only allow http:// or https:// via proper URL parsing
     // Use url::Url to parse and validate the scheme, preventing @-bypass attacks
     // like http://attacker.com@legitimate.com
-    match url::Url::parse(safe_url) {
-        Ok(parsed) => {
-            if parsed.scheme() != "http" && parsed.scheme() != "https" {
-                return None;
-            }
-            // Additional validation: ensure the URL has a valid host
-            parsed.host()?;
-        }
-        Err(_) => return None,
+    let Ok(target) = url::Url::parse(&url) else {
+        return Err(DeepLinkRejection::UrlNotHttp);
+    };
+    // Additional validation: ensure the URL has a valid host
+    if (target.scheme() != "http" && target.scheme() != "https") || target.host().is_none() {
+        return Err(DeepLinkRejection::UrlNotHttp);
     }
 
     // S3: Sanitize name parameter
     let name = sanitize_name(&name_val);
 
-    Some(DeepLinkPayload {
-        action,
-        url: safe_url.to_owned(),
-        name,
-    })
+    Ok(DeepLinkPayload { action, url, name })
 }
 
 /// Links waiting for the main page. The queue keeps every link until the
@@ -118,20 +147,40 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLinkPayload> {
 /// or tearing down its listener would otherwise be dropped, and an event
 /// carries no acknowledgement. The event only tells the page to come and
 /// take what is waiting; a new page takes it once its listener is up.
+///
+/// Rejection warnings wait here too: a link that opens Zephyr is rejected
+/// during setup, before the page listens for log events, and the Logs page
+/// would never see why the click did nothing. The page gets them when it
+/// next takes links.
 #[derive(Debug, Default)]
 struct DeepLinkQueue {
     pending: Vec<DeepLinkPayload>,
+    rejections: Vec<BackendEvent>,
 }
 
-/// At most this many links wait for the page; older ones are dropped first.
+/// At most this many links (and, separately, rejection warnings) wait for the
+/// page; older ones are dropped first.
 const MAX_PENDING: usize = 8;
+
+fn push_bounded<T>(list: &mut Vec<T>, item: T) {
+    if list.len() >= MAX_PENDING {
+        list.remove(0);
+    }
+    list.push(item);
+}
 
 impl DeepLinkQueue {
     fn push(&mut self, payload: DeepLinkPayload) {
-        if self.pending.len() >= MAX_PENDING {
-            self.pending.remove(0);
-        }
-        self.pending.push(payload);
+        push_bounded(&mut self.pending, payload);
+    }
+
+    fn push_rejection(&mut self, warning: BackendEvent) {
+        push_bounded(&mut self.rejections, warning);
+    }
+
+    /// Hands out every waiting rejection warning, oldest first.
+    fn take_rejections(&mut self) -> Vec<BackendEvent> {
+        std::mem::take(&mut self.rejections)
     }
 
     /// Hands out the oldest link only: the rest stay here while the page
@@ -149,6 +198,7 @@ impl DeepLinkQueue {
 
 static QUEUE: std::sync::Mutex<DeepLinkQueue> = std::sync::Mutex::new(DeepLinkQueue {
     pending: Vec::new(),
+    rejections: Vec::new(),
 });
 
 fn queue() -> std::sync::MutexGuard<'static, DeepLinkQueue> {
@@ -159,11 +209,19 @@ fn queue() -> std::sync::MutexGuard<'static, DeepLinkQueue> {
 
 /// Called by the page when its `deep-link` listener is registered, on every
 /// `deep-link` event, and after handling each link; returns the oldest link
-/// waiting (at most one), or nothing once the queue is empty.
+/// waiting (at most one), or nothing once the queue is empty. Waiting
+/// rejection warnings go to the page's log listener first.
 #[tauri::command]
 #[must_use]
-pub fn take_pending_deep_links() -> Vec<DeepLinkPayload> {
-    queue().take()
+pub fn take_pending_deep_links(app: tauri::AppHandle) -> Vec<DeepLinkPayload> {
+    let (rejections, links) = {
+        let mut queue = queue();
+        (queue.take_rejections(), queue.take())
+    };
+    for warning in &rejections {
+        crate::backend_event::emit_to_main(&app, "backend-event", warning);
+    }
+    links
 }
 
 fn deliver(app: &tauri::AppHandle, payload: DeepLinkPayload) {
@@ -171,25 +229,49 @@ fn deliver(app: &tauri::AppHandle, payload: DeepLinkPayload) {
     crate::backend_event::emit_to_main(app, "deep-link", ());
 }
 
+/// Whether a command-line argument is a `clash://` link. Schemes are
+/// case-insensitive, so `CLASH://` from a launcher counts too.
+#[must_use]
+pub fn is_deep_link(arg: &str) -> bool {
+    const PREFIX: &str = "clash://";
+    arg.get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+}
+
 /// Check command-line arguments for deep link URLs.
-/// On Windows, protocol associations pass the URL as a CLI argument.
-/// On macOS/Linux, they may also arrive via argv.
+///
+/// The installers register `clash://` (see `plugins.deep-link` in
+/// `tauri.conf.json`): Windows and Linux start Zephyr with the link as an
+/// argument, and a second launch hands its arguments to the running one
+/// through the single-instance plugin. macOS delivers links as
+/// `RunEvent::Opened` instead.
 pub fn handle_cli_deep_links(app: &tauri::AppHandle) {
     // `args_os`: `args` panics on an argument that is not valid Unicode.
     for arg in std::env::args_os().filter_map(|arg| arg.into_string().ok()) {
-        if arg.starts_with("clash://") {
-            if let Some(payload) = parse_deep_link(&arg) {
-                deliver(app, payload);
-            }
+        if is_deep_link(&arg) {
+            emit_deep_link(app, &arg);
         }
     }
 }
 
-/// Queue a deep link for the main page and tell the page to take it.
+/// Queue a deep link for the main page and tell the page to take it, or log
+/// why it was rejected so the click is not silently lost: the warning goes to
+/// stderr and the app log at once, and waits for the page's Logs view like a
+/// link would.
 /// Can be called from any context where we have an `AppHandle`.
 pub fn emit_deep_link(app: &tauri::AppHandle, raw_url: &str) {
-    if let Some(payload) = parse_deep_link(raw_url) {
-        deliver(app, payload);
+    match parse_deep_link(raw_url) {
+        Ok(payload) => deliver(app, payload),
+        Err(reason) => {
+            use crate::backend_event::{codes, record_backend_event, BackendModule};
+            let warning = record_backend_event(&BackendEvent::warn(
+                BackendModule::System,
+                codes::SYS_DEEP_LINK_REJECTED,
+                format!("clash:// link ignored: {reason}"),
+            ));
+            queue().push_rejection(warning);
+            crate::backend_event::emit_to_main(app, "deep-link", ());
+        }
     }
 }
 
@@ -197,6 +279,32 @@ pub fn emit_deep_link(app: &tauri::AppHandle, raw_url: &str) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_subscription_url_is_rejected_not_truncated() {
+        let base = "https://example.com/sub?token=";
+        let fits = format!("{base}{}", "a".repeat(MAX_URL_LEN - base.len()));
+        let raw = format!("clash://install-config?url={fits}&name=x");
+        let payload = parse_deep_link(&raw).unwrap();
+        assert_eq!(payload.url, fits);
+
+        let too_long = format!("{fits}b");
+        let raw = format!("clash://install-config?url={too_long}&name=x");
+        assert_eq!(
+            parse_deep_link(&raw).map(|p| p.url),
+            Err(DeepLinkRejection::UrlTooLong)
+        );
+        // The logged reason names the limit, never the link (it may hold a token).
+        assert_eq!(
+            DeepLinkRejection::UrlTooLong.to_string(),
+            "subscription url longer than 8192 bytes"
+        );
+
+        // Percent-encoded input counts after decoding: `%61` is one byte.
+        let encoded = format!("{base}{}", "%61".repeat(MAX_URL_LEN - base.len()));
+        let raw = format!("clash://install-config?url={encoded}");
+        assert_eq!(parse_deep_link(&raw).map(|p| p.url), Ok(fits));
+    }
 
     fn link(name: &str) -> DeepLinkPayload {
         DeepLinkPayload {
@@ -220,6 +328,38 @@ mod tests {
         assert_eq!(q.take().len(), 1);
     }
 
+    fn rejection(reason: DeepLinkRejection) -> BackendEvent {
+        BackendEvent::warn(
+            crate::backend_event::BackendModule::System,
+            crate::backend_event::codes::SYS_DEEP_LINK_REJECTED,
+            format!("clash:// link ignored: {reason}"),
+        )
+    }
+
+    #[test]
+    fn rejection_warnings_wait_for_the_page_apart_from_links() {
+        let mut q = DeepLinkQueue::default();
+        q.push_rejection(rejection(DeepLinkRejection::MissingUrl));
+        q.push(link("a"));
+        q.push_rejection(rejection(DeepLinkRejection::UrlNotHttp));
+        let messages: Vec<String> = q.take_rejections().into_iter().map(|w| w.message).collect();
+        assert_eq!(
+            messages,
+            [
+                "clash:// link ignored: no url parameter",
+                "clash:// link ignored: subscription url is not an http(s) address",
+            ]
+        );
+        // Each warning reaches the page once; links are not consumed with them.
+        assert!(q.take_rejections().is_empty());
+        assert_eq!(q.take().len(), 1);
+
+        for _ in 0..(MAX_PENDING + 2) {
+            q.push_rejection(rejection(DeepLinkRejection::Malformed));
+        }
+        assert_eq!(q.take_rejections().len(), MAX_PENDING);
+    }
+
     #[test]
     fn only_the_newest_links_are_kept() {
         let mut q = DeepLinkQueue::default();
@@ -229,6 +369,23 @@ mod tests {
         assert_eq!(q.pending.len(), MAX_PENDING);
         assert_eq!(q.take().first().map(|p| p.name.as_str()), Some("2"));
         assert_eq!(q.pending.len(), MAX_PENDING - 1);
+    }
+
+    #[test]
+    fn deep_link_arguments_are_recognised_in_any_case() {
+        assert!(is_deep_link(
+            "clash://install-config?url=https%3A%2F%2Fa.example%2Fs"
+        ));
+        assert!(is_deep_link(
+            "CLASH://install-config?url=https%3A%2F%2Fa.example%2Fs"
+        ));
+        assert!(!is_deep_link("clash:/install-config"));
+        assert!(!is_deep_link("--minimized"));
+        assert!(!is_deep_link("cl"));
+        assert!(!is_deep_link("é".repeat(8).as_str()));
+        let upper =
+            parse_deep_link("CLASH://install-config?url=https%3A%2F%2Fa.example%2Fs").unwrap();
+        assert_eq!(upper.url, "https://a.example/s");
     }
 
     #[test]
@@ -243,19 +400,28 @@ mod tests {
     #[test]
     fn test_parse_rejects_non_http() {
         let url = "clash://install-config?url=ftp%3A%2F%2Fevil.com&name=Bad";
-        assert!(parse_deep_link(url).is_none());
+        assert_eq!(
+            parse_deep_link(url).map(|p| p.url),
+            Err(DeepLinkRejection::UrlNotHttp)
+        );
     }
 
     #[test]
     fn test_parse_rejects_wrong_scheme() {
         let url = "http://install-config?url=https://example.com&name=Bad";
-        assert!(parse_deep_link(url).is_none());
+        assert_eq!(
+            parse_deep_link(url).map(|p| p.url),
+            Err(DeepLinkRejection::Malformed)
+        );
     }
 
     #[test]
     fn test_parse_missing_url_param() {
         let url = "clash://install-config?name=NoUrl";
-        assert!(parse_deep_link(url).is_none());
+        assert_eq!(
+            parse_deep_link(url).map(|p| p.url),
+            Err(DeepLinkRejection::MissingUrl)
+        );
     }
 
     #[test]
@@ -312,19 +478,19 @@ mod tests {
     #[test]
     fn test_parse_deep_link_missing_url() {
         let result = parse_deep_link("clash://install-config?name=test");
-        assert!(result.is_none());
+        assert!(result.is_err());
     }
 
     #[test]
     fn test_parse_deep_link_empty() {
         let result = parse_deep_link("");
-        assert!(result.is_none());
+        assert!(result.is_err());
     }
 
     #[test]
     fn test_parse_deep_link_invalid_scheme() {
         let result = parse_deep_link("https://example.com");
-        assert!(result.is_none());
+        assert!(result.is_err());
     }
 
     #[test]

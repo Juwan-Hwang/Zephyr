@@ -1854,6 +1854,11 @@ fn keep_backend_owned(next: &mut Settings, current: &Settings) {
         .clone_from(&current.subscription_user_agent);
 }
 
+/// Set once setup has created the config's `"main"` window; see the
+/// `RunEvent::Opened` handler.
+#[cfg(target_os = "macos")]
+static APP_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Serializes the `encrypt_configs` profile transform *and* every profile write.
 ///
 /// Held across the whole encrypt/decrypt batch, and *not* the settings lock —
@@ -2997,7 +3002,7 @@ pub fn run() {
                 show_or_recreate_main_window(app);
                 // Forward deep link arguments from the second instance to the first.
                 for arg in args {
-                    if arg.starts_with("clash://") {
+                    if deep_link::is_deep_link(&arg) {
                         deep_link::emit_deep_link(app, &arg);
                     }
                 }
@@ -3253,6 +3258,8 @@ pub fn run() {
             // Handle deep link URLs from command-line arguments
             // (protocol associations on Windows/macOS pass URLs via argv)
             deep_link::handle_cli_deep_links(app.handle());
+            #[cfg(target_os = "macos")]
+            APP_READY.store(true, Ordering::Release);
 
             // Arm Layer 1 crash recovery for the initial window (created by
             // tauri.conf.json). `recreate_main_window` arms it via `on_page_load`,
@@ -3902,6 +3909,24 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     handle_system_resume(&app_handle).await;
                 });
+            }
+            // macOS hands `clash://` links to the running app (or to the one
+            // it is launching) as an Apple event rather than as arguments.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Opened { urls } => {
+                let mut opened = false;
+                for url in urls.iter().filter(|url| url.scheme() == "clash") {
+                    deep_link::emit_deep_link(handle, url.as_str());
+                    opened = true;
+                }
+                // A link that launches Zephyr can arrive before setup has
+                // run (AppKit hands it over before it finishes launching), when
+                // `"main"` does not exist yet only because setup will create
+                // it: "recreating" it then would race setup's window. The page
+                // shows the window itself when it takes the link.
+                if opened && APP_READY.load(Ordering::Acquire) {
+                    show_or_recreate_main_window(handle);
+                }
             }
             tauri::RunEvent::Ready
             | tauri::RunEvent::MainEventsCleared
