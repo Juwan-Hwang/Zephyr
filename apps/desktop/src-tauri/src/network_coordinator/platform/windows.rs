@@ -110,8 +110,7 @@ fn dispatch_native_ip_change(ctx: &CallbackContext) {
     if ctx.shutdown.load(Ordering::Acquire) {
         return;
     }
-    let reason = NetworkChangeReason::NativeEvent("windows_unicast_ip_change".to_owned());
-    match ctx.event_tx.try_send(reason) {
+    match super::notify_native(&ctx.event_tx, "windows_unicast_ip_change") {
         Ok(()) | Err(TrySendError::Full(_)) => {
             // Non-blocking: when the channel is already full of pending events,
             // the coordinator's debounce loop will reconcile after draining them.

@@ -548,8 +548,16 @@ async fn exercise_network(
         .await
         .ok_or("permit")?;
     assert!(stale.current());
-    network::invalidate();
-    network::invalidate();
+    // A saturated actor queue must not preserve a previously verified permit.
+    let (events, _backlog) = tokio::sync::mpsc::channel(1);
+    let notify = || crate::network_coordinator::platform::notify_native(&events, "fixture");
+    notify()?;
+    let before = network::revision();
+    assert!(matches!(
+        notify(),
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+    ));
+    assert_ne!(before, network::revision());
     assert!(!stale.current());
     let (fresh, existing, unaffected) = tokio::join!(
         demand(),

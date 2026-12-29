@@ -60,6 +60,12 @@ pub async fn notify_network_change(app: AppHandle, source: Option<String>) -> Re
     if coordinator.is_shutdown() {
         return Err("Network coordinator is shutting down".to_owned());
     }
+    if matches!(
+        reason,
+        NetworkChangeReason::OnlineEvent | NetworkChangeReason::Resume
+    ) {
+        crate::kernel::supervisor::network::invalidate();
+    }
     // Manual and Resume both require forced reconciliation on failure.
     let needs_recovery = matches!(
         reason,
