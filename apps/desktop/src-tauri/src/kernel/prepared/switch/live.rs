@@ -7,6 +7,7 @@ use crate::{
         bundled::tests::{restart_switch_fixture, switch_fixture},
         extension_tests::{
             check_destination, check_http_route, crash_extension, preserved_stream, prove_stream,
+            requests_during,
         },
         Supervisor,
     },
@@ -19,6 +20,19 @@ use zephyr_kernel_install::StagedBuild;
 
 #[cfg(target_os = "linux")]
 mod interrupted;
+
+async fn while_serving<T>(
+    mixed: u16,
+    stage: &str,
+    operation: impl std::future::Future<Output = T>,
+) -> io::Result<T> {
+    // Every CONNECT has its own receiver. A reply on another connection
+    // cannot satisfy the round trip, even if the operation finishes early.
+    let request = || async move { prove_stream(preserved_stream(mixed).await?).await };
+    let (result, sent) = requests_during(Box::pin(operation), request).await?;
+    println!("PRIMARY_CONTINUITY {stage} requests={sent}");
+    Ok(result)
+}
 
 #[tokio::test]
 #[ignore = "requires isolated XDG_DATA_HOME, Xvfb, local IPv4 and pinned comparison builds"]
@@ -47,13 +61,14 @@ async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResu
     let state = app.state::<CoreState>();
     *state.0.lock().unwrap() = core;
     let stream = preserved_stream(mixed).await?;
-    let ready = check::preflight(
+    let preflight = check::preflight(
         app.clone(),
         check::Intent::Check { kind: NATIVE },
         tauri::ipc::Channel::new(|_| Ok(())),
-    )
-    .await
-    .map_err(|issue| io::Error::other(serde_json::to_string(&issue).unwrap()))?;
+    );
+    let ready = while_serving(mixed, "probe-preflight", preflight)
+        .await?
+        .map_err(|issue| io::Error::other(serde_json::to_string(&issue).unwrap()))?;
     let id = Uuid::parse_str(&ready.plan_id)?;
     assert_eq!(
         serde_json::to_value(&ready)?["managed"]["probeSlots"],
@@ -111,7 +126,7 @@ async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResu
             .await
             .map_err(|issue| io::Error::other(format!("{issue:?}")))
     };
-    let comparison_report = tokio::time::timeout(Duration::from_secs(100), async {
+    let comparison = tokio::time::timeout(Duration::from_secs(100), async {
         tokio::pin!(compare);
         // A completed report can contain failed attempts that never reached
         // the receiver. No subsequent CONNECT can arrive once probes retire.
@@ -126,9 +141,12 @@ async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResu
                 Err(io::Error::other(format!("comparison retired after {}/6 CONNECTs", received.get())))
             }
         }
-    })
-    .await
-    .map_err(|_elapsed| format!("comparison timed out after {}/6 CONNECTs", received.get()))??;
+    });
+    let comparison_report = while_serving(mixed, "probe-pair", comparison)
+        .await?
+        .map_err(|_elapsed| {
+            format!("comparison timed out after {}/6 CONNECTs", received.get())
+        })??;
     assert_eq!(
         (
             comparison_report.current.attempts,
@@ -146,23 +164,27 @@ async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResu
     assert!(comparison_report.faster.is_none());
     // Keep the next CONNECT unanswered. Cancellation must tear down the
     // actual socket and retire the inspection without starting its peer.
-    let pending = probe(app.clone(), id, 0);
-    tokio::pin!(pending);
-    let mut socket = tokio::select! {
-        socket = tokio::time::timeout(Duration::from_secs(60), accept()) => {
-            socket.map_err(|_elapsed| "cancellation probe never reached the receiver")??
-        },
-        result = &mut pending => panic!("probe ended before CONNECT: {:?}", result.err()),
-    };
-    assert!(PreparedChange::cancel(app, id).unwrap());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        assert!(matches!(pending.await, Err(Issue::Cancelled)));
-        let mut byte = [0; 1];
-        assert_eq!(socket.read(&mut byte).await?, 0);
-        Ok::<_, io::Error>(())
+    while_serving(mixed, "probe-cancel", async {
+        let pending = probe(app.clone(), id, 0);
+        tokio::pin!(pending);
+        let mut socket = tokio::select! {
+            socket = tokio::time::timeout(Duration::from_secs(60), accept()) => {
+                socket.map_err(|_elapsed| "cancellation probe never reached the receiver")??
+            },
+            result = &mut pending => panic!("probe ended before CONNECT: {:?}", result.err()),
+        };
+        assert!(PreparedChange::cancel(app, id).unwrap());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(matches!(pending.await, Err(Issue::Cancelled)));
+            let mut byte = [0; 1];
+            assert_eq!(socket.read(&mut byte).await?, 0);
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .map_err(|_elapsed| "cancelled probe did not close its socket")??;
+        TestResult::Ok(())
     })
-    .await
-    .map_err(|_elapsed| "cancelled probe did not close its socket")??;
+    .await??;
     assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
     prove_stream(stream).await?;
     assert!(
@@ -226,15 +248,15 @@ async fn preview(app: &tauri::AppHandle, scenario: Scenario, kind: KernelKind) -
     let state = app.state::<CoreState>();
     *state.0.lock().unwrap() = core;
     let tunnel = preserved_stream(mixed).await?;
-    let outcome = check::preflight(
+    let preflight = check::preflight(
         app.clone(),
         check::Intent::Preference {
             run: serde_json::from_value(serde_json::to_value(run)?)?,
             change: crate::core_manager::core::kernel_preference::Change::SetDefault { kind },
         },
         tauri::ipc::Channel::new(|_| Ok(())),
-    )
-    .await;
+    );
+    let outcome = while_serving(mixed, "switch-preflight", preflight).await?;
     let plan = if local {
         let Err(blocked) = outcome else {
             panic!("ungranted rule file was accepted")
@@ -727,11 +749,13 @@ async fn check_activation(
     } else {
         NATIVE
     };
-    assert!(start(other).await.is_err());
+    assert!(while_serving(mixed, "wrong-kernel", start(other))
+        .await?
+        .is_err());
     if kind == NATIVE {
         // The selector only supplies TCP. A UDP fallthrough to direct must
         // block activation without disrupting the original connection.
-        let Err(failure) = start(kind).await else {
+        let Err(failure) = while_serving(mixed, "unsafe-route", start(kind)).await? else {
             panic!("unprotected fallback was accepted")
         };
         assert_eq!(

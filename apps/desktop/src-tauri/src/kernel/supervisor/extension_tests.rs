@@ -2515,6 +2515,67 @@ async fn official_cold_retry_reauthorizes_previous_snapshot_at_limit() -> TestRe
 
 type StreamPair = (tokio::net::TcpStream, tokio::net::TcpStream);
 
+// Drive new connections independently of response latency. Bracket short
+// operations too, and account for every in-flight request before returning.
+pub(in crate::kernel) async fn requests_during<T, F>(
+    operation: impl std::future::Future<Output = T>,
+    request: impl Fn() -> F,
+) -> std::io::Result<(T, usize)>
+where
+    F: std::future::Future<Output = std::io::Result<()>> + Send + 'static,
+{
+    let mut requests = tokio::task::JoinSet::new();
+    let mut clock = tokio::time::interval(Duration::from_millis(20));
+    tokio::pin!(operation);
+    clock.tick().await;
+    requests.spawn(request());
+    let result = loop {
+        tokio::select! {
+            biased;
+            due = clock.tick() => {
+                assert!(due.elapsed() < Duration::from_millis(100), "native sampler stalled");
+                requests.spawn(request());
+            }
+            result = &mut operation => break result,
+        }
+    };
+    requests.spawn(request());
+    let sent = requests.len();
+    while let Some(response) = requests.join_next().await {
+        response??;
+    }
+    Ok((result, sent))
+}
+
+#[tokio::test(start_paused = true)]
+async fn continuity_sampler_counts_overlapping_requests_and_late_failures() {
+    use tokio::time::sleep;
+
+    let slow = || async {
+        sleep(Duration::from_millis(80)).await;
+        Ok(())
+    };
+    let (_, sent) = requests_during(sleep(Duration::from_millis(55)), slow)
+        .await
+        .unwrap();
+    assert_eq!(sent, 4); // 0, 20, 40 ms and the closing request.
+
+    let attempts = std::cell::Cell::new(0);
+    let late_failure = || {
+        attempts.set(attempts.get() + 1);
+        let last = attempts.get() == 2;
+        async move {
+            if last {
+                sleep(Duration::from_millis(80)).await;
+                return Err(std::io::ErrorKind::ConnectionReset.into());
+            }
+            Ok(())
+        }
+    };
+    let error = requests_during(async {}, late_failure).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+}
+
 pub(in crate::kernel) async fn preserved_stream(mixed: u16) -> std::io::Result<StreamPair> {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     let receiver = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

@@ -200,40 +200,17 @@ impl Targets {
         Ok(())
     }
 
-    // Drive new connections independently of response latency. Keep every
-    // in-flight request until it finishes, including the last one at recovery.
     async fn native_during<T>(
         &self,
         operation: impl std::future::Future<Output = Result<T>>,
     ) -> Result<(T, usize)> {
         let before = self.arrivals.native.load(Ordering::SeqCst);
-        let mut requests = tokio::task::JoinSet::new();
-        let mut clock = tokio::time::interval(Duration::from_millis(20));
         let (mixed, native) = (self.mixed, self.native);
-        tokio::pin!(operation);
-        // Bracket even a sub-tick activation with fresh native requests.
         let request = || async move { hit(mixed, native, b'N').await.map(drop) };
-        clock.tick().await;
-        requests.spawn(request());
-        let mut sent = 1;
-        let result = loop {
-            tokio::select! {
-                biased;
-                due = clock.tick() => {
-                    assert!(due.elapsed() < Duration::from_millis(100), "native sampler stalled");
-                    requests.spawn(request());
-                    sent += 1;
-                }
-                result = &mut operation => break result?,
-            }
-        };
-        requests.spawn(request());
-        sent += 1;
-        while let Some(response) = requests.join_next().await {
-            response??;
-        }
+        let (result, sent) = super::super::extension_tests::requests_during(operation, request).await?;
+        let outcome = result?;
         assert_eq!(self.arrivals.native.load(Ordering::SeqCst), before + sent);
-        Ok((result, sent))
+        Ok((outcome, sent))
     }
 
     async fn native_pair(&self, old: &mut TcpStream) -> io::Result<()> {
