@@ -810,7 +810,7 @@ async fn suspend_and_resume(
             let slot = SourceId::proxy_slot(1).ok_or("slot")?;
             let (permit, traffic, datagrams) = tokio::join!(
                 queue.acquire(slot, Instant::now() + Duration::from_secs(3)),
-                targets.suspended_traffic(native),
+                Box::pin(targets.suspended_traffic(native)),
                 targets.check_datagrams(),
             );
             assert!(permit.is_none());
