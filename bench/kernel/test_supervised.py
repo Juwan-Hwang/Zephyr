@@ -16,7 +16,7 @@ def sample(slots):
     if slots:
         row.update(helper=BUILDS[1].copy(), helpers_reclaimed=0, idle_rss_kib=65_536, release_ms=61_000,
                    traffic={'reclaimed': True, 'native_survived': True, 'cold_spawn_us': 500_000,
-                            'cold_native_requests': 27, 'fault_native_requests': 51,
+                            'cold_native_requests': 27, 'fault_native_requests': 53, 'fault_us': 1_020_000,
                             'reactivation_us': 240_001, 'reactivation_native_requests': 14,
                             'first_request_us': 505_010, 'cold_pair_ms': 506, 'recovery_ms': 999, 'warm_us': 17},
                    paired={'ticks_per_second': 100, 'warm_pairs_ns': [[51, 1_000_051]] * 30,
@@ -66,13 +66,19 @@ class SupervisorReport(unittest.TestCase):
         self.assertEqual(public_sample(old, 1, BUILDS, MULTI_UA), {'failure': 'invalid sample'})
 
     def test_replay_rejects_queued_requests_and_short_windows(self):
-        for mode, previous in [(MODE, 'linux-ordinary-rule-tcp4'),
-                               (MULTI_UA, 'linux-ordinary-multi-ua-select-naive-tcp4-v2')]:
+        for mode, previous in [(MODE, 'linux-ordinary-rule-tcp4-v2'),
+                               (MULTI_UA, 'linux-ordinary-multi-ua-select-naive-tcp4-v3')]:
             row = dict(sample(1), mode=previous)
             self.assertEqual(public_sample(row, 1, BUILDS, mode), {'failure': 'invalid sample'})
             row['mode'] = mode
             row['traffic']['cold_native_requests'] -= 1
             self.assertEqual(public_sample(row, 1, BUILDS, mode), {'failure': 'invalid sample'})
+
+    def test_fault_window_covers_rejections_as_well_as_recovery(self):
+        for change in [dict(fault_native_requests=52), dict(fault_us=998_999)]:
+            row = sample(1)
+            row['traffic'].update(change)
+            self.assertEqual(public_sample(row, 1, BUILDS), {'failure': 'invalid sample'})
 
     def test_replay_requires_one_protocol_even_for_identical_answers(self):
         identity = dict(runner_sha256='a'*64, arch='aarch64', os='linux', rounds=1, pins=BUILDS, mode=MULTI_UA)
@@ -128,14 +134,14 @@ class SupervisorReport(unittest.TestCase):
                 replay(io.BytesIO(invalid), identity)
 
     def test_serial_work_fits_without_double_counting_concurrent_demand(self):
-        for slots, minimum in [(0, 42_000), (1, 124_775_063_250)]:
+        for slots, minimum in [(0, 42_000), (1, 124_796_063_250)]:
             row = sample(slots)
             self.assertEqual(timed_sample(row, slots, BUILDS, minimum), row)
             self.assertEqual(timed_sample(row, slots, BUILDS, minimum - 1), {'failure': 'invalid sample'})
         row = sample(10)
         row['traffic']['first_request_us'] = 506_001
-        self.assertEqual(timed_sample(row, 10, BUILDS, 124_775_064_250), row)
-        self.assertEqual(timed_sample(row, 10, BUILDS, 124_775_064_249), {'failure': 'invalid sample'})
+        self.assertEqual(timed_sample(row, 10, BUILDS, 124_796_064_250), row)
+        self.assertEqual(timed_sample(row, 10, BUILDS, 124_796_064_249), {'failure': 'invalid sample'})
         self.assertEqual(timed_sample({'failure': 'timeout'}, 10, BUILDS, 1), {'failure': 'timeout'})
 
     def test_exact_limits_only_pass_the_measured_subset(self):

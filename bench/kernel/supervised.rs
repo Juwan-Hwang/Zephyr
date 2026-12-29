@@ -11,7 +11,10 @@ use tokio::{
     time::{sleep, timeout, Instant},
 };
 use zephyr_kernel::{extension::pinned_plan, managed::NativeTrust, Kernel, KernelKind, Platform};
-use zephyr_kernel_install::{recovery::BundledLaunch, StagedBuild};
+use zephyr_kernel_install::{
+    recovery::{BundledLaunch, Store},
+    StagedBuild,
+};
 
 mod datagrams {
     include!(concat!(
@@ -161,6 +164,7 @@ async fn assert_unused(listener: &TcpListener) {
 }
 
 struct Targets {
+    installation: PathBuf,
     arrivals: Arc<Arrivals>,
     mixed: u16,
     control: u16,
@@ -420,7 +424,7 @@ async fn exercise(
         None
     };
     ping(&mut quiet, b'R').await?;
-    let (recovery_ms, native_requests) = targets
+    let ((fault, recovery), native_requests) = targets
         .native_during(exercise_crash(supervisor, targets, &mut old, &mut quiet))
         .await?;
     targets.native_pair(&mut old).await?;
@@ -430,7 +434,8 @@ async fn exercise(
         "reactivation_us":reactivation.map(|(us, _)| us),
         "reactivation_native_requests":reactivation.map(|(_, count)| count),
         "fault_native_requests":native_requests,
-        "recovery_ms":recovery_ms,"reclaimed":reclaim,"native_survived":true});
+        "fault_us":fault.as_micros(),"recovery_ms":recovery.as_millis(),
+        "reclaimed":reclaim,"native_survived":true});
     Ok(sample)
 }
 
@@ -501,9 +506,18 @@ async fn exercise_crash(
     targets: &Targets,
     old: &mut TcpStream,
     dependent: &mut TcpStream,
-) -> Result<u128> {
+) -> Result<(Duration, Duration)> {
     let demand = || hit(targets.mixed, targets.extra, b'R');
     let failed = helpers(supervisor).pop().ok_or("helper disappeared")?;
+    // Either the session check or a request may discover the exit first.
+    // Deny retry admission until both dependent requests have failed closed.
+    let recovery_guard = Store::acquire(&targets.installation)?;
+    assert!(
+        matches!(Store::acquire(&targets.installation), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    );
+    let arrivals = &targets.arrivals;
+    let previous = arrivals.extra.load(Ordering::SeqCst);
+    let fault = Instant::now();
     {
         let mut process = lock(&failed.0);
         process.child.kill()?;
@@ -511,8 +525,6 @@ async fn exercise_crash(
         process.publish(status);
     }
     drop(failed);
-    let arrivals = &targets.arrivals;
-    let previous = arrivals.extra.load(Ordering::SeqCst);
     let (blocked, native, datagrams, lost) = tokio::join!(
         blocked_request(targets.mixed, targets.extra),
         ping(old, b'N'),
@@ -523,7 +535,13 @@ async fn exercise_crash(
     native?;
     assert!(lost??, "old dependent stream survived helper termination");
     assert!(blocked?, "expected explicit dependent-path rejection");
+    assert!(
+        blocked_request(targets.mixed, targets.extra).await?,
+        "retry succeeded with the recovery ledger locked"
+    );
     assert_eq!(arrivals.extra.load(Ordering::SeqCst), previous);
+    assert!(helpers(supervisor).is_empty());
+    drop(recovery_guard);
     let recovery = Instant::now();
     let ((restored, elapsed), native) = tokio::join!(
         async { (demand().await, recovery.elapsed()) },
@@ -540,7 +558,7 @@ async fn exercise_crash(
     assert_eq!(arrivals.extra.load(Ordering::SeqCst), previous + 1);
     ping(old, b'N').await?;
     assert_eq!(helpers(supervisor).len(), 1);
-    Ok(elapsed.as_millis())
+    Ok((recovery.duration_since(fault) + elapsed, elapsed))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -599,8 +617,8 @@ enum Trial {
 impl Trial {
     const fn measurement_mode(self) -> Option<&'static str> {
         match self {
-            Self::Rule => Some("linux-ordinary-rule-tcp4-v2"),
-            Self::MultiUa => Some("linux-ordinary-multi-ua-select-naive-tcp4-v3"),
+            Self::Rule => Some("linux-ordinary-rule-tcp4-v3"),
+            Self::MultiUa => Some("linux-ordinary-multi-ua-select-naive-tcp4-v4"),
             Self::Network
             | Self::Timeout
             | Self::Selection
@@ -1140,6 +1158,7 @@ async fn supervised_trial(trial: Trial) -> Result {
         bind().await?,
     );
     let mut targets = Targets {
+        installation: root.path().to_owned(),
         arrivals: Arc::default(),
         mixed: mixed.local_addr()?.port(),
         control: control.local_addr()?.port(),
@@ -1158,8 +1177,12 @@ async fn supervised_trial(trial: Trial) -> Result {
         let kind = KernelKind::SingBox;
         let pin = pinned_plan(kind)?;
         let filename = pin.url.path().rsplit('/').next().ok_or("archive")?;
-        let helper = StagedBuild::pinned(root.path(), kind, &fs::read(releases.join(filename))?)?
-            .install()?;
+        let helper = StagedBuild::pinned(
+            &targets.installation,
+            kind,
+            &fs::read(releases.join(filename))?,
+        )?
+        .install()?;
         helper_build = Some(helper.build.identity().clone());
         let receiver = exit.map(|listener| (listener, helper.build.executable()));
         let plan = PreparedBridge::prepare(

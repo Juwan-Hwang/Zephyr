@@ -15,8 +15,8 @@ from federation import percentile
 
 SLOTS = (0, 1, 10, 100)
 MAX_RECORD = 64 * 1024
-MODE = 'linux-ordinary-rule-tcp4-v2'
-MULTI_UA = 'linux-ordinary-multi-ua-select-naive-tcp4-v3'
+MODE = 'linux-ordinary-rule-tcp4-v3'
+MULTI_UA = 'linux-ordinary-multi-ua-select-naive-tcp4-v4'
 FIXTURES = {MODE: 'official_supervised_federation', MULTI_UA: 'official_supervised_multi_ua'}
 STAGES = ('initial native request', 'first helper request', 'warm request', 'recovery request')
 FAILURES = (*STAGES, 'fixture', 'timeout', 'sample count', 'invalid sample')
@@ -60,7 +60,8 @@ def metrics(row, slots, builds, mode=MODE):
     if not slots:
         return result
     traffic, paired = row['traffic'], row['paired']
-    times = ('cold_spawn_us', 'first_request_us', 'recovery_ms', 'cold_pair_ms', 'warm_us', 'reactivation_us')
+    times = ('cold_spawn_us', 'first_request_us', 'fault_us', 'recovery_ms',
+             'cold_pair_ms', 'warm_us', 'reactivation_us')
     counters = ('cold_native_requests', 'reactivation_native_requests', 'fault_native_requests')
     require(isinstance(traffic, dict) and traffic.keys() == {
         *times, *counters, 'reclaimed', 'native_survived'})
@@ -71,8 +72,9 @@ def metrics(row, slots, builds, mode=MODE):
     require(integer(row['helpers_reclaimed'], 0) == 0 and 60_000 <= integer(row['release_ms']) <= 70_000)
     for key in times:
         result[key] = [integer(traffic[key])]
+    require(traffic['fault_us'] >= traffic['recovery_ms'] * 1000)
     windows_us = (max(traffic['cold_pair_ms'] * 1000, traffic['first_request_us']),
-                  traffic['reactivation_us'], traffic['recovery_ms'] * 1000)
+                  traffic['reactivation_us'], traffic['fault_us'])
     for counter, duration in zip(counters, windows_us, strict=True):
         requests = integer(traffic[counter], 2)
         # Opening and closing writes cannot cover an in-operation slot.
@@ -131,7 +133,7 @@ def timed_sample(row, slots, builds, elapsed_ns, mode=MODE):
         minimum += (traffic['warm_us'] + traffic['reactivation_us']) * 1000
         minimum += sum(a + b for a, b in paired['warm_pairs_ns'])
         minimum += paired['native']['elapsed_ns'] + paired['assisted']['elapsed_ns']
-        minimum += (62_000 + row['release_ms'] + traffic['recovery_ms']) * 1_000_000
+        minimum += (62_000 + row['release_ms']) * 1_000_000 + traffic['fault_us'] * 1000
     return row if elapsed_ns >= minimum else {'failure': 'invalid sample'}
 
 
