@@ -15,6 +15,7 @@ import { debounce } from '../../utils/debounce.js';
 import { saveSetting } from '../settings-helpers.js';
 import { selectSegment } from '../seg-control.js';
 import { t } from '../../i18n.js';
+import { revealOrigin, revealThemeChange, skipThemeReveal } from '../theme-transition.js';
 
 /** i18n keys naming each preset accent. */
 const PRESET_NAME_KEYS = /** @type {Record<string, string>} */ ({
@@ -39,6 +40,8 @@ export function themeColorSummary(theme) {
 }
 
 let languageListenerBound = false;
+/** The theme mode picked last; a queued reveal applies it (ui/theme-transition.js). @type {string | null} */
+let requestedThemeMode = null;
 
 /**
  * Initialize theme-related settings controls.
@@ -156,6 +159,21 @@ export function initThemeSettings({
      */
     async function setThemeMode(mode, persist = true) {
         if (!themeModeMap.includes(mode)) return;
+        // A direct change (Restore Defaults, start-up) also replaces a choice
+        // a queued reveal would otherwise apply after it, and ends a reveal
+        // still drawing the old snapshot, so the change shows at once.
+        requestedThemeMode = mode;
+        skipThemeReveal();
+        await applyThemeMode(mode, persist);
+    }
+
+    /**
+     * Switch to `mode` (the reveal's own update, or a direct change).
+     * @param {string} mode
+     * @param {boolean} persist
+     */
+    async function applyThemeMode(mode, persist) {
+        if (!themeModeMap.includes(mode)) return;
         currentThemeMode = mode;
         appStore.set('currentThemeMode', mode);
         updateThemeModeUI(mode);
@@ -194,10 +212,23 @@ export function initThemeSettings({
     if (!themeModeContainer?.dataset.bound) {
         if (themeModeContainer) themeModeContainer.dataset.bound = '1';
         themeModeButtons.forEach((btn) => {
-            /** @type {HTMLElement} */ (btn).onclick = () => {
+            /** @type {HTMLElement} */ (btn).onclick = (event) => {
                 const mode = btn.getAttribute('data-theme-mode');
                 if (!mode) return;
-                void setThemeMode(mode, true);
+                // A switch that changes what is on screen grows the new theme
+                // out of the click as a circle; Auto that resolves to the same
+                // theme, or a webview without View Transitions, switches as before.
+                const flips = themeModeMap.includes(mode)
+                    && resolveThemeModeToDark(mode) !== document.documentElement.classList.contains('dark');
+                // The newest choice wins: a reveal whose update callback is
+                // still queued applies whatever was picked last, not its own.
+                requestedThemeMode = mode;
+                if (!flips) {
+                    // Nothing visible changes: a reveal still running keeps going.
+                    void applyThemeMode(mode, true);
+                    return;
+                }
+                void revealThemeChange(() => { void applyThemeMode(requestedThemeMode ?? mode, true); }, revealOrigin(event, btn));
             };
         });
     }

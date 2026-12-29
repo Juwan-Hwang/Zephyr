@@ -25,6 +25,14 @@ vi.mock('../api.js', () => ({
     closeAllConnections: vi.fn().mockResolvedValue(true),
 }));
 
+// These tests read the figures the console settles on; the count-up between
+// two figures (utils/number-tween.js, tested on its own) would only delay them.
+vi.mock('../utils/number-tween.js', () => ({
+    tweenText: (/** @type {HTMLElement | null} */ el, /** @type {string} */ text) => { if (el) el.textContent = text; },
+    // proxies.js (loaded through console-home.js) settles a glide on card clicks.
+    settleTween: () => {},
+    cancelTween: () => {},
+}));
 vi.mock('../modules/backend-events.js', () => ({
     subscribeToEvents: vi.fn().mockResolvedValue(() => {}),
     getExtLogEvents: vi.fn().mockReturnValue([]),
