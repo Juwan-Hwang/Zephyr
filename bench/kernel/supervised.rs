@@ -154,6 +154,37 @@ struct Targets {
 }
 
 impl Targets {
+    // Drive new connections independently of response latency. Keep every
+    // in-flight request until it finishes, including the last one at recovery.
+    async fn native_during<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<(T, usize)> {
+        let before = self.arrivals.native.load(Ordering::SeqCst);
+        let mut requests = tokio::task::JoinSet::new();
+        let mut clock = tokio::time::interval(Duration::from_millis(20));
+        let (mixed, native) = (self.mixed, self.native);
+        tokio::pin!(operation);
+        let mut sent = 0;
+        let result = loop {
+            tokio::select! {
+                biased;
+                due = clock.tick() => {
+                    assert!(due.elapsed() < Duration::from_millis(100), "native sampler stalled");
+                    requests.spawn(async move { hit(mixed, native, b'N').await.map(drop) });
+                    sent += 1;
+                }
+                result = &mut operation => break result?,
+            }
+        };
+        while let Some(response) = requests.join_next().await {
+            response??;
+        }
+        assert!(sent >= 2, "insufficient native traffic during fault");
+        assert_eq!(self.arrivals.native.load(Ordering::SeqCst), before + sent);
+        Ok((result, sent))
+    }
+
     async fn native_pair(&self, old: &mut TcpStream) -> io::Result<()> {
         let (fresh, existing) = tokio::join!(
             hit(self.mixed, self.native, b'N'),
@@ -286,9 +317,13 @@ async fn exercise(
         native?;
         drop(again?);
     }
-    let recovery_ms = exercise_crash(supervisor, targets, &mut old).await?;
+    let (recovery_ms, native_requests) = targets
+        .native_during(exercise_crash(supervisor, targets, &mut old))
+        .await?;
+    targets.native_pair(&mut old).await?;
     sample["traffic"] = serde_json::json!({"cold_pair_ms":first_ms,"warm_us":warm_us,
         "cold_spawn_us":ready.as_micros(),"first_request_us":ta.min(tb).as_micros(),
+        "fault_native_requests":native_requests,
         "recovery_ms":recovery_ms,"reclaimed":reclaim,"native_survived":true});
     Ok(sample)
 }
@@ -367,19 +402,17 @@ async fn exercise_crash(
     drop(failed);
     let arrivals = &targets.arrivals;
     let previous = arrivals.extra.load(Ordering::SeqCst);
-    let initial = arrivals.native.load(Ordering::SeqCst);
     let (blocked, native) = tokio::join!(
         blocked_request(targets.mixed, targets.extra),
-        targets.native_pair(old)
+        ping(old, b'N')
     );
     native?;
     assert!(blocked?, "expected explicit dependent-path rejection");
     assert_eq!(arrivals.extra.load(Ordering::SeqCst), previous);
-    assert_eq!(arrivals.native.load(Ordering::SeqCst), initial + 1);
     let recovery = Instant::now();
     let ((restored, elapsed), native) = tokio::join!(
         async { (demand().await, recovery.elapsed()) },
-        targets.native_pair(old),
+        ping(old, b'N'),
     );
     native?;
     drop(restored.map_err(|err| {
@@ -390,7 +423,6 @@ async fn exercise_crash(
         )
     })?);
     assert_eq!(arrivals.extra.load(Ordering::SeqCst), previous + 1);
-    assert_eq!(arrivals.native.load(Ordering::SeqCst), initial + 2);
     ping(old, b'N').await?;
     assert_eq!(helpers(supervisor).len(), 1);
     Ok(elapsed.as_millis())
@@ -751,6 +783,14 @@ async fn exercise_subscription(
 
 async fn exercise_timeout(supervisor: &Supervisor, targets: &Targets) -> Result {
     let mut old = hit(targets.mixed, targets.native, b'N').await?;
+    targets
+        .native_during(delayed_start(supervisor, targets, &mut old))
+        .await?;
+    targets.native_pair(&mut old).await?;
+    Ok(())
+}
+
+async fn delayed_start(supervisor: &Supervisor, targets: &Targets, old: &mut TcpStream) -> Result {
     let started = supervisor
         .stall_first_helper
         .as_ref()
@@ -765,7 +805,7 @@ async fn exercise_timeout(supervisor: &Supervisor, targets: &Targets) -> Result 
             .identity()
             .ok_or_else(|| io::Error::other("missing delayed process"))?;
         drop(child);
-        targets.native_pair(&mut old).await?;
+        ping(old, b'N').await?;
         io::Result::Ok(owner)
     };
     let (blocked, observed) = tokio::join!(blocked_request(targets.mixed, targets.extra), during);
@@ -781,12 +821,10 @@ async fn exercise_timeout(supervisor: &Supervisor, targets: &Targets) -> Result 
     .await?;
     assert!(supervisor.first_helper_ready.get().is_none());
     assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 0);
-    assert_eq!(targets.arrivals.native.load(Ordering::SeqCst), 2);
-    let (retry, native) = tokio::join!(demand(), targets.native_pair(&mut old));
+    let (retry, native) = tokio::join!(demand(), ping(old, b'N'));
     native?;
     drop(retry?);
     assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 1);
-    assert_eq!(targets.arrivals.native.load(Ordering::SeqCst), 3);
     assert_eq!(helpers(supervisor).len(), 1);
     Ok(())
 }

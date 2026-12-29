@@ -16,6 +16,7 @@ def sample(slots):
     if slots:
         row.update(helper=BUILDS[1].copy(), helpers_reclaimed=0, idle_rss_kib=65_536, release_ms=61_000,
                    traffic={'reclaimed': True, 'native_survived': True, 'cold_spawn_us': 500_000,
+                            'fault_native_requests': 50,
                             'first_request_us': 505_010, 'cold_pair_ms': 506, 'recovery_ms': 999, 'warm_us': 17},
                    paired={'ticks_per_second': 100, 'warm_pairs_ns': [[51, 1_000_051]] * 30,
                            'primary_peak_kib': 9000, 'primary_pss_kib': 8192, 'helper_peak_kib': 65_536,
@@ -115,6 +116,11 @@ class SupervisorReport(unittest.TestCase):
         self.assertFalse(group['within_measured_budgets'])
 
     def test_malformed_samples_are_not_zero_cost(self):
+        for count in [True, 0, 1, 49, 50.0]:
+            row = sample(1)
+            row['traffic']['fault_native_requests'] = count
+            with self.assertRaises(ValueError):
+                metrics(row, 1, BUILDS)
         for key, value in [('helpers_reclaimed', False), ('idle_rss_kib', 0), ('release_ms', 59_999)]:
             row = sample(1)
             row[key] = value

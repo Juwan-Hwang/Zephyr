@@ -59,7 +59,8 @@ def metrics(row, slots, builds):
         return result
     traffic, paired = row['traffic'], row['paired']
     times = ('cold_spawn_us', 'first_request_us', 'recovery_ms', 'cold_pair_ms', 'warm_us')
-    require(isinstance(traffic, dict) and traffic.keys() == {*times, 'reclaimed', 'native_survived'})
+    require(isinstance(traffic, dict) and traffic.keys() == {
+        *times, 'reclaimed', 'native_survived', 'fault_native_requests'})
     memory = ('primary_peak_kib', 'primary_pss_kib', 'helper_peak_kib', 'helper_pss_kib')
     require(isinstance(paired, dict) and paired.keys() == {
         *memory, 'native', 'assisted', 'ticks_per_second', 'warm_pairs_ns'})
@@ -67,6 +68,9 @@ def metrics(row, slots, builds):
     require(integer(row['helpers_reclaimed'], 0) == 0 and 60_000 <= integer(row['release_ms']) <= 70_000)
     for key in times:
         result[key] = [integer(traffic[key])]
+    requests = integer(traffic['fault_native_requests'], 2)
+    require(requests * 20 >= traffic['recovery_ms'])
+    result['fault_native_requests'] = [requests]
     require(traffic['cold_spawn_us'] <= traffic['first_request_us'] < (traffic['cold_pair_ms'] + 1) * 1000)
     result['idle_rss_kib'] = [integer(row['idle_rss_kib'])]
     for key in memory:
