@@ -184,6 +184,15 @@ python3 -B bench/kernel/supervised.py "$TEST_BINARY" --rounds 30 > "$LOG_DIR/b16
 python3 -B bench/kernel/supervised.py "$TEST_BINARY" --rounds 30 --verify "$LOG_DIR/b16-supervised.jsonl"
 ~~~
 
+另行采集双答 Naive 选组结果，保留相同轮数与回收检查。需要 Python 3.11 以上，`ZEPHYR_RELEASE_DIR` 与上文一致。以下命令在独立命名空间中启动测量器，复算不需要特权：
+
+~~~sh
+bash bench/kernel/isolated.sh "$(command -v python3)" -B bench/kernel/supervised.py "$TEST_BINARY" --multi-ua --rounds 30 > "$LOG_DIR/b16-naive.jsonl"
+python3 -B bench/kernel/supervised.py "$TEST_BINARY" --multi-ua --rounds 30 --verify "$LOG_DIR/b16-naive.jsonl"
+~~~
+
+双答模式分列原生 HTTP 和辅助 Naive 的延迟、吞吐、CPU，不计算跨协议差值，测试服务端不计入客户端资源。冷启动和空闲 RSS 仍核对上限。有失败或超限返回 1，否则因缺乏同协议对照返回 2，即使满 30 轮也不作为桥开销达标证据。复算必须选择采样时的模式。
+
 `--verify` 只读取同版测试程序和记录，不运行内核。按本机内核版本、架构、程序摘要、清单和指定轮数检查文件头，逐轮检查四种规模的顺序、非重叠时间窗和实际回收所需的最短时长，从每条记录复算分位数和失败计数。记录截断、重复键、额外数据或汇总不符返回 2。此检查验证内部一致性，不证明采样环境可信。
 
 按规模分别报告 p50 和 p95。`failure_counts` 区分原生首请求、辅助首请求、预热、恢复、超时和缺样等失败，不把失败轮次当作零延迟。写入 JSONL 前校验测量字段和构建摘要，只保留清单中的构建标识，不转存夹具诊断或自由格式版本字符串。

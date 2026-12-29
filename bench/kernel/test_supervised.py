@@ -4,7 +4,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from supervised import MODE, SLOTS, metrics, pins, public_sample, replay, summarize, timed_sample, trial
+from supervised import MODE, MULTI_UA, SLOTS, metrics, pins, public_sample, replay, report, summarize, timed_sample, trial
 
 
 BUILDS = pins('aarch64')
@@ -29,6 +29,55 @@ def sample(slots):
 class SupervisorReport(unittest.TestCase):
     def setUp(self):
         self.samples = {(slots, i): sample(slots) for i in range(30) for slots in SLOTS}
+
+    def test_naive_can_report_absolute_costs_but_never_http_bridge_deltas(self):
+        for row in self.samples.values():
+            row['mode'] = MULTI_UA
+        summary = summarize(self.samples, 30, BUILDS, MULTI_UA)
+        self.assertEqual(summary['mode'], MULTI_UA)
+        self.assertFalse(summary['default_on'])
+        self.assertTrue(all(not g['failed_or_missing'] and not g['within_measured_budgets']
+                            for g in summary['groups']))
+        with patch('builtins.print'):
+            self.assertEqual(report(summary), 2)
+        costs = summary['groups'][3]['metrics']
+        self.assertEqual(costs['warm_assisted_ns']['p95'], 1_000_051)
+        self.assertEqual(costs['native_cpu_seconds_per_gib']['p50'], 0.8)
+        self.assertFalse({'warm_added_ns', 'throughput_loss_pct', 'cpu_increase_pct'} & costs.keys())
+        for index in (0, 1):
+            row = self.samples[10, index]
+            row['traffic']['cold_spawn_us'] += 1
+        group = summarize(self.samples, 30, BUILDS, MULTI_UA)['groups'][2]
+        self.assertEqual(group['exceeded'], ['cold_spawn_us'])
+        row['paired']['warm_pairs_ns'][0][0] = False
+        self.assertEqual(public_sample(row, 10, BUILDS, MULTI_UA), {'failure': 'invalid sample'})
+
+    def test_replay_requires_one_protocol_even_for_identical_answers(self):
+        identity = dict(runner_sha256='a'*64, arch='aarch64', os='linux', rounds=1, pins=BUILDS, mode=MULTI_UA)
+        rows = [dict(round=0, slots=n, start_ns=i*130_000_000_000+1, end_ns=(i+1)*130_000_000_000,
+                     result=dict(sample(n), mode=MULTI_UA)) for i, n in enumerate(SLOTS)]
+        summary = summarize({(r['slots'], 0): r['result'] for r in rows}, 1, BUILDS, MULTI_UA)
+
+        def raw():
+            return io.BytesIO(b''.join(json.dumps(r).encode() + b'\n' for r in [identity, *rows, summary]))
+
+        self.assertEqual(replay(raw(), identity), summary)
+        with self.assertRaises(ValueError):
+            replay(raw(), dict(identity, mode=MODE))
+        for record in rows:
+            record['result']['mode'] = MODE
+            with self.assertRaises(ValueError):
+                replay(raw(), identity)
+            record['result']['mode'] = MULTI_UA
+
+    @patch('supervised.subprocess.run')
+    def test_naive_uses_the_selector_fixture_and_requested_size(self, run):
+        payload = dict(sample(100), mode=MULTI_UA)
+        raw = b'B16_SAMPLE ' + json.dumps(payload).encode() + b'\n'
+        run.return_value = subprocess.CompletedProcess([], 0, raw, b'')
+        self.assertEqual(trial('fixture', 100, MULTI_UA), payload)
+        self.assertIn('official_supervised_multi_ua', run.call_args.args[0])
+        self.assertEqual(run.call_args.kwargs['env']['ZEPHYR_BRIDGE_SLOTS'], '100')
 
     def test_replay_verifies_sequence_duration_identity_and_summary(self):
         identity = dict(runner_sha256='a'*64, arch='aarch64', os='linux', rounds=1, pins=BUILDS, mode=MODE)
