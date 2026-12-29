@@ -108,7 +108,7 @@ fn accepted_inodes(
         let remote = fields.next();
         if fields.next() == Some("01") {
             let pair = local.and_then(port).zip(remote.and_then(port));
-            if pair.is_some_and(|pair| pending.remove(&pair)) {
+            if pair.is_some_and(|ports| pending.remove(&ports)) {
                 // Inode zero means the connection is still on the accept queue.
                 let inode = fields.nth(5)?.parse::<u64>().ok()?;
                 if inode == 0 || !sockets.insert(format!("socket:[{inode}]").into()) {
