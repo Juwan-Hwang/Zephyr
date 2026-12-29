@@ -14,6 +14,7 @@
 import { t, currentLang } from '../../i18n.js';
 import { escapeHtml, escapeAttr } from '../../utils/sanitize.js';
 import { morphChildren } from '../../utils/dom-morph.js';
+import { observeEdgeFade } from '../../utils/edge-fade.js';
 import { navigateTo } from '../navigation.js';
 import { copyToClipboard } from '../tray.js';
 import { showNotification } from '../notifications.js';
@@ -356,7 +357,7 @@ function render() {
     // Each open evidence list scrolls on its own: kept by its service.
     const evScroll = new Map([...root.querySelectorAll('.ul-detail[id] .ul-ev-list')].map((el) => [el.closest('.ul-detail')?.id, { el, top: el.scrollTop }]));
     shownNow = new Map();
-    const markup = `${header()}<div class="ul-body custom-scrollbar">${view.mode === 'single' ? single() : compare()}</div>`;
+    const markup = `${header()}<div class="ul-body custom-scrollbar" data-smooth-scroll data-edge-fade>${view.mode === 'single' ? single() : compare()}</div>`;
     shown = shownNow;
     if (markup === lastMarkup && root.firstElementChild) return;
     lastMarkup = markup;
@@ -365,6 +366,10 @@ function render() {
     // off a scroll the user is in the middle of. Every dynamic value in the
     // markup goes through escapeHtml/escapeAttr.
     morphChildren(root, markup, { getKey: nodeKey });
+    // navigateTo('unlock') refreshed the page's fades before this body
+    // existed: register it now, so its first overflow shows without a scroll.
+    const body = root.querySelector('.ul-body');
+    if (body instanceof HTMLElement) observeEdgeFade(body);
     // Only a container that was rebuilt (it was not there to keep) has its
     // position put back: writing it on a kept one would stop a smooth scroll.
     SCROLLERS.forEach((sel, i) => {

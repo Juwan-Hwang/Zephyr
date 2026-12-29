@@ -59,6 +59,7 @@ import { exitIpSummary, closeNodeDetails, adoptNodeDetails, dropOrphanedNodeDeta
 import { initHomeProfile } from './home-profile.js';
 import { isSpeedTestBusy, onSpeedTestChange, withSpeedTestGroup } from './speed-test.js';
 import { parseSubInfo, gb } from '../utils/sub-info.js';
+import { tweenText } from '../utils/number-tween.js';
 
 /**
  * The profile a node switch is filed under, read in the switch's turn and
@@ -331,9 +332,10 @@ function setText(id, value) {
 
 function renderSpeeds() {
     const d = fmtSpeed(state.down), u = fmtSpeed(state.up);
-    setText('dz-down-val', d.val);
+    // The figures count to their new value; a unit change (KB/s → MB/s) jumps.
+    tweenText($('dz-down-val'), String(d.val), { key: d.unit });
     setText('dz-down-unit', d.unit);
-    setText('dz-up-val', u.val);
+    tweenText($('dz-up-val'), String(u.val), { key: u.unit });
     setText('dz-up-unit', u.unit);
 }
 
@@ -349,7 +351,7 @@ function renderPeaks() {
 
 function renderTotals() {
     // KPI: Lifetime traffic (accumulated since core start)
-    setText('dz-total-val', fmtBytes(state.totalDown + state.totalUp));
+    tweenText($('dz-total-val'), fmtBytes(state.totalDown + state.totalUp));
     setText('dz-total-down', fmtBytes(state.totalDown));
     setText('dz-total-up', fmtBytes(state.totalUp));
 }
@@ -413,7 +415,8 @@ function renderLatency(v, status = v > 0 ? 'value' : 'timeout') {
             el.replaceChildren(label);
             el.setAttribute('aria-busy', 'true');
         } else {
-            el.textContent = text;
+            // A measured delay counts to its new value; Timeout / — are set at once.
+            tweenText(el, text);
             el.removeAttribute('aria-busy');
         }
         el.classList.toggle('is-pending', status === 'pending');
@@ -843,11 +846,9 @@ function renderConns(/** @type {ReturnType<typeof processConnections>} */ data) 
     }
     state.conns = data.total;
     const connVal = $('dz-conn-val');
-    if (connVal) connVal.textContent = String(data.total);
-    const tcpEl = $('dz-conn-tcp');
-    if (tcpEl) tcpEl.textContent = String(data.tcpTotal);
-    const udpEl = $('dz-conn-udp');
-    if (udpEl) udpEl.textContent = String(data.total - data.tcpTotal);
+    tweenText(connVal, String(data.total));
+    tweenText($('dz-conn-tcp'), String(data.tcpTotal));
+    tweenText($('dz-conn-udp'), String(data.total - data.tcpTotal));
 
 }
 
@@ -2391,7 +2392,7 @@ function syncModeSegs(/** @type {string} */ mode) {
 // ── HTML Template ────────────────────────────────────────────────────────
 
 const TEMPLATE = `
-<div class="dz-content custom-scrollbar">
+<div class="dz-content custom-scrollbar" data-scroll-top>
     <h2 class="dz-sr-only" data-i18n="consoleTitle">Console</h2>
     <!-- Switch strip: system proxy, mode, TUN (in place of the page title) -->
     <div class="glass-card home-strip dz-strip relative z-10 shrink-0" id="dz-strip">

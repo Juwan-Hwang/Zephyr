@@ -168,7 +168,7 @@ const PAGE_HTML = `
         </div>
     </div>
     <!-- List Body -->
-    <div id="connections-list" class="flex-1 overflow-y-auto custom-scrollbar py-1 pb-1 space-y-0.5 px-2">
+    <div id="connections-list" data-edge-fade class="flex-1 overflow-y-auto custom-scrollbar py-1 pb-1 space-y-0.5 px-2">
         <!-- Empty State (Active): hidden until the first poll answers, so an
              unloaded list never flashes "No active connections". -->
         <div id="connections-empty" class="empty-state hidden">

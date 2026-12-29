@@ -160,7 +160,9 @@ html:not(.dark) ::-webkit-scrollbar-thumb:hover {
   font-weight: var(--zephyr-button-weight);
   text-transform: var(--zephyr-button-transform);
   letter-spacing: var(--zephyr-button-tracking);
-  transition-property: color, background-color, border-color, box-shadow, opacity;
+  /* scale: the press feedback below (the individual property, so it composes
+     with any transform a button already carries). */
+  transition-property: color, background-color, border-color, box-shadow, opacity, scale;
   transition-duration: var(--zephyr-time-standard);
   transition-timing-function: var(--zephyr-easing-ease-out);
   cursor: pointer;
@@ -1283,10 +1285,11 @@ html:not(.dark) .form-control:focus {
 }
 
 /* Search input focus glow */
-/* Connection list smooth scroll */
-#connections-list {
-  scroll-behavior: smooth;
-}
+/* #connections-list used to carry scroll-behavior: smooth, which animated
+   every programmatic scroll of the list even under reduced motion. Code that
+   scrolls a page list on purpose goes through ui/smooth-scroll.js
+   (smoothScrollTo), which picks the smooth or the instant behavior per call;
+   wheel smoothing for page lists lives there too. */
 
 
 /* ============================================
@@ -4239,7 +4242,9 @@ html.dark .ul-seg-btn[aria-pressed="true"]:focus-visible { box-shadow: 0 0 0 1px
 html:not(.dark) .ul-action.is-stop, html:not(.dark) .ul-action.is-stop:hover:not(:disabled) { color: color-mix(in srgb, var(--zephyr-color-danger) 80%, #000); }
 .ul-action kbd { font: 600 10px/1 var(--font-mono); padding: 2px 5px; border-radius: 4px; border: 1px solid currentColor; opacity: .55; }
 
-.ul-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; padding: 10px 4px 32px; margin: -10px -4px 0; position: relative; z-index: 10; -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px); mask-image: linear-gradient(to bottom, transparent 0, #000 14px); }
+/* Its edges fade only while there is more to scroll that way: data-edge-fade
+   (see "Edge fades"), which replaced a fixed 14px top mask. */
+.ul-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; padding: 10px 4px 32px; margin: -10px -4px 0; position: relative; z-index: 10; --edge-fade-size-top: 14px; }
 
 /* Hero: node, exit, outcome counts (also the filter) */
 .ul-hero { padding: 18px 20px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px 24px; align-items: center; flex-shrink: 0; }
@@ -4572,4 +4577,120 @@ button.ul-cell:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--zephyr
   .ul-icon-btn:focus-visible, .ul-link:focus-visible, .ul-chip:focus-visible, .ul-col-btn:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
   .ul-stat[aria-pressed="true"], .ul-chip[aria-checked="true"], .ul-seg-btn[aria-pressed="true"] { outline: 2px solid CanvasText; }
   .ul-progress-bar, .ul-entry-bar i { background: Highlight; }
+}
+
+/* ============================================
+   Interaction polish
+   ============================================ */
+
+/* ── Text selection in the accent ──
+   A translucent wash of the current accent (--accent-rgb follows the theme
+   colour, presets and custom alike). Selected text takes the primary text
+   colour: a custom accent can be as light as white or as dark as black, and
+   muted or secondary text on such a wash would drop below 4.5:1, while the
+   primary text keeps it on a 28%/36% wash in either theme. Most of the chrome is select-none (body); this shows in
+   fields, logs, rule text and the other selectable text. */
+::selection {
+  background-color: rgba(var(--accent-rgb), 0.28);
+  color: var(--zephyr-text-primary);
+}
+html.dark ::selection {
+  background-color: rgba(var(--accent-rgb), 0.36);
+}
+
+/* ── Smooth wheel scrolling (ui/smooth-scroll.js) ──
+   Lenis drives scrollTop itself while it glides: a native smooth behavior
+   on the same container would animate each of its per-frame writes. */
+.lenis.lenis-smooth {
+  scroll-behavior: auto !important;
+}
+/* Page-level scrollers keep the wheel to themselves at their ends instead of
+   chaining it to the window (no rubber-band of the whole UI on macOS, no
+   stray scroll of an outer container). */
+[data-smooth-scroll],
+[data-edge-fade] {
+  overscroll-behavior-y: contain;
+}
+
+/* ── Edge fades (utils/edge-fade.js) ──
+   A list's top edge fades out only when there is more above, its bottom edge
+   only when there is more below. The two fade lengths are registered
+   properties so they ease in and out instead of popping; where @property is
+   not supported they simply switch. No backdrop-filter is involved: the
+   lists' cards draw without blur. */
+@property --edge-fade-top {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+@property --edge-fade-bottom {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+[data-edge-fade] {
+  --edge-fade-top: 0px;
+  --edge-fade-bottom: 0px;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 var(--edge-fade-top), #000 calc(100% - var(--edge-fade-bottom)), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 var(--edge-fade-top), #000 calc(100% - var(--edge-fade-bottom)), transparent 100%);
+  transition: --edge-fade-top var(--motion-base) var(--motion-ease-out), --edge-fade-bottom var(--motion-base) var(--motion-ease-out);
+}
+[data-edge-fade].fade-top {
+  --edge-fade-top: var(--edge-fade-size-top, 16px);
+}
+[data-edge-fade].fade-bottom {
+  --edge-fade-bottom: var(--edge-fade-size-bottom, 24px);
+}
+/* A row brought into view by the keyboard (focus, scrollIntoView with
+   block: nearest) stops clear of the fade bands, so its text and focus ring
+   stay fully opaque. */
+[data-edge-fade] {
+  scroll-padding-block: var(--edge-fade-size-top, 16px) var(--edge-fade-size-bottom, 24px);
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-edge-fade] { transition: none; }
+}
+
+/* ── Press feedback ──
+   Buttons give a little under the pointer: the `scale` property composes
+   with transforms a button already has, and it is in the button system's
+   transition list, so it eases out on release. */
+@media (prefers-reduced-motion: no-preference) {
+  :is(.btn, .btn-ghost, .btn-accent, .btn-danger, .btn-warning, .btn-success, .btn-primary):active:not(:disabled, [disabled], [aria-disabled="true"], [aria-busy="true"]) {
+    scale: 0.97;
+    transition-duration: var(--zephyr-time-micro);
+  }
+}
+
+/* ── Theme switch reveal (ui/theme-transition.js) ──
+   The new theme grows as a circle out of the click while the old one gets
+   the same circle cut out of it, so the two translucent snapshots never
+   stack. While the snapshots are taken every CSS transition is paused: the
+   new theme must be captured as it ends, not as it starts to fade. Only
+   active under html.theme-revealing, which is set just for the switch. */
+@property --theme-reveal-radius {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+html.theme-revealing *,
+html.theme-revealing *::before,
+html.theme-revealing *::after {
+  transition: none !important;
+}
+html.theme-revealing::view-transition-old(root),
+html.theme-revealing::view-transition-new(root) {
+  animation: theme-reveal 450ms var(--zephyr-easing-ease-in-out) both;
+  mix-blend-mode: normal;
+}
+html.theme-revealing::view-transition-new(root) {
+  clip-path: circle(var(--theme-reveal-radius) at var(--theme-reveal-x, 50%) var(--theme-reveal-y, 50%));
+}
+html.theme-revealing::view-transition-old(root) {
+  -webkit-mask-image: radial-gradient(circle at var(--theme-reveal-x, 50%) var(--theme-reveal-y, 50%), transparent var(--theme-reveal-radius), #000 calc(var(--theme-reveal-radius) + 1px));
+  mask-image: radial-gradient(circle at var(--theme-reveal-x, 50%) var(--theme-reveal-y, 50%), transparent var(--theme-reveal-radius), #000 calc(var(--theme-reveal-radius) + 1px));
+}
+@keyframes theme-reveal {
+  from { --theme-reveal-radius: 0px; }
+  to { --theme-reveal-radius: var(--theme-reveal-r, 150vmax); }
 }
