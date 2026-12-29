@@ -297,6 +297,8 @@ jobs:
             --ignored --exact --color never --test-threads=1 \
             core_manager::core::resume::tests::official_wake_requires_a_current_owned_controller \
             kernel::supervisor::extension_tests::official_managed_handoff_rechecks_snapshot_after_commit_failure \
+            kernel::supervisor::extension_tests::official_managed_handoff_restarts_after_unexpected_exit \
+            kernel::supervisor::extension_tests::official_cold_retry_reauthorizes_previous_snapshot_at_limit \
             kernel::supervisor::routed::tests::official_routed_journal_replays_the_checked_selection_with_a_fresh_endpoint \
             kernel::supervisor::federation::supervised::official_supervised_federation \
             kernel::supervisor::federation::supervised::official_supervised_network \
@@ -304,7 +306,7 @@ jobs:
             kernel::supervisor::federation::supervised::official_supervised_subscription \
             kernel::supervisor::federation::supervised::official_supervised_start_timeout \
             | tee "$RUNNER_TEMP/supervised.log"
-          grep -F 'test result: ok. 8 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/supervised.log"
+          grep -F 'test result: ok. 10 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/supervised.log"
 
       - name: Run Rust tests (debug, with coverage)
         # cargo-llvm-cov runs the same test suite under coverage

@@ -358,7 +358,15 @@ impl Process {
 /// Dropping a cancelled start must not leave an unmanaged kernel running.
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.stop(false);
+        // A rejected commit can drop a running candidate before publication.
+        // Give its mapping writer the same bounded flush as normal retirement;
+        // only a successful exit in publish() can seal the database for reuse.
+        let graceful = self.pool.is_some()
+            || self
+                .writer
+                .as_ref()
+                .is_some_and(RuntimeLease::holds_database);
+        let _ = self.stop(graceful);
     }
 }
 

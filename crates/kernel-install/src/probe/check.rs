@@ -245,6 +245,13 @@ impl LaunchCheck {
 #[must_use]
 pub struct RuntimeLease(Option<Arc<File>>);
 
+impl RuntimeLease {
+    #[must_use]
+    pub const fn holds_database(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
 impl Drop for RuntimeLease {
     fn drop(&mut self) {
         if let Some(file) = &self.0 {

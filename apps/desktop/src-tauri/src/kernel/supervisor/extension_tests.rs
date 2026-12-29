@@ -1179,7 +1179,6 @@ fn assert_rotation(previous: &managed::AuditedConfig, current: &managed::Audited
     assert!(previous.bytes() != current.bytes());
     assert_eq!(previous.effective_output(), current.effective_output());
     assert_eq!(previous.fake_ip_database(), current.fake_ip_database());
-    assert!(previous.fake_ip_database().is_some());
 }
 
 fn check_managed_foreground(
@@ -1448,6 +1447,26 @@ fn check_managed_restart(
         target
     };
     let exit = crash_primary(state, exits, owner)?;
+    if previous.fake_ip_database().is_some() {
+        // SIGKILL cannot leave a sealed mapping history. Replaying the same
+        // profile against an empty or unverified pool would risk reassignment.
+        let writer = Store::acquire(root)?;
+        let before = writer.read()?;
+        let request = RetryRequest::schedule(&writer, &exit).unwrap();
+        let attempt = request.prepare_current(
+            writer,
+            root,
+            key,
+            &policy,
+            |_| panic!("live policy lost"),
+            &|| true,
+        );
+        assert!(matches!(attempt, Err(super::recovery::Failure::Frozen)));
+        let mut writer = Store::acquire(root)?;
+        assert_eq!(writer.read()?, before);
+        stop.execute(&mut writer, state)?;
+        return writer.require_retired();
+    }
     check_managed_cold_plan(root, key, &exit, supervisor)?;
     let request = RetryRequest::schedule(&Store::acquire(root)?, &exit).unwrap();
     std::thread::sleep(
@@ -1755,7 +1774,7 @@ impl ManagedFixture {
     }
 }
 
-async fn handoff_fixture() -> Result<HandoffFixture, Box<dyn std::error::Error>> {
+async fn handoff_fixture(fake_ip: bool) -> Result<HandoffFixture, Box<dyn std::error::Error>> {
     use crate::kernel::providers;
     let root = tempfile::tempdir()?;
     let kind = KernelKind::SingBox;
@@ -1779,7 +1798,8 @@ async fn handoff_fixture() -> Result<HandoffFixture, Box<dyn std::error::Error>>
         root.path().to_owned(),
         "domains.yaml".to_owned(),
     ));
-    let source = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: abcdefghijklmnopqrstuvwxyz012345\nmode: rule\nprofile: {{store-fake-ip: true}}\ndns: {{enable: true, enhanced-mode: fake-ip, listen: 127.0.0.1:{dns}, nameserver: [127.0.0.1:5353]}}\nproxies: []\nrule-providers:\n  local: {{type: file, behavior: domain, path: ./domains.yaml}}\nrules: ['RULE-SET,local,REJECT','DST-PORT,{blocked},REJECT','MATCH,DIRECT']\n");
+    let mode = if fake_ip { "fake-ip" } else { "redir-host" };
+    let source = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: abcdefghijklmnopqrstuvwxyz012345\nmode: rule\nprofile: {{store-fake-ip: {fake_ip}}}\ndns: {{enable: true, enhanced-mode: {mode}, listen: 127.0.0.1:{dns}, nameserver: [127.0.0.1:5353]}}\nproxies: []\nrule-providers:\n  local: {{type: file, behavior: domain, path: ./domains.yaml}}\nrules: ['RULE-SET,local,REJECT','DST-PORT,{blocked},REJECT','MATCH,DIRECT']\n");
     let input = Arc::new(providers::Input {
         source: source.clone().into(),
         controller_port: port,
@@ -1800,6 +1820,7 @@ async fn handoff_fixture() -> Result<HandoffFixture, Box<dyn std::error::Error>>
     };
     let evidence = build.evidence.clone();
     let checked = prepare(build).await.map_err(|_error| "first delivery")?;
+    assert_eq!(checked.audited().fake_ip_database().is_some(), fake_ip);
     drop((proxy, controller, resolver));
     Ok(HandoffFixture {
         root,
@@ -1866,6 +1887,16 @@ fn reject_unavailable_fallback(
 #[tokio::test]
 #[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
 async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> TestResult {
+    managed_handoff(true).await
+}
+
+#[tokio::test]
+#[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
+async fn official_managed_handoff_restarts_after_unexpected_exit() -> TestResult {
+    managed_handoff(false).await
+}
+
+async fn managed_handoff(fake_ip: bool) -> TestResult {
     use super::recovery::{managed::ManagedCandidate, Rollback};
     use crate::kernel::providers::recovery::Binding;
     use sha2::{Digest as _, Sha256};
@@ -1879,7 +1910,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         control,
         checked: first,
         repeat,
-    } = handoff_fixture().await?;
+    } = handoff_fixture(fake_ip).await?;
     let file = root.path().join("domains.yaml");
     let bytes = first.audited().bytes().to_vec();
     let key = [4; 32];
@@ -2056,6 +2087,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
             failed.err().map(|e| e.kind()),
             Some(std::io::ErrorKind::PermissionDenied)
         );
+        standby.as_ref().unwrap().confirm(None)?;
         fs::remove_file(file)?;
         let journal = store.read()?;
         assert_eq!(journal.resume(), Resume::RollBack);
@@ -2103,7 +2135,9 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
             &restored_config,
             mixed,
         )?;
-        resume_managed_claim(root.path(), &key, backup, &archived, &supervisor)?;
+        if !fake_ip {
+            resume_managed_claim(root.path(), &key, backup, &archived, &supervisor)?;
+        }
         assert!(state.lock().unwrap().run_ref().is_none());
         Ok(())
     })
@@ -2134,7 +2168,7 @@ async fn official_observing_managed_exit_restores_native() -> TestResult {
         control,
         checked,
         ..
-    } = handoff_fixture().await?;
+    } = handoff_fixture(true).await?;
     let key = [6; 32];
     let old = native_direct(root.path(), mixed, &key, ProcessOwner::primary(1))?;
     let owner = ProcessOwner::primary(3);
@@ -2344,7 +2378,7 @@ async fn official_cold_retry_reauthorizes_previous_snapshot_at_limit() -> TestRe
         control,
         checked,
         ..
-    } = handoff_fixture().await?;
+    } = handoff_fixture(false).await?;
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let key = [27; 32];
         let root = dir.path();
@@ -2622,7 +2656,7 @@ async fn official_bundled_native_managed_chain_restores_only_stable() -> TestRes
         control,
         checked,
         ..
-    } = handoff_fixture().await?;
+    } = handoff_fixture(true).await?;
     let home = tempfile::tempdir()?;
     let (supervisor, mut exits) = Supervisor::channel();
     let (core, observation) = start(home.path(), &supervisor, mixed).await?;
