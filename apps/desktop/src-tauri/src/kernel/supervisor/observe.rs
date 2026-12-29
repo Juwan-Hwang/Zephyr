@@ -180,10 +180,13 @@ impl StabilityWindow {
     }
 
     pub(crate) fn restart_observation(&mut self) {
-        drop(self.network.borrow_and_update());
+        let observed = *self.network.borrow_and_update();
+        if observed.sleeping {
+            return;
+        }
         #[cfg(target_os = "linux")]
         if let Evidence::Bundled(proof) = &mut self.evidence {
-            proof.0.reset_network();
+            proof.0.reset_network(observed.revision);
         }
         self.window = Observation::new(self.change, std::time::Instant::now());
         self.last_check = std::time::SystemTime::now();

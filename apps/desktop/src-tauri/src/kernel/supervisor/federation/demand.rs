@@ -58,7 +58,7 @@ pub struct HelperPermit {
 impl HelperPermit {
     #[must_use]
     pub fn current(&self) -> bool {
-        self.network == network::revision()
+        network::awake_at(self.network)
             && self.scope.upgrade().is_some_and(|scope| scope.current())
             && self
                 .process

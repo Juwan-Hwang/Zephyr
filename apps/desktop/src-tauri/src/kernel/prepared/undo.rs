@@ -162,7 +162,7 @@ impl Undo {
         if let Some(binding) = &self.reversal {
             let active = || {
                 !user_stopped_since(self.base.stop_epoch)
-                    && self.base.network == crate::kernel::supervisor::network::revision()
+                    && crate::kernel::supervisor::network::awake_at(self.base.network)
                     && Instant::now() < self.expires
             };
             if let RecoveryAccess::Managed { binding: prior, .. } = &self.fallback.access {

@@ -2636,7 +2636,8 @@ impl StartBasis {
     fn capture(state: &CoreState) -> Result<Self, String> {
         let core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
         Ok(Self {
-            network: crate::kernel::supervisor::network::revision(),
+            network: crate::kernel::supervisor::network::awake_revision()
+                .ok_or(CORE_START_SUPERSEDED)?,
             instance: core.instance_revision(),
             run: core.run_ref(),
             live: core.started_at().is_some() || core.process().is_some(),
@@ -3109,7 +3110,7 @@ async fn start_core_locked(
             let _permit = permit;
             let active = || {
                 STARTS.active(&caller)
-                    && basis.network == crate::kernel::supervisor::network::revision()
+                    && crate::kernel::supervisor::network::awake_at(basis.network)
                     && !user_stopped_since(startup_stop_epoch)
             };
             if !active() {

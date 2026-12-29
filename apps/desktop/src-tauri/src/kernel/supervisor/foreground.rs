@@ -62,7 +62,7 @@ impl Capture {
     }
 
     fn live(&self) -> bool {
-        self.network == network::revision()
+        network::awake_at(self.network)
             && self
                 .peer
                 .process

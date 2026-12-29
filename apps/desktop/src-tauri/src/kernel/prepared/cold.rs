@@ -606,7 +606,7 @@ pub(super) fn ordinary(
 ) -> Result<(bundled::Observation, Arc<RecoverySource>, SealedSnapshot), Issue> {
     let active = || {
         !user_stopped_since(base.stop_epoch)
-            && crate::kernel::supervisor::network::revision() == base.network
+            && crate::kernel::supervisor::network::awake_at(base.network)
     };
     let (host, observation) = observe_ordinary(app, base, capture, &active)?;
     let verified = observation.verified();

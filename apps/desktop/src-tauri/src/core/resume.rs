@@ -285,13 +285,26 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires ZEPHYR_RELEASE_DIR with the official unpacked baseline"]
     async fn official_wake_requires_a_current_owned_controller() -> std::io::Result<()> {
-        use crate::kernel::supervisor::bundled::tests::switch_fixture;
+        use crate::kernel::supervisor::bundled::{tests::switch_fixture, Capture};
         use tokio::io::AsyncReadExt as _;
         let home = tempfile::tempdir()?;
         let core = switch_fixture(home.path(), 1, false, 1).await?;
         let state = CoreState(std::sync::Mutex::new(core));
+        let before = Wake::capture(&state, network::revision()).unwrap();
+        assert_eq!(before.probe(&state).await, Health::Verified);
+        assert!(Capture::read(&state.0.lock().unwrap()).is_some());
+        network::power(true);
+        network::invalidate();
+        let suspended = Wake::capture(&state, network::revision());
+        let bundled = Capture::read(&state.0.lock().unwrap());
+        network::power(false);
+        assert!(suspended.is_none());
+        assert!(bundled.is_none());
+        assert!(!before.current(&state));
+        assert!(Capture::read(&state.0.lock().unwrap()).is_some());
         let revision = network::revision();
         let wake = Wake::capture(&state, revision).unwrap();
+        assert_eq!(wake.run, before.run);
         assert_eq!(wake.probe(&state).await, Health::Verified);
         assert!(!wake.still_stalled(&state).await);
         assert!(Wake::capture(&state, revision.wrapping_sub(1)).is_none());

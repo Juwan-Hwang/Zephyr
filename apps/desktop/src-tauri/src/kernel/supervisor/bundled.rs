@@ -72,7 +72,7 @@ impl Capture {
         }
         Some(Self {
             peer: core.process()?.primary_peer(applied.run),
-            network: super::network::revision(),
+            network: network::awake_revision()?,
             text: Arc::clone(&applied.text),
             profile: Arc::clone(profile),
             args: core.last_custom_args()?.to_vec(),
@@ -116,7 +116,7 @@ impl Capture {
             }
             *operand = name;
         }
-        self.network == super::network::revision()
+        network::awake_at(self.network)
             && self.peer.current()
             && owner.is_some_and(|pid| linux::owns_launch(pid, &command))
             && launch.confirm().is_ok()
@@ -161,7 +161,7 @@ impl Verified {
 
     async fn choices(&self, deadline: Instant) -> Option<Choices> {
         let saved = &self.capture;
-        let current = || saved.network == super::network::revision();
+        let current = || network::awake_at(saved.network);
         let read = |request: ClashRequest| async move {
             ready::read_primary(
                 &saved.peer,
@@ -199,7 +199,7 @@ impl Verified {
     async fn sample(&self, deadline: Instant, serving: bool) -> Option<Observation> {
         let capture = &self.capture;
         let peer = &capture.peer;
-        if capture.network != super::network::revision() {
+        if !network::awake_at(capture.network) {
             return None;
         }
         timeout_at(deadline, async {
@@ -214,7 +214,7 @@ impl Verified {
                     &request,
                     64 * 1024,
                     deadline,
-                    || capture.network == super::network::revision(),
+                    || network::awake_at(capture.network),
                 ),
                 ready::reject_challenge(peer, capture.port, deadline),
             );
@@ -243,9 +243,7 @@ impl Verified {
                 return None;
             }
             let choices = self.choices(deadline).await?;
-            (peer.current()
-                && capture.network == super::network::revision()
-                && Instant::now() < deadline)
+            (peer.current() && network::awake_at(capture.network) && Instant::now() < deadline)
                 .then_some(Observation {
                     verified: self.clone(),
                     facts,
@@ -294,8 +292,8 @@ pub struct Observation {
 }
 
 impl Observation {
-    pub(super) fn reset_network(&mut self) {
-        Arc::make_mut(&mut self.verified.capture).network = network::revision();
+    pub(super) fn reset_network(&mut self, revision: u64) {
+        Arc::make_mut(&mut self.verified.capture).network = revision;
     }
 
     /// Compare this complete authenticated readback with the accepted source
@@ -430,6 +428,7 @@ pub(crate) fn prepare_target(
     key: &[u8; 32],
     active: &dyn Fn() -> bool,
 ) -> io::Result<(Fallback, SealedSnapshot)> {
+    let network = network::awake_revision().ok_or_else(stale)?;
     let TargetInput {
         root,
         launch,
@@ -517,9 +516,9 @@ pub(crate) fn prepare_target(
         binding,
         check,
         text,
-        network: network::revision(),
+        network,
     };
-    if !active() {
+    if !active() || !network::awake_at(network) {
         return Err(stale());
     }
     Ok((fallback, sealed))
@@ -776,7 +775,7 @@ impl RecoveryIntent<'_> {
         key: &[u8; 32],
         active: &dyn Fn() -> bool,
     ) -> io::Result<Standby> {
-        let network = network::revision();
+        let network = network::awake_revision().ok_or_else(stale)?;
         if !active()
             || store.stop_requested()?
             || store
@@ -856,7 +855,7 @@ pub struct Restored {
 
 impl Restored {
     pub(crate) fn current(&self) -> bool {
-        self.network == network::revision()
+        network::awake_at(self.network)
             && self.applied.run == self.owner.run
             && self.applied.text.profile.is_some()
             && self.child.primary_peer(self.owner.run).current()
@@ -883,7 +882,7 @@ impl Standby {
     }
 
     pub fn confirm(&self) -> io::Result<()> {
-        if self.network != network::revision() {
+        if !network::awake_at(self.network) {
             return Err(stale());
         }
         if let Some(pool) = &self.pool {
@@ -902,7 +901,7 @@ impl Standby {
         deadline: Instant,
     ) -> io::Result<Observation> {
         let capture = &verified.capture;
-        let current = || active() && network::revision() == self.network;
+        let current = || active() && network::awake_at(self.network);
         let mut retry_ms = 2;
         let sample = loop {
             if !current() || !capture.peer.current() || Instant::now() >= deadline {
@@ -1035,7 +1034,7 @@ impl Standby {
             .stdin(lease)
             .stdout(Stdio::null())
             .stderr(closed.startup_stderr()?);
-        if !active() || self.network != network::revision() {
+        if !active() || !network::awake_at(self.network) {
             return Err(stale());
         }
         closed.confirm()?;

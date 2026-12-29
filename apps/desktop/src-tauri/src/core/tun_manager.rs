@@ -2318,12 +2318,11 @@ pub(crate) async fn restart_core_as_root_cmd(
     // cancels it: the restart asked for before that stop no longer runs.
     let stops_before = super::core_process::user_stop_begins();
     let stop_epoch = super::core_process::user_stop_count();
-    let network_epoch = network::revision();
+    let network_epoch = network::awake_revision().ok_or(STALE)?;
     let state = app.state::<super::CoreState>();
     let current = || -> Result<_, String> {
         startup::require_ordinary(&app)?;
-        if super::core_process::user_stopped_since(stop_epoch)
-            || network::revision() != network_epoch
+        if super::core_process::user_stopped_since(stop_epoch) || !network::awake_at(network_epoch)
         {
             return Err(STALE.to_owned());
         }
@@ -2350,7 +2349,7 @@ pub(crate) async fn restart_core_as_root_cmd(
         let active = || {
             STARTS.active(&caller)
                 && !super::core_process::user_stopped_since(stop_epoch)
-                && network::revision() == network_epoch
+                && network::awake_at(network_epoch)
         };
         if !active() {
             return Err(STALE.to_owned());

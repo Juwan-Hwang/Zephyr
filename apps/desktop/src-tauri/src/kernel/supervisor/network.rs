@@ -69,6 +69,7 @@ pub(crate) async fn wait_until_awake(changes: &mut watch::Receiver<Network>) -> 
         .map(|state| state.revision)
 }
 
+#[cfg(test)]
 #[must_use]
 pub(crate) fn revision() -> u64 {
     NETWORK.borrow().revision
