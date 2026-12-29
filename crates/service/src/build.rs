@@ -134,17 +134,21 @@ impl VerifiedInputs {
 mod tests {
     use super::*;
 
+    fn delivery(kernel: KernelKind) -> &'static [u8] {
+        match kernel {
+            KernelKind::Xray => b"{}",
+            KernelKind::Mihomo => {
+                b"external-controller: 127.0.0.1:9090\nsecret: abcdefghijklmnopqrstuvwxyz012345\ntun: {enable: true}\n"
+            }
+            KernelKind::SingBox => br#"{"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"abcdefghijklmnopqrstuvwxyz012345"}},"inbounds":[{"type":"tun","auto_route":true}]}"#,
+        }
+    }
+
     #[test]
     fn changed_delivery_aborts_before_open_and_forged_pin_cannot_authorize_a_binary() {
         for kernel in KernelKind::ALL {
             let bytes = b"untrusted";
-            let config = match kernel {
-                KernelKind::Xray => b"{}".as_slice(),
-                KernelKind::Mihomo => {
-                    b"external-controller: 127.0.0.1:9090\nsecret: abcdefghijklmnopqrstuvwxyz012345\ntun: {enable: true}\n".as_slice()
-                }
-                KernelKind::SingBox => br#"{"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"abcdefghijklmnopqrstuvwxyz012345"}},"inbounds":[{"type":"tun","auto_route":true}]}"#.as_slice(),
-            };
+            let config = delivery(kernel);
             let request = StartCore {
                 kernel,
                 instance: NonZeroU64::MIN,
@@ -229,7 +233,7 @@ mod tests {
                 plan.expected_sha256.as_str(),
             )
             .ok_or(ErrorCode::CoreMissing)?;
-            let config = b"guarded bytes\n";
+            let config = delivery(kernel);
             let request = StartCore::managed(NonZeroU64::MIN, &identity, config)?;
             let read = |_: &InstallPlan, name: &str, _: usize| {
                 if name == plan.install_name {

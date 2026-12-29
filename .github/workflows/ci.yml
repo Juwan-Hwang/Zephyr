@@ -70,6 +70,12 @@ jobs:
           mkdir -m 700 "$ZEPHYR_SINGBOX_DIR"
           tar -xzf "$ZEPHYR_RELEASE_DIR"/sing-box-*-linux-*.tar.gz -C "$ZEPHYR_SINGBOX_DIR" \
             --strip-components=1 --wildcards --no-wildcards-match-slash '*/sing-box' '*/libcronet.so'
+          gzip -dc "$ZEPHYR_RELEASE_DIR"/mihomo-linux-*.gz > "$ZEPHYR_RELEASE_DIR/mihomo"
+          ZEPHYR_BUNDLED_EXE="$ZEPHYR_RELEASE_DIR/mihomo" ZEPHYR_EXTENSION_EXE="$ZEPHYR_SINGBOX_DIR/sing-box" \
+            cargo test --locked -p zephyr-service -j 2 --lib -- --ignored --exact --color never \
+            build::tests::host_verifies_the_complete_official_build_and_rejects_a_changed_companion \
+            | tee "$RUNNER_TEMP/service-build-check.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/service-build-check.log"
           # The DNS fixture verifies both extracted file digests before execution.
           bash bench/kernel/isolated.sh --traffic "$(command -v python3)" -B -m unittest discover -v -s bench/kernel \
             2>&1 | tee "$RUNNER_TEMP/kernel-traffic.log"
