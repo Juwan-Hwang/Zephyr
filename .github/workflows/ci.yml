@@ -298,11 +298,12 @@ jobs:
           cargo llvm-cov --locked --no-report --lib -p Zephyr -j 2 -- \
             --ignored --exact --color never --test-threads=1 \
             kernel::supervisor::federation::supervised::official_supervised_federation \
+            kernel::supervisor::federation::supervised::official_supervised_network \
             kernel::supervisor::federation::supervised::official_supervised_selection \
             kernel::supervisor::federation::supervised::official_supervised_subscription \
             kernel::supervisor::federation::supervised::official_supervised_start_timeout \
             | tee "$RUNNER_TEMP/supervised.log"
-          grep -F 'test result: ok. 4 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/supervised.log"
+          grep -F 'test result: ok. 5 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/supervised.log"
 
       - name: Run Rust tests (debug, with coverage)
         # cargo-llvm-cov runs the same test suite under coverage

@@ -420,9 +420,16 @@ async fn official_supervised_subscription() -> Result {
     supervised_trial(Trial::Subscription).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned releases and an isolated local IPv4 fixture address"]
+async fn official_supervised_network() -> Result {
+    supervised_trial(Trial::Network).await
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Trial {
     Rule,
+    Network,
     Timeout,
     Selection,
     Subscription,
@@ -431,7 +438,7 @@ enum Trial {
 impl Trial {
     fn slots(self) -> Result<usize> {
         match self {
-            Self::Subscription => Ok(1),
+            Self::Subscription | Self::Network => Ok(1),
             // aux1 exists but is not a member of the selector.
             Self::Selection => Ok(2),
             Self::Rule | Self::Timeout => {
@@ -485,6 +492,9 @@ impl Trial {
                 )
                 .await??;
             }
+            Self::Network => {
+                timeout(deadline, exercise_network(supervisor, child, targets)).await??;
+            }
             Self::Selection => {
                 timeout(
                     deadline,
@@ -502,6 +512,71 @@ impl Trial {
         }
         Ok(serde_json::Value::Null)
     }
+}
+
+async fn exercise_network(
+    supervisor: &Supervisor,
+    primary: &ManagedChild,
+    targets: &Targets,
+) -> Result {
+    use super::super::network;
+    use zephyr_kernel::bridge::SourceId;
+
+    let queue = Arc::clone(
+        &lock(&primary.0)
+            .bridge
+            .as_ref()
+            .ok_or("bridge")?
+            .access
+            .queue,
+    );
+    let mut native = hit(targets.mixed, targets.native, b'N').await?;
+    network::invalidate();
+    targets.native_pair(&mut native).await?;
+    assert!(helpers(supervisor).is_empty());
+    assert!(supervisor.first_helper_ready.get().is_none());
+
+    let demand = || hit(targets.mixed, targets.extra, b'R');
+    let mut old = demand().await?;
+    let owner = helpers(supervisor)
+        .pop()
+        .and_then(|child| child.identity())
+        .ok_or("helper identity")?;
+    let slot = SourceId::proxy_slot(1).ok_or("slot")?;
+    let stale = queue
+        .acquire(slot, Instant::now() + Duration::from_secs(3))
+        .await
+        .ok_or("permit")?;
+    assert!(stale.current());
+    network::invalidate();
+    network::invalidate();
+    assert!(!stale.current());
+    let (fresh, existing, unaffected) = tokio::join!(
+        demand(),
+        ping(&mut old, b'R'),
+        targets.native_pair(&mut native)
+    );
+    drop(fresh?);
+    existing?;
+    unaffected?;
+    assert!(!stale.current());
+    drop(stale);
+    assert_eq!(helpers(supervisor).len(), 1);
+    assert_eq!(helpers(supervisor)[0].identity(), Some(owner));
+    ping(&mut old, b'R').await?;
+
+    let revoke = primary.federation_revoker().ok_or("grant")?;
+    revoke();
+    network::invalidate();
+    let (rejected, other) = tokio::join!(
+        blocked_request(targets.mixed, targets.extra),
+        targets.native_pair(&mut native)
+    );
+    assert!(rejected?);
+    other?;
+    assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 2);
+    assert_eq!(targets.arrivals.native.load(Ordering::SeqCst), 4);
+    Ok(())
 }
 
 async fn select_helper(

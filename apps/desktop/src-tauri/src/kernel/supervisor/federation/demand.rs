@@ -38,6 +38,7 @@ pub struct HelperQueue {
 
 struct Request {
     created: Instant,
+    network: u64,
     source: SourceId,
     deadline: Instant,
     reply: oneshot::Sender<HelperPermit>,
@@ -47,6 +48,7 @@ struct Request {
 /// one plan. Check the permit again immediately before committing a selection.
 pub struct HelperPermit {
     scope: Weak<Scope>,
+    network: u64,
     process: Weak<Mutex<Process>>,
     owner: ProcessOwner,
     closed: mpsc::UnboundedSender<SessionToken>,
@@ -56,7 +58,8 @@ pub struct HelperPermit {
 impl HelperPermit {
     #[must_use]
     pub fn current(&self) -> bool {
-        self.scope.upgrade().is_some_and(|scope| scope.current())
+        self.network == network::revision()
+            && self.scope.upgrade().is_some_and(|scope| scope.current())
             && self
                 .process
                 .upgrade()
@@ -78,16 +81,67 @@ struct Scope {
     build: VerifiedBuild,
     checked: zephyr_kernel_install::CheckedConfig,
     grant: watch::Receiver<()>,
-    network: watch::Receiver<u64>,
+    verified_network: AtomicU64,
     queue: mpsc::WeakSender<Request>,
 }
 
 impl Scope {
     fn current(&self) -> bool {
+        self.verified_network.load(Ordering::Acquire) == network::revision() && self.authorized()
+    }
+
+    fn authorized(&self) -> bool {
         self.queue.strong_count() > 0
             && matches!(self.grant.has_changed(), Ok(false))
-            && matches!(self.network.has_changed(), Ok(false))
             && self.primary.current()
+    }
+
+    /// Only the delivered, immutable projection may supply the credentials.
+    /// Never use the latest disk file, a discovered port or a cached success.
+    async fn check_primary(&self, revision: u64, until: Instant) -> Option<()> {
+        use crate::core_manager::core::core_process::extract_configured_proxy_endpoint_from_yaml;
+        use crate::kernel::control::ready;
+        use zephyr_kernel::control::{Fact, Mode};
+
+        let plan = Arc::clone(&self.plan);
+        let (port, secret, proxy) = tokio::task::spawn_blocking(move || {
+            let yaml: serde_yaml::Value = serde_yaml::from_slice(plan.primary()).ok()?;
+            let controller = yaml
+                .get("external-controller")?
+                .as_str()?
+                .parse::<std::net::SocketAddrV4>()
+                .ok()?;
+            let secret = yaml.get("secret")?.as_str()?.to_owned();
+            let proxy = extract_configured_proxy_endpoint_from_yaml(&yaml)?;
+            (controller.ip().is_loopback() && controller.port() != 0).then_some((
+                controller.port(),
+                secret,
+                proxy,
+            ))
+        })
+        .await
+        .ok()??;
+        let current = || revision == network::revision() && self.authorized();
+        let (facts, authentication) = ready::health(
+            &secret,
+            until,
+            || self.primary.connect(port, until),
+            current,
+        )
+        .await?;
+        if facts.mode != Fact::Kernel(Mode::Rule)
+            || facts.tun_enabled != Fact::Kernel(false)
+            || facts.endpoint != Fact::Kernel(Some(proxy))
+            || !current()
+        {
+            return None;
+        }
+        ready::bundled_handshake(
+            self.primary.connect(proxy.port, until).await?,
+            proxy.scheme,
+            authentication,
+        )
+        .await
     }
 
     async fn retry(self: &Arc<Self>, previous: u64, request: &Request) -> Option<Retry> {
@@ -192,6 +246,8 @@ impl HelperQueue {
             return None;
         }
         let (requests, inbox) = mpsc::channel(128);
+        let network_events = network::observe();
+        let revision = *network_events.borrow();
         let scope = Arc::new(Scope {
             supervisor: supervisor.clone(),
             primary: primary.primary_peer(run),
@@ -200,13 +256,13 @@ impl HelperQueue {
             build,
             checked,
             grant,
-            network: network::observe(),
+            verified_network: AtomicU64::new(revision),
             queue: requests.downgrade(),
         });
         if !scope.current() {
             return None;
         }
-        tokio::spawn(serve(scope, inbox));
+        tokio::spawn(serve(scope, inbox, network_events));
         Some(Self { requests })
     }
 
@@ -221,6 +277,7 @@ impl HelperQueue {
             self.requests
                 .send(Request {
                     created: Instant::now(),
+                    network: network::revision(),
                     source,
                     deadline,
                     reply,
@@ -267,10 +324,43 @@ impl Worker {
         self.idle = None;
     }
 
+    // Network changes revoke permits, not the delivery. Keep the same queue,
+    // process handles, session counts, retry ledger and reserved DNS listener.
+    async fn reconcile(&self, revision: u64, deadline: Instant) -> Option<()> {
+        if !self.scope.authorized() || revision != network::revision() {
+            return None;
+        }
+        let until = deadline.min(Instant::now() + Duration::from_secs(4));
+        let observed = network::observe();
+        let proof = async {
+            self.scope.check_primary(revision, until).await?;
+            if let Some(running) = &self.running {
+                running
+                    .child
+                    .confirm_helper(running.owner, &self.scope.plan, until)
+                    .await?;
+            }
+            Some(())
+        };
+        let mut grant = self.scope.grant.clone();
+        tokio::select! {
+            biased;
+            _ = grant.changed() => return None,
+            result = timeout_at(until, network::sample(&observed, proof)) => result.ok()?.flatten()?,
+        }
+        if revision != network::revision() || !self.scope.authorized() {
+            return None;
+        }
+        self.scope
+            .verified_network
+            .store(revision, Ordering::Release);
+        Some(())
+    }
+
     async fn request(&mut self, request: Request) {
         if request.reply.is_closed()
             || request.deadline <= Instant::now()
-            || !self.scope.current()
+            || request.network != network::revision()
             || !matches!(
                 self.scope.plan.assignments().get(&request.source),
                 Some(Assignment::Helper { .. })
@@ -284,6 +374,22 @@ impl Worker {
                 return;
             }
         }
+        if self.scope.verified_network.load(Ordering::Acquire) != request.network
+            && self
+                .reconcile(request.network, request.deadline)
+                .await
+                .is_none()
+        {
+            return;
+        }
+        if !self.scope.current() || request.reply.is_closed() || Instant::now() >= request.deadline
+        {
+            return;
+        }
+        self.admit(request).await;
+    }
+
+    async fn admit(&mut self, request: Request) {
         let ticket = if let Some((previous, when)) = self.failed {
             // Already queued hits belong to the failed attempt. Only a new
             // selection or business dial can request another admission.
@@ -355,6 +461,7 @@ impl Worker {
         self.idle = None;
         let permit = HelperPermit {
             scope: Arc::downgrade(&self.scope),
+            network: request.network,
             process: Arc::downgrade(&running.child.0),
             owner: running.owner,
             closed: self.closed.clone(),
@@ -419,9 +526,12 @@ impl Worker {
     }
 }
 
-async fn serve(scope: Arc<Scope>, mut inbox: mpsc::Receiver<Request>) {
+async fn serve(
+    scope: Arc<Scope>,
+    mut inbox: mpsc::Receiver<Request>,
+    mut network_events: watch::Receiver<u64>,
+) {
     let mut grant = scope.grant.clone();
-    let mut network_events = scope.network.clone();
     let (closed, mut releases) = mpsc::unbounded_channel();
     let mut worker = Worker {
         scope,
@@ -438,7 +548,13 @@ async fn serve(scope: Arc<Scope>, mut inbox: mpsc::Receiver<Request>) {
         tokio::select! {
             biased;
             _ = grant.changed() => break,
-            _ = network_events.changed() => break,
+            event = network_events.changed() => {
+                if event.is_err() { break; }
+                if worker.running.is_some() {
+                    let revision = *network_events.borrow_and_update();
+                    let _ = worker.reconcile(revision, Instant::now() + Duration::from_secs(4)).await;
+                }
+            }
             Some(session) = releases.recv() => {
                 if worker.lifecycle.close_session(session, worker.now()) {
                     worker.arm_idle();

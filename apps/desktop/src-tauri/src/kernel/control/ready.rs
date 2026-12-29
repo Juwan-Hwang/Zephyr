@@ -250,7 +250,7 @@ pub(crate) async fn bundled_handshake(
     (response.as_slice() == CHALLENGE).then_some(())
 }
 
-async fn health<F: std::future::Future<Output = Option<TcpStream>> + Send>(
+pub(in crate::kernel) async fn health<F: std::future::Future<Output = Option<TcpStream>> + Send>(
     secret: &str,
     until: Instant,
     connect: impl Fn() -> F + Send + Sync,
