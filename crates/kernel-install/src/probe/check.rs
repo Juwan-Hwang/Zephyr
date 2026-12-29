@@ -1180,12 +1180,23 @@ mod tests {
         drop(store);
         assert!(saved.original() == original && saved.context() == b"conditional");
         assert!(saved.effective() == source && saved.profile() == host.profile_id);
-        let open = || crate::VerifiedBuild::open(home, KernelKind::SingBox);
+        let receipt = checked.receipt();
+        let open = || crate::VerifiedBuild::reopen_files(home, checked.identity(), Some(&receipt));
         assert!(
             matches!(open()?.probe_recovery_if(b"\0\0\0\x01?", &|| true),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
         );
-        let probed = saved.probe(open()?, &|| true)?;
+        let probe = |active: &dyn Fn() -> bool| {
+            saved.probe_receipt(home, checked.identity(), &receipt, active)
+        };
+        crate::admission::HASHED.set(0);
+        assert!(matches!(probe(&|| false), Err(e) if e.kind() == io::ErrorKind::Interrupted));
+        assert_eq!(crate::admission::HASHED.get(), 0);
+        checked.probed.build.verify()?;
+        let full = crate::admission::HASHED.replace(0);
+        assert!(full > 0);
+        let probed = probe(&|| true)?;
+        assert_eq!(crate::admission::HASHED.replace(0), full);
         let restore = |scope| -> Result<_, Box<dyn Error>> {
             let plan = managed::ProviderPlan::collect(saved.effective(), saved.profile(), scope)
                 .map_err(|_issue| "providers")?;

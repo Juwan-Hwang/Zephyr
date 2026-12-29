@@ -9,7 +9,7 @@ pub use check::{check_native_privileges, CheckedConfig, LaunchCheck, RuntimeLeas
 pub use check::{BundledPool, BundledWriter};
 pub(crate) use check::{MAX_DEPENDENCIES, MAX_TOTAL};
 
-use crate::{invalid, StagedBuild, VerifiedBuild};
+use crate::{invalid, OpenedBuild, StagedBuild, VerifiedBuild};
 use std::{
     fs,
     io::{self, Read as _},
@@ -106,7 +106,10 @@ fn permissions_with(
     plan: &zephyr_kernel::dist::InstallPlan,
     pass: crate::admission::Pass<'_>,
 ) -> io::Result<Permissions> {
-    let file = crate::verify_files_with(dir, plan, pass)?;
+    inspect_permissions(crate::verify_files_with(dir, plan, pass)?)
+}
+
+fn inspect_permissions(file: fs::File) -> io::Result<Permissions> {
     #[cfg(target_os = "linux")]
     let capabilities = crate::linux::inspect(&file)?;
     drop(file);
@@ -173,22 +176,6 @@ impl VerifiedBuild {
         self.probe_using(active, prior, |build, _permissions| build.run_probe(active))
     }
 
-    #[cfg(feature = "singbox")]
-    pub(crate) fn probe_recovery_if(
-        self,
-        mut expected: &[u8],
-        active: &dyn Fn() -> bool,
-    ) -> io::Result<ProbedBuild> {
-        let grant = crate::recovery::codec::take(&mut expected, 128)?;
-        self.probe_using(active, None, |build, permissions| {
-            check_native_privileges()?;
-            if grant != permissions.grant()? {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            build.run_probe(active)
-        })
-    }
-
     pub fn probe_native_if(self, active: &dyn Fn() -> bool) -> io::Result<ProbedBuild> {
         // Even the version and minimal-config children must run without
         // privileges when a user requests a native preflight.
@@ -214,26 +201,61 @@ impl VerifiedBuild {
         run_probe: impl FnOnce(&Self, Permissions) -> io::Result<BuildFeatures>,
     ) -> io::Result<ProbedBuild> {
         check_active(active)?;
-        let permissions = permissions(&self.dir, &self.plan)?;
+        self.open_verified()?.probe_using(active, prior, run_probe)
+    }
+
+    pub(super) fn open_verified(self) -> io::Result<OpenedBuild> {
+        let executable = crate::verify_files(&self.dir, &self.plan)?;
+        Ok(OpenedBuild {
+            build: self,
+            executable,
+        })
+    }
+}
+
+impl OpenedBuild {
+    #[cfg(feature = "singbox")]
+    pub(super) fn probe_recovery_if(
+        self,
+        mut expected: &[u8],
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<ProbedBuild> {
+        let grant = crate::recovery::codec::take(&mut expected, 128)?;
+        self.probe_using(active, None, |build, permissions| {
+            check_native_privileges()?;
+            if grant != permissions.grant()? {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            build.run_probe(active)
+        })
+    }
+
+    fn probe_using(
+        self,
+        active: &dyn Fn() -> bool,
+        prior: Option<ProbeEvidence>,
+        run_probe: impl FnOnce(&VerifiedBuild, Permissions) -> io::Result<BuildFeatures>,
+    ) -> io::Result<ProbedBuild> {
+        let permissions = inspect_permissions(self.executable)?;
         check_active(active)?;
         let evidence = if let Some(cached) = prior.filter(|proof| {
-            proof.features.identity == self.identity && proof.permissions == permissions
+            proof.features.identity == self.build.identity && proof.permissions == permissions
         }) {
             cached
         } else {
             ProbeEvidence {
-                features: run_probe(&self, permissions)?,
+                features: run_probe(&self.build, permissions)?,
                 permissions,
             }
         };
         Ok(ProbedBuild {
-            build: self,
+            build: self.build,
             evidence,
         })
     }
 }
 
-fn check_active(active: &dyn Fn() -> bool) -> io::Result<()> {
+pub(crate) fn check_active(active: &dyn Fn() -> bool) -> io::Result<()> {
     if active() {
         Ok(())
     } else {

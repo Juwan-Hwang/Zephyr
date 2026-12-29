@@ -320,10 +320,33 @@ impl ManagedImage {
         build: crate::VerifiedBuild,
         active: &dyn Fn() -> bool,
     ) -> io::Result<ProbedBuild> {
-        if self.build != launch(&build)? {
+        crate::probe::check_active(active)?;
+        self.probe_opened(build.open_verified()?, active)
+    }
+
+    /// The live installation receipt supplies the pins. Inspect the executable
+    /// from that same complete verification before running the fresh probe.
+    pub fn probe_receipt(
+        &self,
+        root: &std::path::Path,
+        expected: &zephyr_kernel::BuildIdentity,
+        receipt: &crate::BuildReceipt,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<ProbedBuild> {
+        crate::probe::check_active(active)?;
+        let opened = crate::VerifiedBuild::reopen_files(root, expected, Some(receipt))?;
+        self.probe_opened(opened, active)
+    }
+
+    fn probe_opened(
+        &self,
+        opened: crate::OpenedBuild,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<ProbedBuild> {
+        if self.build != launch(&opened.build)? {
             return Err(invalid());
         }
-        let probed = build.probe_recovery_if(&self.evidence, active)?;
+        let probed = opened.probe_recovery_if(&self.evidence, active)?;
         if self.evidence != probed.evidence.recovery_evidence()? {
             return Err(invalid());
         }

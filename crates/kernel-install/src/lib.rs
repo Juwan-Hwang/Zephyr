@@ -287,6 +287,13 @@ pub struct VerifiedBuild {
     identity: BuildIdentity,
 }
 
+// Only for immediate inspection inside the installer. A VerifiedBuild handed
+// to a caller must be checked afresh when it comes back for probing.
+struct OpenedBuild {
+    build: VerifiedBuild,
+    executable: File,
+}
+
 impl VerifiedBuild {
     #[must_use]
     pub fn receipt(&self) -> BuildReceipt {
@@ -301,6 +308,14 @@ impl VerifiedBuild {
         expected: &BuildIdentity,
         receipt: Option<&BuildReceipt>,
     ) -> io::Result<Self> {
+        Self::reopen_files(root, expected, receipt).map(|opened| opened.build)
+    }
+
+    fn reopen_files(
+        root: &Path,
+        expected: &BuildIdentity,
+        receipt: Option<&BuildReceipt>,
+    ) -> io::Result<OpenedBuild> {
         let plan = match receipt {
             Some(verified) => verified.0.clone(),
             None => pinned_plan(expected.kind).map_err(io::Error::other)?,
@@ -308,7 +323,7 @@ impl VerifiedBuild {
         if pinned_identity(&plan)? != *expected {
             return Err(invalid());
         }
-        Self::open_plan(root, plan)
+        Self::open_files(root, plan)
     }
 
     pub fn open(root: &Path, kind: KernelKind) -> io::Result<Self> {
@@ -324,7 +339,11 @@ impl VerifiedBuild {
     }
 
     fn open_plan(root: &Path, plan: InstallPlan) -> io::Result<Self> {
-        Self::lookup_plan(root, plan)
+        Self::open_files(root, plan).map(|opened| opened.build)
+    }
+
+    fn open_files(root: &Path, plan: InstallPlan) -> io::Result<OpenedBuild> {
+        Self::lookup_files(root, plan)
             .map_err(|failure| {
                 if failure == transfer::Failure::Busy {
                     io::ErrorKind::WouldBlock.into()
@@ -338,6 +357,13 @@ impl VerifiedBuild {
     }
 
     fn lookup_plan(root: &Path, plan: InstallPlan) -> Result<Option<Self>, transfer::Failure> {
+        Ok(Self::lookup_files(root, plan)?.map(|opened| opened.build))
+    }
+
+    fn lookup_files(
+        root: &Path,
+        plan: InstallPlan,
+    ) -> Result<Option<OpenedBuild>, transfer::Failure> {
         use transfer::Failure;
         let mut dir = root.to_owned();
         let slot = lease::slot(&plan);
@@ -359,7 +385,7 @@ impl VerifiedBuild {
         let identity = pinned_identity(&plan).map_err(|_manifest| Failure::Store)?;
         // Only the contents of a real build directory can be repaired by
         // retirement. Never offer to remove a malformed store or lease path.
-        verify_files(&dir, &plan).map_err(|error| {
+        let executable = verify_files(&dir, &plan).map_err(|error| {
             if matches!(
                 error.kind(),
                 io::ErrorKind::InvalidData | io::ErrorKind::NotFound
@@ -369,13 +395,14 @@ impl VerifiedBuild {
                 Failure::Store
             }
         })?;
-        Ok(Some(Self {
+        let build = Self {
             root: root.to_owned(),
             _lease: guard,
             dir,
             plan,
             identity,
-        }))
+        };
+        Ok(Some(OpenedBuild { build, executable }))
     }
 
     #[must_use]

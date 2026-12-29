@@ -374,11 +374,11 @@ impl RetryRequest {
                     store,
                     key,
                     |saved| {
-                        if saved != binding.as_ref() {
+                        if saved.binding() != binding.as_ref() {
                             return Err(std::io::ErrorKind::InvalidData.into());
                         }
-                        (access.authorize)(saved)?;
-                        VerifiedBuild::reopen(root, &saved.build, Some(receipt))
+                        (access.authorize)(saved.binding())?;
+                        saved.replay_receipt(root, receipt, active)
                     },
                     active,
                 )?;
@@ -405,17 +405,17 @@ impl RetryRequest {
     /// Release the installation journal before resolving or probing the
     /// saved build. A different profile cannot lend its authorization.
     #[cfg(target_os = "linux")]
-    pub fn prepare_managed(
+    fn prepare_managed(
         self,
         store: Store,
         key: &[u8; 32],
-        resolve: impl FnOnce(&Binding) -> std::io::Result<VerifiedBuild>,
+        replay: impl FnOnce(Saved) -> std::io::Result<Delivery>,
         active: &dyn Fn() -> bool,
     ) -> Result<PreparedRetry<Binding, Delivery>, Failure> {
         self.prepare_with(store, active, |writer, id, snapshot| {
             let saved = Saved::open(&writer, key, id).map_err(|_io| Failure::Frozen)?;
             drop(writer);
-            managed_material(saved, resolve, snapshot, active)
+            managed_material(saved, replay, snapshot)
         })
     }
 
@@ -491,7 +491,11 @@ impl RetryRequest {
                     }
                 }
                 let access = authorize(saved.binding()).map_err(|_permission| Failure::Frozen)?;
-                let material = managed_material(*saved, access.resolve.as_ref(), snapshot, active)?;
+                let material = managed_material(*saved, |image| {
+                    let binding = image.binding().clone();
+                    let build = (access.resolve)(&binding)?;
+                    image.replay(build, &binding, active)
+                }, snapshot)?;
                 Ok(Restart::Managed(
                     Box::new(PreparedRetry {
                         request: self,
@@ -613,15 +617,11 @@ fn native_material(
 #[cfg(target_os = "linux")]
 fn managed_material(
     saved: Saved,
-    resolve: impl FnOnce(&Binding) -> std::io::Result<VerifiedBuild>,
+    replay: impl FnOnce(Saved) -> std::io::Result<Delivery>,
     snapshot: AdmissionFiles,
-    active: &dyn Fn() -> bool,
 ) -> Result<Material<Binding, Delivery>, Failure> {
     let binding = saved.binding().clone();
-    let build = resolve(&binding).map_err(|_io| Failure::Frozen)?;
-    let mut checked = saved
-        .replay(build, &binding, active)
-        .map_err(|_io| Failure::Frozen)?;
+    let mut checked = replay(saved).map_err(|_io| Failure::Frozen)?;
     let sockets = checked.sockets().map_err(|_io| Failure::Frozen)?;
     let launch = checked
         .verify_for_admission()
@@ -735,9 +735,8 @@ impl FallbackCheck<'_> {
                 }
                 let material = managed_material(
                     saved,
-                    |b| VerifiedBuild::reopen(self.root, &b.build, Some(receipt)),
+                    |image| image.replay_receipt(self.root, receipt, &active),
                     file,
-                    &active,
                 )
                 .map_err(|_check| ErrorKind::InvalidData)?;
                 StandbyDelivery::Managed(Box::new(material), access.clone())

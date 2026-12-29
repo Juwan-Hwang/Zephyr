@@ -273,11 +273,32 @@ impl Saved {
         if self.binding() != expected || expected.build.as_ref() != build.identity() {
             return Err(invalid());
         }
+        let probed = self.image.probe(build, active)?;
+        self.replay_probed(probed, active)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replay_receipt(
+        self,
+        root: &std::path::Path,
+        receipt: &zephyr_kernel_install::BuildReceipt,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Delivery> {
+        let probed = self
+            .image
+            .probe_receipt(root, &self.binding().build, receipt, active)?;
+        self.replay_probed(probed, active)
+    }
+
+    fn replay_probed(
+        self,
+        probed: zephyr_kernel_install::ProbedBuild,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Delivery> {
         let Self {
             image,
             context: stored,
         } = self;
-        let probed = image.probe(build, active)?;
         let context = match stored {
             Context::Clash(value) => value,
             #[cfg(target_os = "linux")]
