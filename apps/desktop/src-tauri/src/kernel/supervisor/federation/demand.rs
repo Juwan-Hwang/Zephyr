@@ -269,7 +269,8 @@ impl HelperQueue {
     /// The bounded queue holds concurrent first hits behind one checked
     /// launch. A cancelled caller cannot retain a pending or active lease.
     pub async fn acquire(&self, source: SourceId, deadline: Instant) -> Option<HelperPermit> {
-        if network::sleeping() || deadline <= Instant::now() {
+        let network = network::awake_revision()?;
+        if deadline <= Instant::now() {
             return None;
         }
         let (reply, result) = oneshot::channel();
@@ -277,7 +278,7 @@ impl HelperQueue {
             self.requests
                 .send(Request {
                     created: Instant::now(),
-                    network: network::revision(),
+                    network,
                     source,
                     deadline,
                     reply,

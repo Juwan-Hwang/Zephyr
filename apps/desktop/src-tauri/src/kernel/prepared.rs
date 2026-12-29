@@ -106,7 +106,7 @@ impl Base {
         Ok(Self {
             instance: core.instance_revision(),
             stop_epoch,
-            network: super::supervisor::network::revision(),
+            network: super::supervisor::network::awake_revision().ok_or(Issue::Stale)?,
             run: core.run_ref(),
         })
     }

@@ -79,8 +79,8 @@ impl PreparedBridge {
         trust: NativeTrust,
         active: &dyn Fn() -> bool,
     ) -> Result<Self, BridgeIssue> {
-        let revision = network::revision();
-        let current = || active() && network::revision() == revision;
+        let revision = network::awake_revision().ok_or(BridgeIssue::Delivery)?;
+        let current = || active() && network::awake_at(revision);
         if !current() || !primary.identity().version.version.pre.is_empty() {
             return Err(BridgeIssue::Delivery);
         }
@@ -140,7 +140,7 @@ impl PreparedBridge {
         primary: &ManagedChild,
         applied: &AppliedConfig,
     ) -> Option<()> {
-        if self.revision != network::revision()
+        if !network::awake_at(self.revision)
             || self.primary.confirm().is_err()
             || !linux::owns_launch(primary.identity()?, self.primary.run())
         {
@@ -158,7 +158,7 @@ impl PreparedBridge {
             self.checked,
         )?;
         let mut process = primary.0.lock().ok()?;
-        if self.revision != network::revision()
+        if !network::awake_at(self.revision)
             || process.requested
             || process.bridge.is_some()
             || process.delivery.frozen()
@@ -226,6 +226,6 @@ impl PreparedBridge {
     }
 
     pub(crate) fn current(&self) -> bool {
-        self.revision == network::revision() && self.primary.confirm().is_ok()
+        network::awake_at(self.revision) && self.primary.confirm().is_ok()
     }
 }

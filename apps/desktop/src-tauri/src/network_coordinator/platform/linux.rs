@@ -41,8 +41,8 @@ pub fn start_linux_listener(event_tx: Sender<NetworkChangeReason>, shutdown: Arc
             }
         }
         monitor.disconnect(id);
-        if let Some(resolver) = resolver {
-            resolver.cancel();
+        if let Some(watcher) = resolver {
+            watcher.cancel();
         }
     });
 }
@@ -83,11 +83,11 @@ fn watch_power(bus: &gio::DBusConnection) -> gio::WatcherId {
 // (in-place writes by the resolver). Do not read or report resolver contents.
 fn watch_resolver(path: &Path, changed: impl Fn() + Clone + 'static) -> Option<gio::FileMonitor> {
     let monitor = file_monitor(path)?;
-    let path = path.to_owned();
-    let target = RefCell::new(watch_target(&path, changed.clone()));
+    let target = RefCell::new(watch_target(path, changed.clone()));
+    let entry = path.to_owned();
     monitor.connect_changed(move |_, _, _, _| {
         changed();
-        if let Some(previous) = target.replace(watch_target(&path, changed.clone())) {
+        if let Some(previous) = target.replace(watch_target(&entry, changed.clone())) {
             previous.cancel();
         }
     });

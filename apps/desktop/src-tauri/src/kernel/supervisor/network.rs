@@ -14,12 +14,16 @@ static NETWORK: LazyLock<watch::Sender<Network>> =
     LazyLock::new(|| watch::channel(Network::default()).0);
 
 impl Network {
-    fn advance(&mut self) {
+    fn awake_revision(self) -> Option<u64> {
+        (!self.sleeping).then_some(self.revision)
+    }
+
+    const fn advance(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
 
     #[cfg(any(test, target_os = "linux", target_os = "windows", target_os = "macos"))]
-    fn power(&mut self, sleeping: bool) {
+    const fn power(&mut self, sleeping: bool) {
         self.sleeping = sleeping;
         self.advance();
         if !sleeping {
@@ -39,8 +43,12 @@ pub(crate) fn sleeping() -> bool {
 }
 
 pub(crate) fn awake_at(revision: u64) -> bool {
-    let state = NETWORK.borrow();
-    !state.sleeping && state.revision == revision
+    awake_revision() == Some(revision)
+}
+
+/// A stable revision during suspend is not evidence for a new plan.
+pub(crate) fn awake_revision() -> Option<u64> {
+    NETWORK.borrow().awake_revision()
 }
 
 pub(crate) fn invalidate() {
@@ -76,6 +84,18 @@ pub(crate) async fn sample<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plans_cannot_capture_a_sleeping_revision_even_after_a_route_change() {
+        let mut state = Network::default();
+        assert_eq!(state.awake_revision(), Some(0));
+        state.power(true);
+        assert_eq!(state.awake_revision(), None);
+        state.advance();
+        assert_eq!(state.awake_revision(), None);
+        state.power(false);
+        assert_eq!(state.awake_revision(), Some(3));
+    }
 
     #[test]
     fn coalescing_across_two_sleep_cycles_preserves_only_the_latest_wake() {
