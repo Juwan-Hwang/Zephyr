@@ -273,25 +273,19 @@ jobs:
             kernel::supervisor::extension_tests::official_cold_retry_reauthorizes_previous_snapshot_at_limit \
             kernel::supervisor::extension_tests::official_checked_child_retains_lease_until_exit \
             kernel::supervisor::extension_tests::official_fake_addresses_follow_profile_across_checked_restarts \
+            kernel::supervisor::extension_tests::official_bundled_pool_restart_never_reassigns_a_denied_address \
+            kernel::supervisor::federation::tests::official_helper_proves_each_mapping_without_dialing \
             | tee "$RUNNER_TEMP/desktop-kernel-check.log"
-          grep -F 'test result: ok. 15 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/desktop-kernel-check.log"
+          grep -F 'test result: ok. 17 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/desktop-kernel-check.log"
 
-          # A second Tauri fixture cannot own the event loop in the same process.
-          for case in \
-            official_cold_profile_reaches_the_remembered_member_until_static_confirmation \
-            official_routed_switch_reverts_the_preference_and_routes_after_a_crash \
-            official_profile_activation_routed_preserves_both_profiles_through_undo \
-            official_comparison_preserves_primary_and_reclaims_probes \
-            interrupted::official_bundled_interrupted_after_write \
-            bundled_cases::official_bundled_stale_and_busy_preserve_stream_and_allow_retry; do
-            home=$(mktemp -d "$RUNNER_TEMP/zephyr-switch.XXXXXXXX")
-            export XDG_DATA_HOME="$home/data" XDG_CONFIG_HOME="$home/config" XDG_CACHE_HOME="$home/cache"
-            mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
-            cargo llvm-cov -p Zephyr --locked --no-report --lib -j 2 -- \
-              --ignored --exact --color never --test-threads=1 "kernel::prepared::switch::live::$case" \
-              | tee "$home/result.log"
-            grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored' "$home/result.log"
-          done
+      - name: Verify isolated desktop switches and interrupted commits
+        env:
+          ZEPHYR_RELEASE_DIR: ${{ runner.temp }}/kernels
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/bench/kernel/switch_cases.sh
+        shell: bash
+        run: |
+          cargo llvm-cov -p Zephyr --locked --no-report --lib -j 2 | tee "$RUNNER_TEMP/switch-cases.log"
+          grep -Fx 'Verified 26 isolated desktop switches' "$RUNNER_TEMP/switch-cases.log"
 
       - name: Verify wake, handoff, Xray controls and supervised federation in an isolated network
         env:
