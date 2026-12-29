@@ -415,13 +415,13 @@ impl Operation {
         use crate::core_manager::{core::core_process::get_core_exe_path, resolve_app_paths};
         use crate::kernel::state::{AcceptedText, ProfileSource};
         use sha2::{Digest as _, Sha256};
-        use zephyr_kernel_install::recovery::BundledLaunch;
+        use zephyr_kernel_install::recovery::{BundledCheck, BundledLaunch, BundledSource};
 
         let active = self.work.observer();
         let app = self.app.clone();
         let base = self.base;
         let plan = self.plan;
-        let (resolved_request, text, identity) =
+        let (resolved_request, text, checked, dependencies) =
             tokio::task::spawn_blocking(move || -> Result<_, Error> {
                 if !active() {
                     return Err(Issue::Cancelled.into());
@@ -438,15 +438,48 @@ impl Operation {
                     return Err(Issue::Stale.into());
                 }
                 let mut text = AcceptedText::new(Arc::clone(&request.input.source));
+                let dependencies = launch
+                    .manifest(text.delivered().as_bytes(), &active)
+                    .map_err(|_error| Issue::Check)?;
+                let source = BundledSource {
+                    profile: &request.profile,
+                    context: plan.as_bytes(),
+                    original: original.as_bytes(),
+                    base: text.base(),
+                    effective: text.effective(),
+                    delivered: text.delivered().as_bytes(),
+                };
+                let checked = BundledCheck::prepare(
+                    &paths.app_data_dir.join("kernels"),
+                    Arc::new(launch),
+                    &source,
+                    &dependencies,
+                    request
+                        .input
+                        .speed
+                        .as_ref()
+                        .map(providers::Speed::proof)
+                        .as_ref(),
+                    &active,
+                )
+                .map_err(|_error| {
+                    if active() {
+                        Issue::Check
+                    } else {
+                        Issue::Cancelled
+                    }
+                })?;
                 text.profile = Some(Arc::new(ProfileSource {
                     name: request.profile.clone(),
                     original,
                 }));
-                Ok((request, Arc::new(text), launch.identity().clone()))
+                Ok((request, Arc::new(text), checked, dependencies))
             })
             .await
             .map_err(|_worker| Issue::Unavailable)??;
         base.require(Base::read(&self.app)?)?;
+        let identity = checked.launch().identity().clone();
+        let count = dependencies.len();
         let deadline = self
             .work
             .publish(PreparedChange {
@@ -454,7 +487,8 @@ impl Operation {
                 delivery: Delivery::Bundled {
                     request: Arc::new(resolved_request),
                     text,
-                    identity: Box::new(identity.clone()),
+                    checked: Box::new(checked),
+                    dependencies,
                 },
             })
             .map_err(Issue::from)?;
@@ -463,6 +497,7 @@ impl Operation {
             .expire(NATIVE, plan.as_u128(), deadline);
         let mut review = Review::routed(Intent::Activate, 0, 0);
         review.selector_defaults = Defaults::Unchecked;
+        review.providers = count;
         Ok(Ready::new(plan, &identity, Some(review)))
     }
     pub async fn prepare(

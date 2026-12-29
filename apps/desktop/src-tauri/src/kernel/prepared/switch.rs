@@ -90,7 +90,7 @@ impl Switch {
             return Ok(Self::Extension(Box::new(plan), access));
         }
         if let Delivery::Bundled {
-            request, identity, ..
+            request, checked, ..
         } = &change.delivery
         {
             if request.intent != Intent::Activate || request.activation.is_some() {
@@ -105,7 +105,7 @@ impl Switch {
             consent(
                 current.target,
                 &[],
-                &identity.version.raw,
+                &checked.launch().identity().version.raw,
                 current.preference.map(|c| c.edit),
                 || {
                     claim.check().map_err(Issue::from)?;

@@ -542,7 +542,8 @@ impl BundledPlan {
         let Delivery::Bundled {
             request,
             text,
-            identity,
+            checked,
+            dependencies,
         } = change.delivery
         else {
             return Err(Issue::Selection);
@@ -575,9 +576,15 @@ impl BundledPlan {
             BundledLaunch::verify(&paths.core_dir, &exe, &[], &|| true)
                 .map_err(|_error| Issue::Build)?,
         );
-        if launch.identity() != identity.as_ref() {
+        checked.confirm().map_err(|_error| Issue::Stale)?;
+        if launch.identity() != checked.launch().identity()
+            || checked.delivered() != text.delivered().as_bytes()
+        {
             return Err(Issue::Build);
         }
+        // The isolated launch check below opens the same names and requires
+        // the preview's exact digests, never a freshly accepted manifest.
+        drop(checked);
         let proxy =
             core_process::extract_configured_proxy_endpoint(text.delivered()).ok_or(Issue::Read)?;
         let snapshot = Snapshot {
@@ -608,14 +615,15 @@ impl BundledPlan {
             snapshot,
             host: request.host_revision.ok_or(Issue::Stale)?,
             text,
-            dependencies: std::collections::BTreeMap::new(),
+            dependencies,
             secret: request.input.secret.clone(),
             proxy,
             controller_port: request.input.controller_port,
             remembered: remembered.clone(),
             speed: request.input.speed.clone(),
         };
-        let fallback = bundled::prepare_target(target, &|| true).map_err(|_error| Issue::Check)?;
+        let fallback = bundled::prepare_target(target, &|| ticket.check().is_ok())
+            .map_err(|_error| Issue::Check)?;
         let binding = fallback.binding();
         let candidate = Candidate::prepare_with_target(
             owner,

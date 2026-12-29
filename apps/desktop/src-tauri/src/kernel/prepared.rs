@@ -157,7 +157,8 @@ pub enum Delivery {
     Bundled {
         request: Arc<managed::Request>,
         text: Arc<crate::kernel::state::AcceptedText>,
-        identity: Box<zephyr_kernel::BuildIdentity>,
+        checked: Box<zephyr_kernel_install::recovery::BundledCheck>,
+        dependencies: std::collections::BTreeMap<String, [u8; 32]>,
     },
     Managed {
         request: Arc<managed::Request>,

@@ -877,6 +877,72 @@ mod bundled_cases {
     mod scheduled;
 
     #[tokio::test]
+    #[ignore = "requires Xvfb and pinned Linux Xray and Mihomo builds"]
+    async fn official_bundled_previews_and_pins_local_rules() -> TestResult {
+        use crate::kernel::prepared::{native::ActivationFailure, Issue};
+        let (_dir, app) = fixture(KernelKind::Xray)?;
+        let host = app.handle();
+        let (receivers, original) = start_source(host, KernelKind::Xray).await?;
+        let expected = serde_json::from_value(serde_json::to_value(original)?)?;
+        let paths = resolve_app_paths(host)?;
+        let target = paths.profiles_dir.join("next.yaml");
+        let rules = paths.core_dir.join("local.yaml");
+        let source = fs::read_to_string(&target)?
+            .replace("'MATCH,Pick'", "'RULE-SET,local,Pick','MATCH,REJECT'")
+            + "rule-providers: {local: {type: file, behavior: domain, path: ./local.yaml}}\n";
+        fs::write(&target, &source)?;
+        let activate = || {
+            profile::activate(
+                host.clone(),
+                "next.yaml".to_owned(),
+                &expected,
+                KernelKind::Mihomo,
+                tauri::ipc::Channel::new(|_| Ok(())),
+            )
+        };
+        let stream = source_stream(&receivers).await?;
+        let state = host.state::<CoreState>();
+        let valid = "payload:\n  - 'one.invalid'\n";
+        for contents in [None, Some("payload: []\n"), Some(valid)] {
+            if let Some(value) = contents {
+                fs::write(&rules, value)?;
+            }
+            if contents == Some(valid) {
+                fs::write(&target, source.replace("MATCH,REJECT", "MATCH,Missing"))?;
+            }
+            assert!(matches!(
+                activate().await,
+                Err(ActivationFailure::Blocked {
+                    reason: check::Blocked::State(Issue::Check),
+                })
+            ));
+            assert_eq!(state.0.lock().unwrap().run_ref(), Some(original));
+        }
+        fs::write(&target, source)?;
+        let replace = Mutex::new(Some(rules.clone()));
+        assert!(host.manage(profile::ActivationBarrier(Box::new(move || {
+            if let Some(path) = replace.lock().unwrap().take() {
+                fs::write(path, "payload:\n  - 'other.invalid'\n")?;
+            }
+            Ok(())
+        }))));
+        assert!(activate().await.is_err());
+        assert_eq!(state.0.lock().unwrap().run_ref(), Some(original));
+        prove_stream(stream).await?;
+        fs::write(rules, valid)?;
+        let outcome = activate()
+            .await
+            .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+        assert!(matches!(outcome, HandoffResult::Observing { .. }));
+        delivered(receivers.mixed, b"one.invalid", &receivers.second)
+            .await
+            .map_err(io::Error::other)?;
+        let child = state.0.lock().unwrap().take_process().ok_or("retired")?;
+        child.terminate()?;
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires bench/kernel/desktop_handoff.py, Xvfb and pinned Linux kernels"]
     async fn measured_activation() -> TestResult {
         use std::{
