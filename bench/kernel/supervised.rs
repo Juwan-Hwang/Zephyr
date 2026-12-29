@@ -20,7 +20,7 @@ mod measurement {
     ));
 }
 
-type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 async fn header(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
@@ -344,7 +344,7 @@ async fn exercise(
                 }
                 sleep(Duration::from_millis(200)).await;
             }
-            Ok::<(), Box<dyn std::error::Error>>(())
+            Result::Ok(())
         })
         .await??;
         assert!(closed.elapsed() >= Duration::from_secs(60));
@@ -531,7 +531,11 @@ impl Trial {
         match self {
             Self::Rule => Some("linux-ordinary-rule-tcp4"),
             Self::MultiUa => Some("linux-ordinary-multi-ua-select-naive-tcp4"),
-            _ => None,
+            Self::Network
+            | Self::Timeout
+            | Self::Selection
+            | Self::Subscription
+            | Self::SubscriptionTraffic => None,
         }
     }
 
@@ -762,7 +766,7 @@ async fn choose(
             .await
             .ok_or("selectors")?;
         let view: serde_json::Value = serde_json::from_slice(&bytes)?;
-        Ok::<_, Box<dyn std::error::Error>>(view["proxies"]["pick"]["now"].clone())
+        Result::Ok(view["proxies"]["pick"]["now"].clone())
     };
     assert_eq!(selected().await?, "native");
     assert!(resolve("aux1").await.is_err());
