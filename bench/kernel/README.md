@@ -201,7 +201,7 @@ ZEPHYR_RELEASE_DIR=/workspace/tools/kernels ZEPHYR_SINGBOX_DIR=/path/to/verified
 
 CI 用 `bash bench/kernel/isolated.sh "$TEST_BINARY" --ignored --test-threads=1 official_supervised_` 运行七个功能场景。此方式只需指定 `ZEPHYR_RELEASE_DIR`，另需 `iproute2`、OpenSSL 3 和免交互 sudo。仅为新建独立网络和挂载命名空间、配置 lo 及挂载临时证书目录而提权，恢复原用户身份后再签发证书并启动测试程序。该空间没有外网路由，默认一个辅助节点（选组用两个），不参与性能验收。
 
-`official_supervised_network` 在未命中和已有业务时注入网络代变化，核对旧许可失效、空闲时不启动、在用时不换进程、两条旧流与新请求均走原出口。撤销授权后再注入网络事件，辅助路径必须明确拒绝，原生流量继续。这里只检验监督器接收事件后的行为，不代表已在物理换网或系统休眠期间验证连续性。
+`official_supervised_network` 在辅助核未启动和已有业务时分别模拟休眠并更换网络代。休眠中内部许可和真实 CONNECT 均须被拒，辅助出口不得新增连接。唤醒后首个请求必须命中原指定出口；已有辅助进程及旧流应保留，旧许可不得复用。两个窗口均从休眠前到唤醒首答后独立检查每 20 ms 的原生新请求和原生旧流，`B16_WAKE` 分列新请求数。另在事件队列已满、撤销授权后分别注入网络事件，核对前者旧许可失效但业务仍通，后者只阻断辅助路径。这里只检验监督器接收事件后的行为，不代表已在物理换网或系统休眠期间验证连续性。
 
 功能演练在原生、辅助和 DNS 目标端口各设 IPv4、IPv6 UDP 收集端。先直发对照包核实六个接收端，再通过主核 SOCKS5 UDP 关联分开发送普通报文、模拟 STUN Binding、DNS A 和 AAAA。未命中、强杀后、启动延迟中、休眠与换网代变化、场景结束分别核对本代主核 `NETWORK,UDP,REJECT` 恰好新增八次命中，收集端零到达。此处验证拒绝策略，不代表支持 UDP 联邦或系统级防漏。规则和双答的 `ZEPHYR_BRIDGE_MEASURE=1` 性能轮不注入这些额外流量，须另跑功能演练。
 

@@ -702,7 +702,8 @@ impl Trial {
                 timeout(deadline, operation).await??;
             }
             Self::Network => {
-                timeout(deadline, exercise_network(supervisor, child, targets)).await??;
+                let network = Box::pin(exercise_network(supervisor, child, targets));
+                timeout(deadline, network).await??;
             }
             Self::Selection => {
                 timeout(
@@ -723,44 +724,66 @@ impl Trial {
     }
 }
 
-async fn exercise_network(
+async fn suspend_and_resume(
     supervisor: &Supervisor,
-    primary: &ManagedChild,
+    queue: &super::HelperQueue,
     targets: &Targets,
+    native: &mut TcpStream,
+) -> Result<(TcpStream, usize)> {
+    use super::super::network;
+    use zephyr_kernel::bridge::SourceId;
+
+    // Restore the process-wide power state even on a timeout or failed assertion.
+    struct Wake;
+    impl Drop for Wake {
+        fn drop(&mut self) {
+            network::power(false);
+        }
+    }
+
+    let before = targets.arrivals.extra.load(Ordering::SeqCst);
+    let (first, requests) = targets
+        .native_during(async {
+            network::power(true);
+            let wake = Wake;
+            network::invalidate();
+            let slot = SourceId::proxy_slot(1).ok_or("slot")?;
+            let (permit, blocked, existing, datagrams) = tokio::join!(
+                queue.acquire(slot, Instant::now() + Duration::from_secs(3)),
+                blocked_request(targets.mixed, targets.extra),
+                ping(native, b'N'),
+                targets.check_datagrams(),
+            );
+            assert!(permit.is_none());
+            assert!(blocked?, "dependent request admitted during suspend");
+            existing?;
+            datagrams?;
+            assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), before);
+            drop(wake);
+            ping(native, b'N').await?;
+            if before == 0 {
+                assert!(helpers(supervisor).is_empty());
+                assert!(supervisor.first_helper_ready.get().is_none());
+            }
+            let first = hit(targets.mixed, targets.extra, b'R').await?;
+            ping(native, b'N').await?;
+            Ok(first)
+        })
+        .await?;
+    assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), before + 1);
+    println!("B16_WAKE previous_arrivals={before} native_requests={requests}");
+    Ok((first, requests))
+}
+
+async fn saturated_network_change(
+    queue: &super::HelperQueue,
+    targets: &Targets,
+    old: &mut TcpStream,
+    native: &mut TcpStream,
 ) -> Result {
     use super::super::network;
     use zephyr_kernel::bridge::SourceId;
 
-    let queue = Arc::clone(
-        &lock(&primary.0)
-            .bridge
-            .as_ref()
-            .ok_or("bridge")?
-            .access
-            .queue,
-    );
-    let mut native = hit(targets.mixed, targets.native, b'N').await?;
-    network::power(true);
-    network::invalidate();
-    targets.check_datagrams().await?;
-    assert!(queue
-        .acquire(
-            SourceId::proxy_slot(1).ok_or("slot")?,
-            Instant::now() + Duration::from_secs(3)
-        )
-        .await
-        .is_none());
-    network::power(false);
-    targets.native_pair(&mut native).await?;
-    assert!(helpers(supervisor).is_empty());
-    assert!(supervisor.first_helper_ready.get().is_none());
-
-    let demand = || hit(targets.mixed, targets.extra, b'R');
-    let mut old = demand().await?;
-    let owner = helpers(supervisor)
-        .pop()
-        .and_then(|child| child.identity())
-        .ok_or("helper identity")?;
     let slot = SourceId::proxy_slot(1).ok_or("slot")?;
     let stale = queue
         .acquire(slot, Instant::now() + Duration::from_secs(3))
@@ -779,9 +802,9 @@ async fn exercise_network(
     assert_ne!(before, network::revision());
     assert!(!stale.current());
     let (fresh, existing, unaffected, datagrams) = tokio::join!(
-        demand(),
-        ping(&mut old, b'R'),
-        targets.native_pair(&mut native),
+        hit(targets.mixed, targets.extra, b'R'),
+        ping(old, b'R'),
+        targets.native_pair(native),
         targets.check_datagrams(),
     );
     datagrams?;
@@ -789,7 +812,48 @@ async fn exercise_network(
     existing?;
     unaffected?;
     assert!(!stale.current());
-    drop(stale);
+    Ok(())
+}
+
+async fn exercise_network(
+    supervisor: &Supervisor,
+    primary: &ManagedChild,
+    targets: &Targets,
+) -> Result {
+    use super::super::network;
+    use zephyr_kernel::bridge::SourceId;
+
+    let queue = Arc::clone(
+        &lock(&primary.0)
+            .bridge
+            .as_ref()
+            .ok_or("bridge")?
+            .access
+            .queue,
+    );
+    let mut native = hit(targets.mixed, targets.native, b'N').await?;
+    assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 0);
+    let (mut old, cold) = suspend_and_resume(supervisor, &queue, targets, &mut native).await?;
+    targets.native_pair(&mut native).await?;
+    let owner = helpers(supervisor)
+        .pop()
+        .and_then(|child| child.identity())
+        .ok_or("helper identity")?;
+    let slot = SourceId::proxy_slot(1).ok_or("slot")?;
+    let sleeping = queue
+        .acquire(slot, Instant::now() + Duration::from_secs(3))
+        .await
+        .ok_or("pre-suspend permit")?;
+    assert!(sleeping.current());
+    let (resumed, warm) = suspend_and_resume(supervisor, &queue, targets, &mut native).await?;
+    drop(resumed);
+    assert!(!sleeping.current());
+    drop(sleeping);
+    ping(&mut old, b'R').await?;
+    assert_eq!(helpers(supervisor).len(), 1);
+    assert_eq!(helpers(supervisor)[0].identity(), Some(owner));
+
+    saturated_network_change(&queue, targets, &mut old, &mut native).await?;
     assert_eq!(helpers(supervisor).len(), 1);
     assert_eq!(helpers(supervisor)[0].identity(), Some(owner));
     ping(&mut old, b'R').await?;
@@ -803,8 +867,11 @@ async fn exercise_network(
     );
     assert!(rejected?);
     other?;
-    assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 2);
-    assert_eq!(targets.arrivals.native.load(Ordering::SeqCst), 4);
+    assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        targets.arrivals.native.load(Ordering::SeqCst),
+        4 + cold + warm
+    );
     Ok(())
 }
 
