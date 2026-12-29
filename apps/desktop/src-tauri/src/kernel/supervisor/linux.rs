@@ -88,47 +88,77 @@ fn loopback(mapped: bool) -> String {
     }
 }
 
-fn accepted_inode(server: u16, client: u16, mapped: bool) -> Option<u64> {
+fn accepted_inodes(
+    pending: &mut std::collections::BTreeSet<(u16, u16)>,
+    sockets: &mut std::collections::BTreeSet<std::path::PathBuf>,
+    mapped: bool,
+) -> Option<()> {
     let table = if mapped {
         "/proc/self/net/tcp6"
     } else {
         "/proc/self/net/tcp"
     };
-    let ip = loopback(mapped);
-    let local = format!("{ip}:{server:04X}");
-    let remote = format!("{ip}:{client:04X}");
+    let prefix = format!("{}:", loopback(mapped));
+    let port = |field: &str| u16::from_str_radix(field.strip_prefix(&prefix)?, 16).ok();
     let mut rows = BufReader::new(std::fs::File::open(table).ok()?);
     let mut row = String::new();
-    while rows.read_line(&mut row).ok()? != 0 {
+    while !pending.is_empty() && rows.read_line(&mut row).ok()? != 0 {
         let mut fields = row.split_ascii_whitespace().skip(1);
-        if fields.next() == Some(local.as_str())
-            && fields.next() == Some(remote.as_str())
-            && fields.next() == Some("01")
-        {
-            // Inode zero means the connection is still on the accept queue.
-            return fields.nth(5)?.parse::<u64>().ok().filter(|n| *n != 0);
+        let local = fields.next();
+        let remote = fields.next();
+        if fields.next() == Some("01") {
+            let pair = local.and_then(port).zip(remote.and_then(port));
+            if pair.is_some_and(|pair| pending.remove(&pair)) {
+                // Inode zero means the connection is still on the accept queue.
+                let inode = fields.nth(5)?.parse::<u64>().ok()?;
+                if inode == 0 || !sockets.insert(format!("socket:[{inode}]").into()) {
+                    return None;
+                }
+            }
         }
         row.clear();
     }
-    None
+    Some(())
 }
 
 /// The caller holds the connected client socket across this observation.
 /// Checking only the listening port would admit a different accepted peer
 /// during a restart or when several listeners share the port.
 pub(super) fn owns_peer(process: OwnedPid, server: u16, client: u16) -> bool {
-    if server == client || identity(process.pid) != Some(process) {
+    owns_peers(process, &[(server, client)])
+}
+
+/// All client sockets must remain open until this proof completes. Neither
+/// an earlier batch nor an earlier retry can supply a missing descriptor.
+pub(super) fn owns_peers(process: OwnedPid, peers: &[(u16, u16)]) -> bool {
+    use std::collections::BTreeSet;
+    if peers.is_empty()
+        || peers.iter().any(|(server, client)| server == client)
+        || identity(process.pid) != Some(process)
+    {
         return false;
     }
-    let Some(inode) =
-        accepted_inode(server, client, false).or_else(|| accepted_inode(server, client, true))
-    else {
+    let mut pending = peers.iter().copied().collect::<BTreeSet<_>>();
+    let mut sockets = BTreeSet::new();
+    if pending.len() != peers.len() {
         return false;
-    };
-    let socket = std::path::PathBuf::from(format!("socket:[{inode}]"));
+    }
+    for mapped in [false, true] {
+        if pending.is_empty() {
+            break;
+        }
+        if accepted_inodes(&mut pending, &mut sockets, mapped).is_none() {
+            return false;
+        }
+    }
+    if !pending.is_empty() {
+        return false;
+    }
     std::fs::read_dir(format!("/proc/{}/fd", process.pid)).is_ok_and(|fds| {
-        fds.flatten()
-            .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == socket))
+        fds.flatten().any(|fd| {
+            std::fs::read_link(fd.path())
+                .is_ok_and(|target| sockets.remove(&target) && sockets.is_empty())
+        })
     }) && identity(process.pid) == Some(process)
 }
 
@@ -330,6 +360,62 @@ mod tests {
         assert!(!owns_peer(owner, server, server));
         drop(accepted);
         assert!(!owns_peer(owner, server, client));
+        Ok(())
+    }
+
+    #[test]
+    fn batch_requires_every_accepted_peer_in_the_same_process() -> std::io::Result<()> {
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        let owner = identity(std::process::id()).unwrap();
+        let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let a = TcpStream::connect(first.local_addr()?)?;
+        let b = TcpStream::connect(second.local_addr()?)?;
+        let pair_a = (first.local_addr()?.port(), a.local_addr()?.port());
+        let pair_b = (second.local_addr()?.port(), b.local_addr()?.port());
+        let peers = [pair_a, pair_b];
+        let (_first, _) = first.accept()?;
+        assert!(!owns_peers(owner, &peers));
+        let (accepted, _) = second.accept()?;
+        assert!(owns_peers(owner, &peers));
+        assert!(!owns_peers(owner, &[]));
+        assert!(!owns_peers(owner, &[pair_a, pair_a]));
+        assert!(!owns_peers(owner, &[pair_a, (pair_b.0, 0)]));
+        assert!(!owns_peers(
+            OwnedPid {
+                started_at: owner.started_at + 1,
+                ..owner
+            },
+            &peers
+        ));
+        let mut foreign = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        let other = identity(foreign.id());
+        let claimed = other.is_some_and(|pid| owns_peers(pid, &peers));
+        foreign.wait()?;
+        assert!(other.is_some() && !claimed);
+        drop(accepted);
+        assert!(!owns_peers(owner, &peers));
+        Ok(())
+    }
+
+    #[test]
+    fn batch_can_span_ipv4_and_mapped_loopback() -> std::io::Result<()> {
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        let owner = identity(std::process::id()).unwrap();
+        let ip = Ipv4Addr::LOCALHOST;
+        let v4 = TcpListener::bind((ip, 0))?;
+        let mapped = TcpListener::bind((ip.to_ipv6_mapped(), 0))?;
+        let a = TcpStream::connect(v4.local_addr()?)?;
+        let b = TcpStream::connect((ip, mapped.local_addr()?.port()))?;
+        let (_v4, _) = v4.accept()?;
+        let (_mapped, _) = mapped.accept()?;
+        let peers = [
+            (v4.local_addr()?.port(), a.local_addr()?.port()),
+            (mapped.local_addr()?.port(), b.local_addr()?.port()),
+        ];
+        assert!(owns_peers(owner, &peers));
         Ok(())
     }
 

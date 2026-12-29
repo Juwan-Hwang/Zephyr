@@ -89,17 +89,14 @@ impl ManagedChild {
             return None;
         }
         timeout_at(deadline, async {
-            // Overlap independent socket ownership checks without spawning
-            // one task per node. A failed proof drops all outstanding sockets.
-            let mut pending = FuturesUnordered::new();
-            for (_, entry) in plan.bindings().entries() {
-                pending.push(self.confirm_entry(owner, entry, deadline));
-                if pending.len() == 4 {
-                    pending.next().await??;
+            // Bound both the live sockets and the work of each ownership scan.
+            let mut entries = plan.bindings().entries().map(|(_, entry)| entry);
+            loop {
+                let batch: Vec<_> = entries.by_ref().take(8).collect();
+                if batch.is_empty() {
+                    break;
                 }
-            }
-            while let Some(confirmed) = pending.next().await {
-                confirmed?;
+                self.confirm_batch(owner, &batch, deadline).await?;
             }
             (self.owns_helper(owner) && Instant::now() < deadline).then_some(())
         })
@@ -108,29 +105,86 @@ impl ManagedChild {
         .flatten()
     }
 
-    async fn confirm_entry(
+    async fn confirm_batch(
         &self,
         owner: ProcessOwner,
-        entry: &BridgeEntry,
+        entries: &[&BridgeEntry],
         deadline: Instant,
     ) -> Option<()> {
-        let mut stream = loop {
-            if !self.owns_helper(owner) || Instant::now() >= deadline {
+        let process = self.0.try_lock().ok()?.identity?;
+        let current = || self.owns_helper(owner) && Instant::now() < deadline;
+        // All anonymous probes must be rejected before we open fresh sockets
+        // for the password exchange. Only the initial bind may still be pending.
+        for password in [false, true] {
+            let sockets = loop {
+                if !current() {
+                    return None;
+                }
+                if let Some(sockets) = verified_connections(process, entries).await {
+                    break sockets;
+                }
+                if password {
+                    return None;
+                }
+                sleep(Duration::from_millis(5)).await;
+            };
+            if !current() {
                 return None;
             }
-            if let Some(socket) = self.connect_loopback(entry.port(), deadline).await {
-                break socket;
+            let mut pending = FuturesUnordered::new();
+            for (mut socket, &entry) in sockets.into_iter().zip(entries) {
+                pending.push(async move {
+                    if password {
+                        authenticate(&mut socket, entry).await
+                    } else {
+                        exchange(&mut socket, &[5, 1, 0], [5, 255]).await
+                    }
+                });
             }
-            sleep(Duration::from_millis(5)).await;
-        };
-        exchange(&mut stream, &[5, 1, 0], [5, 255]).await?;
-        drop(stream);
-        let mut authenticated = self.connect_loopback(entry.port(), deadline).await?;
-        if !self.owns_helper(owner) || Instant::now() >= deadline {
+            while let Some(confirmed) = pending.next().await {
+                confirmed?;
+            }
+        }
+        Some(())
+    }
+}
+
+async fn verified_connections(
+    process: super::OwnedPid,
+    entries: &[&BridgeEntry],
+) -> Option<Vec<TcpStream>> {
+    use std::net::Ipv4Addr;
+    // try_join_all preserves input order even if the ports accept out of order.
+    let sockets = futures_util::future::try_join_all(
+        entries
+            .iter()
+            .map(|entry| TcpStream::connect((Ipv4Addr::LOCALHOST, entry.port()))),
+    )
+    .await
+    .ok()?;
+    let mut peers = Vec::with_capacity(sockets.len());
+    for (socket, entry) in sockets.iter().zip(entries) {
+        let local = socket.local_addr().ok()?;
+        if local.ip() != Ipv4Addr::LOCALHOST {
             return None;
         }
-        authenticate(&mut authenticated, entry).await
+        peers.push((entry.port(), local.port()));
     }
+    // connect may have completed before accept. On cancellation only the
+    // port pairs can outlive the caller, never sockets or credentials.
+    for wait_ms in [0, 5, 20] {
+        if wait_ms != 0 {
+            sleep(Duration::from_millis(wait_ms)).await;
+        }
+        let pairs = peers.clone();
+        if tokio::task::spawn_blocking(move || super::linux::owns_peers(process, &pairs))
+            .await
+            .ok()?
+        {
+            return Some(sockets);
+        }
+    }
+    None
 }
 
 async fn exchange(stream: &mut TcpStream, request: &[u8], expected: [u8; 2]) -> Option<()> {
@@ -158,6 +212,27 @@ async fn authenticate(stream: &mut TcpStream, entry: &BridgeEntry) -> Option<()>
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn partial_accept_closes_the_batch_without_sending_any_bytes() -> std::io::Result<()> {
+        let first = TcpListener::bind("127.0.0.1:0").await?;
+        let queued = TcpListener::bind("127.0.0.1:0").await?;
+        let entry = |port| BridgeEntry::new(port, "name".into(), "secret".into(), false).unwrap();
+        let a = entry(first.local_addr()?.port());
+        let b = entry(queued.local_addr()?.port());
+        let owner = super::super::linux::identity(std::process::id()).unwrap();
+        let entries = [&a, &b];
+        timeout_at(Instant::now() + Duration::from_secs(3), async {
+            let (result, accepted) =
+                tokio::join!(verified_connections(owner, &entries), first.accept());
+            assert!(result.is_none());
+            for mut peer in [accepted?.0, queued.accept().await?.0] {
+                assert_eq!(peer.read(&mut [0]).await?, 0);
+            }
+            std::io::Result::Ok(())
+        })
+        .await?
+    }
 
     #[tokio::test]
     async fn refuses_downgrade_without_sending_credentials_or_destination() -> std::io::Result<()> {
