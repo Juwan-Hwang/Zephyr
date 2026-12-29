@@ -275,6 +275,24 @@ it.each(['managed_ready', 'routed_ready'])('prepares a separate profile even for
     expect(invoke.mock.calls[1]).toEqual(['activate_kernel_profile', { profile: 'home.yaml', kind, run, onStarted: '__CHANNEL__:19' }]);
 });
 
+it.each(['managed_ready', 'routed_ready'])('activates a profile following the bundled default from cold %s without undo', async level => {
+    const old = live();
+    const kind = level === 'managed_ready' ? 'sing-box' : 'example';
+    Object.assign(old.info, {
+        kind, evidence: { level }, profileOverride: kind, activationTargets: ['mihomo', kind], canUndoSwitch: false,
+        caps: { kind, control: level === 'managed_ready' ? 'ClashSingBox' : 'LocalRpc' },
+    });
+    if (level === 'routed_ready') old.controller = null;
+    const { client, invoke } = await setup(old);
+    const next = live({ ...run, instance: 4, apply: 0 });
+    next.activeConfig = 'home.yaml';
+    next.info.profileOverride = null;
+    invoke.mockResolvedValueOnce({ ...handoff, target: old.info.default })
+        .mockResolvedValueOnce({ status: 'observing', run: next.info.run }).mockResolvedValueOnce(next);
+    expect((await client.activateExtensionProfile('home.yaml')).info.kind).toBe('mihomo');
+    expect(invoke.mock.calls[1]).toEqual(['activate_kernel_profile', { profile: 'home.yaml', kind: 'mihomo', run, onStarted: '__CHANNEL__:19' }]);
+});
+
 it('leaves ordinary activation to the profile loader and never starts a cancelled extension', async () => {
     const old = live();
     old.info.activationTargets = ['sing-box'];

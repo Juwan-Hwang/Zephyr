@@ -392,7 +392,7 @@ impl KernelInfo {
         {
             self.can_undo_switch = session.has_live_fallback();
             if !self.native && !self.federated {
-                self.activation_targets = vec![KernelKind::SingBox, KernelKind::Xray];
+                self.activation_targets = SELECTABLE.to_vec();
             }
         }
         Some(())

@@ -1153,6 +1153,14 @@ mod bundled_cases {
         host: &tauri::AppHandle,
         kind: KernelKind,
     ) -> Result<(Receivers, RunRef), Box<dyn std::error::Error>> {
+        cold_source(host, kind, false).await
+    }
+
+    async fn cold_source(
+        host: &tauri::AppHandle,
+        kind: KernelKind,
+        override_source: bool,
+    ) -> Result<(Receivers, RunRef), Box<dyn std::error::Error>> {
         use crate::core_manager::core::core_process::user_stop_count;
         startup::wait_for_ordinary(host).await?;
         init_prism(host).await?;
@@ -1182,13 +1190,18 @@ mod bundled_cases {
         fs::write(paths.profiles_dir.join("test.yaml"), source)?;
         fs::write(paths.profiles_dir.join("next.yaml"), &next)?;
         let metadata = paths.profiles_dir.join("metadata.json");
-        let metadata_bytes = serde_json::to_vec(
-            &serde_json::json!({"configs": {"next.yaml": {"kernel": KernelKind::Mihomo}}}),
+        let (name, choice, default) = if override_source {
+            ("test.yaml", kind, KernelKind::Mihomo)
+        } else {
+            ("next.yaml", KernelKind::Mihomo, kind)
+        };
+        fs::write(
+            metadata,
+            serde_json::to_vec(&serde_json::json!({"configs": {(name): {"kernel": choice}}}))?,
         )?;
-        fs::write(&metadata, &metadata_bytes)?;
 
         let settings = host.state::<SettingsState>();
-        settings.0.lock().unwrap().kernel.kind = kind;
+        settings.0.lock().unwrap().kernel.kind = default;
         settings.0.lock().unwrap().last_proxy_selection.insert(
             "next.yaml".to_owned(),
             r#"{"group":"Pick","node":"aa"}"#.to_owned(),
@@ -1201,6 +1214,17 @@ mod bundled_cases {
         delivered(mixed, b"one.invalid", &first)
             .await
             .map_err(io::Error::other)?;
+
+        let selection = settings.0.lock().unwrap().kernel;
+        let session = serde_json::to_value(crate::kernel::commands::Session::snapshot(
+            &host.state::<CoreState>().0.lock().unwrap(),
+            selection,
+        ))?;
+        assert_eq!(session["activeConfig"], "test.yaml");
+        assert_eq!(session["info"]["canUndoSwitch"], false);
+        assert!(session["info"]["activationTargets"]
+            .as_array()
+            .is_some_and(|targets| targets.iter().any(|k| k == "mihomo")));
 
         Ok((
             Receivers {
@@ -1295,7 +1319,9 @@ mod bundled_cases {
         kind: KernelKind,
         case: BundledCase,
     ) -> TestResult {
-        let (receivers, original) = start_source(host, kind).await?;
+        let override_source = matches!(case, BundledCase::Stable | BundledCase::NetworkChange);
+        let (receivers, original) = cold_source(host, kind, override_source).await?;
+        let default = host.state::<SettingsState>().0.lock().unwrap().kernel;
         if matches!(case, BundledCase::Global) {
             let path = resolve_app_paths(host)?.profiles_dir.join("next.yaml");
             let text = fs::read_to_string(&path)?.replace("mode: rule", "mode: global");
@@ -1321,7 +1347,7 @@ mod bundled_cases {
         assert_ne!(run, original);
         assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
         assert_eq!(state.0.lock().unwrap().kernel(), KernelKind::Mihomo);
-        assert_eq!(settings.0.lock().unwrap().kernel.kind, kind);
+        assert_eq!(settings.0.lock().unwrap().kernel, default);
         assert!(startup::require_ordinary(host).is_err());
         assert_eq!(
             settings.0.lock().unwrap().last_config.as_deref(),
