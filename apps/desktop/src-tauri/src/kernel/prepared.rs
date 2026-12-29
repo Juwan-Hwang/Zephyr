@@ -529,6 +529,41 @@ pub(super) fn require_main(window: &tauri::WebviewWindow) -> Result<(), Issue> {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RefreshRequest {
+    Status,
+    Apply(u64),
+    Defer(u64),
+}
+
+#[derive(Serialize)]
+pub(crate) struct RefreshStatus {
+    operation: u64,
+    seconds: u64,
+    deferred: bool,
+    warned: bool,
+}
+
+#[tauri::command]
+pub(crate) async fn kernel_refresh(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    run: super::commands::ExpectedRun,
+    request: RefreshRequest,
+) -> Result<Option<RefreshStatus>, Issue> {
+    require_main(&window)?;
+    #[cfg(target_os = "linux")]
+    {
+        refresh::control(app, &run, request).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, run, request);
+        Err(Issue::Unavailable)
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn probe_kernel(
     app: AppHandle,

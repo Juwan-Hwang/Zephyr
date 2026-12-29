@@ -912,7 +912,7 @@ pub(super) async fn refresh(
     if base.run != Some(run) || !native::startup::can_enter(&app) {
         return Err(Issue::Stale);
     }
-    let operation = managed::Operation::begin(&app, None)?;
+    let operation = managed::Operation::background(&app)?;
     base.require(operation.base)?;
     let active = operation.work.observer();
     let handle = app.clone();

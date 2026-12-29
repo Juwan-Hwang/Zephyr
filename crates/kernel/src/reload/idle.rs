@@ -50,6 +50,7 @@ pub struct IdleQueue<R> {
     kind: KernelKind,
     last: Option<u64>,
     pending: Option<Pending>,
+    applying: Option<Pending>,
 }
 
 impl<R: Eq> IdleQueue<R> {
@@ -60,6 +61,7 @@ impl<R: Eq> IdleQueue<R> {
             kind,
             last: None,
             pending: None,
+            applying: None,
         }
     }
 
@@ -70,6 +72,7 @@ impl<R: Eq> IdleQueue<R> {
             return Decision::Stale;
         }
         self.last = Some(request.operation);
+        self.applying = None;
         if self.kind == KernelKind::Mihomo || request.cause.urgency() == ReloadUrgency::Immediate {
             self.pending = None;
             return Decision::Apply(request);
@@ -102,6 +105,13 @@ impl<R: Eq> IdleQueue<R> {
         ))
     }
 
+    #[must_use]
+    pub fn warned(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|item| item.warned.is_some())
+    }
+
     fn current(&mut self, run: &R, operation: u64) -> Option<&mut Pending> {
         self.pending
             .as_mut()
@@ -124,8 +134,19 @@ impl<R: Eq> IdleQueue<R> {
             return Decision::Stale;
         };
         let request = item.latest;
-        self.pending = None;
+        self.applying = self.pending.take();
         Decision::Apply(request)
+    }
+
+    /// A failed check stays available for explicit retry. Never restore it
+    /// over a replacement or automatically loop on a rejected document.
+    #[must_use]
+    pub fn failed(&mut self, run: &R, operation: u64) -> Decision {
+        if run != &self.run || self.last != Some(operation) || self.applying.is_none() {
+            return Decision::Stale;
+        }
+        self.pending = self.applying.take();
+        self.defer(run, operation)
     }
 
     /// Sample once per second. Missing samples, a sleep gap or any live
@@ -252,6 +273,21 @@ mod tests {
             Decision::Apply(NEXT)
         );
         assert_eq!(queue.pending(now), None);
+    }
+
+    #[test]
+    fn failed_application_keeps_age_but_cannot_replace_a_newer_intent() {
+        let now = Instant::now();
+        let mut queue = IdleQueue::new(7, KernelKind::SingBox);
+        assert_eq!(queue.submit(&7, FIRST, now), Decision::Waiting);
+        assert_eq!(queue.apply_now(&7, 1), Decision::Apply(FIRST));
+        assert_eq!(queue.failed(&8, 1), Decision::Stale);
+        assert_eq!(queue.failed(&7, 1), Decision::Deferred);
+        assert_eq!(queue.pending(now + TIMEOUT), Some((FIRST, TIMEOUT, true)));
+        assert_eq!(queue.apply_now(&7, 1), Decision::Apply(FIRST));
+        assert_eq!(queue.submit(&7, NEXT, now), Decision::Waiting);
+        assert_eq!(queue.failed(&7, 1), Decision::Stale);
+        assert_eq!(queue.pending(now), Some((NEXT, Duration::ZERO, false)));
     }
 
     #[test]

@@ -1155,31 +1155,39 @@ mod bundled_cases {
     #[tokio::test]
     #[ignore = "requires Xvfb and pinned Linux kernels"]
     async fn official_clear_override_to_bundled() -> TestResult {
-        return_to_bundled(KernelKind::SingBox, false, false).await
+        let (dir, app) = fixture(KernelKind::SingBox)?;
+        return_to_bundled(app.handle(), dir.path(), KernelKind::SingBox, false, false).await
     }
 
     #[tokio::test]
     #[ignore = "requires Xvfb and pinned Linux kernels"]
     async fn official_change_default_to_bundled() -> TestResult {
-        return_to_bundled(KernelKind::Xray, false, false).await
+        let (dir, app) = fixture(KernelKind::Xray)?;
+        return_to_bundled(app.handle(), dir.path(), KernelKind::Xray, false, false).await
     }
 
     #[tokio::test]
     #[ignore = "requires Xvfb and pinned Linux kernels"]
     async fn official_temporary_switch_to_bundled() -> TestResult {
-        return_to_bundled(KernelKind::SingBox, true, false).await
+        let (dir, app) = fixture(KernelKind::SingBox)?;
+        return_to_bundled(app.handle(), dir.path(), KernelKind::SingBox, true, false).await
     }
 
     #[tokio::test]
     #[ignore = "requires Xvfb and pinned Linux kernels"]
     async fn official_clear_override_reverted_on_publication_failure() -> TestResult {
-        return_to_bundled(KernelKind::SingBox, false, true).await
+        let (dir, app) = fixture(KernelKind::SingBox)?;
+        return_to_bundled(app.handle(), dir.path(), KernelKind::SingBox, false, true).await
     }
 
-    async fn return_to_bundled(kind: KernelKind, temporary: bool, reject: bool) -> TestResult {
+    async fn return_to_bundled(
+        host: &tauri::AppHandle,
+        dir: &std::path::Path,
+        kind: KernelKind,
+        temporary: bool,
+        reject: bool,
+    ) -> TestResult {
         use crate::core_manager::core::kernel_preference::{canonical_family, Change};
-        let (dir, app) = fixture(kind)?;
-        let host = app.handle();
         let local = kind == KernelKind::SingBox;
         let (receivers, original) = cold_source(host, kind, local).await?;
         let tunnel = source_stream(&receivers).await?;
@@ -1226,7 +1234,7 @@ mod bundled_cases {
             .await?
             .map_err(|error| io::Error::other(format!("run {error:?}")))?;
         let state = host.state::<CoreState>();
-        let home = dir.path().join("kernels");
+        let home = dir.join("kernels");
         if reject {
             assert!(matches!(outcome, HandoffResult::RolledBack { .. }));
             assert_eq!((kernel(), family()?), before);

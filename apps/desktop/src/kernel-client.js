@@ -13,6 +13,12 @@ import {
 
 export const transport = 'direct-clash';
 
+/** @param {import('./kernel-client/session.js').RunRef} run
+ * @param {'status' | {apply: number} | {defer: number}} [request] */
+export function kernelRefresh(run, request = 'status') {
+    return invoke(COMMANDS.KERNEL_REFRESH, { run, request });
+}
+
 /** A wake event can arrive after a profile switch. Only an authenticated
  * snapshot of that exact ordinary run may start profile recovery.
  * @param {unknown} run

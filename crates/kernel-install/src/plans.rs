@@ -236,7 +236,7 @@ impl<T, D> Plans<T, D> {
     /// Replace the old intent before starting work. In particular, never hold
     /// the map lock during a filesystem cleanup, a download or a self-check.
     pub fn begin(&self, target: KernelKind, id: u128) -> Result<Preparation, PlanError> {
-        self.insert(target, id, id)
+        self.insert(target, id, id, true)
     }
 
     /// Reserve picker ownership before submitting blocking file selection.
@@ -263,7 +263,24 @@ impl<T, D> Plans<T, D> {
         if operation_id == plan_id {
             return Err(PlanError::Superseded);
         }
-        let operation = Arc::new(self.insert(target, operation_id, plan_id)?);
+        let operation = Arc::new(self.insert(target, operation_id, plan_id, true)?);
+        Ok(Work {
+            plans: Arc::clone(self),
+            operation,
+        })
+    }
+
+    /// A scheduled refresh must never evict a foreground preview or probe.
+    pub fn begin_background(
+        self: &Arc<Self>,
+        target: KernelKind,
+        operation_id: u128,
+        plan_id: u128,
+    ) -> Result<Work<T, D>, PlanError> {
+        if operation_id == plan_id {
+            return Err(PlanError::Superseded);
+        }
+        let operation = Arc::new(self.insert(target, operation_id, plan_id, false)?);
         Ok(Work {
             plans: Arc::clone(self),
             operation,
@@ -275,6 +292,7 @@ impl<T, D> Plans<T, D> {
         target: KernelKind,
         operation_id: u128,
         id: u128,
+        replace: bool,
     ) -> Result<Preparation, PlanError> {
         let owner = Arc::new(());
         let entry = Entry {
@@ -283,11 +301,12 @@ impl<T, D> Plans<T, D> {
             owner: Arc::clone(&owner),
             stage: Stage::Working,
         };
-        let displaced = self
-            .0
-            .lock()
-            .map_err(|_error| PlanError::Unavailable)?
-            .insert(target, entry);
+        let mut entries = self.0.lock().map_err(|_error| PlanError::Unavailable)?;
+        if !replace && entries.contains_key(&target) {
+            return Err(PlanError::Busy);
+        }
+        let displaced = entries.insert(target, entry);
+        drop(entries);
         drop(displaced);
         Ok(Preparation { target, id, owner })
     }
@@ -528,6 +547,24 @@ impl<T, D> Plans<T, D> {
 mod tests {
     use super::*;
     const TARGET: KernelKind = KernelKind::SingBox;
+
+    #[test]
+    fn background_refresh_never_evicts_a_user_operation() -> Result<(), PlanError> {
+        let plans = Arc::new(Plans::<u32>::default());
+        let background = plans.begin_background(TARGET, 1, 2)?;
+        let user = plans.begin_work(TARGET, 3, 4)?;
+        assert_eq!(background.publish(1), Err(PlanError::Superseded));
+        let busy = || matches!(plans.begin_background(TARGET, 5, 6), Err(PlanError::Busy));
+        assert!(busy());
+        user.publish(2)?;
+        assert!(busy());
+        let claim = plans.claim(TARGET, 4)?;
+        assert!(busy());
+        assert_eq!(claim.admit()?, 2);
+        plans.begin_background(TARGET, 5, 6)?.publish(3)?;
+        assert_eq!(plans.take(TARGET, 6)?, 3);
+        Ok(())
+    }
 
     #[test]
     fn inspection_excludes_apply_and_preserves_the_review_deadline() -> Result<(), PlanError> {

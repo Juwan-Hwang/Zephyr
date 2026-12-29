@@ -86,7 +86,8 @@ impl RefreshHandle {
         f: impl FnOnce(&mut RefreshState, Option<&Arc<AuditedConfig>>) -> T,
     ) -> Option<T> {
         let handle = self.0.process.upgrade()?;
-        let mut process = handle.try_lock().ok()?;
+        // A busy monitor must not lose the only sampler or the intent.
+        let mut process = handle.lock().ok()?;
         let registration = process.registration.as_ref()?;
         let kind = registration.kind;
         if registration.owner.role != ProcessRole::Primary
@@ -121,6 +122,13 @@ impl RefreshHandle {
         self.with(|state, _| state.queue.pending(Instant::now()))?
     }
 
+    pub(crate) fn status(&self) -> Option<(Refresh, Duration, bool, bool)> {
+        self.with(|state, _| {
+            let (request, elapsed, deferred) = state.queue.pending(Instant::now())?;
+            Some((request, elapsed, deferred, state.queue.warned()))
+        })?
+    }
+
     #[must_use]
     pub fn defer(&self, operation: u64) -> Option<Decision> {
         self.with(|state, _| state.queue.defer(&self.0.run, operation))
@@ -131,13 +139,25 @@ impl RefreshHandle {
         self.with(|state, _| state.queue.apply_now(&self.0.run, operation))
     }
 
+    pub(crate) fn failed(&self, operation: u64) -> Option<Decision> {
+        self.with(|state, _| state.queue.failed(&self.0.run, operation))
+    }
+
     /// A superseded tick cannot consume a later refresh. The same check is
     /// made before credentials are sent and again after reading the reply.
+    #[cfg(test)]
     pub async fn tick(&self) -> Option<Decision> {
+        self.tick_for(self.pending()?.0.operation).await
+    }
+
+    pub(crate) async fn tick_for(&self, operation: u64) -> Option<Decision> {
         let (request, ticket, config) = self.with(|state, config| {
             let (request, _, false) = state.queue.pending(Instant::now())? else {
                 return None;
             };
+            if request.operation != operation {
+                return None;
+            }
             state.ticket = state.ticket.checked_add(1)?;
             Some((request, state.ticket, config.cloned()))
         })??;

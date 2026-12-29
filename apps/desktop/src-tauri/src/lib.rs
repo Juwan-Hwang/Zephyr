@@ -3623,6 +3623,7 @@ pub fn run() {
             core_manager::core::kernel_preference::set_kernel_preference,
             kernel::commands::get_kernel_session,
             kernel::commands::balancer::kernel_balancer,
+            kernel::prepared::kernel_refresh,
             kernel::install::list_kernels,
             kernel::install::check_kernel_update,
             kernel::install::install_kernel,

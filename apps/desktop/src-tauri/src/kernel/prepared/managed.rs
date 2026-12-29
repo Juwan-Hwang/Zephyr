@@ -196,6 +196,18 @@ impl Operation {
         app: &AppHandle,
         expected: Option<&crate::kernel::commands::ExpectedRun>,
     ) -> Result<Self, Issue> {
+        Self::reserve(app, expected, false)
+    }
+
+    pub(super) fn background(app: &AppHandle) -> Result<Self, Issue> {
+        Self::reserve(app, None, true)
+    }
+
+    fn reserve(
+        app: &AppHandle,
+        expected: Option<&crate::kernel::commands::ExpectedRun>,
+        background: bool,
+    ) -> Result<Self, Issue> {
         super::native::startup::require_network(app).map_err(|_guard| Issue::Unconfirmed)?;
         let base = Base::read(app)?;
         if expected.is_some_and(|seen| base.run.is_none_or(|run| !seen.matches(run))) {
@@ -203,10 +215,16 @@ impl Operation {
         }
         let ticket = Uuid::new_v4();
         let plan = Uuid::new_v4();
-        let work =
-            app.state::<Previews>()
+        let store = app.state::<Previews>();
+        let work = if background {
+            store
                 .plans
-                .begin_work(NATIVE, ticket.as_u128(), plan.as_u128())?;
+                .begin_background(NATIVE, ticket.as_u128(), plan.as_u128())?
+        } else {
+            store
+                .plans
+                .begin_work(NATIVE, ticket.as_u128(), plan.as_u128())?
+        };
         Ok(Self {
             app: app.clone(),
             base,

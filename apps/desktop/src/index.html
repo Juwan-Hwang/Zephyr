@@ -730,6 +730,13 @@
                                     <dd class="text-sm text-[var(--text-primary)]" data-kernel-status="protection"></dd>
                                 </div>
                             </dl>
+                            <div id="kernel-refresh" hidden aria-live="polite">
+                                <div class="flex flex-wrap items-center gap-3">
+                                    <p class="text-sm text-[var(--text-primary)] grow"></p>
+                                    <button type="button" class="btn btn-secondary" data-i18n="kernelRefreshDefer">Defer for this session</button>
+                                    <button type="button" class="btn btn-primary" data-i18n="kernelRefreshApply">Apply now</button>
+                                </div>
+                            </div>
                             <div id="kernel-preferences" hidden></div>
                             <div id="kernel-routed" class="flex flex-wrap items-center gap-3" hidden></div>
                             <button id="kernel-run-native" class="btn btn-secondary" type="button" data-i18n="kernelRunNative">Run native configuration</button>

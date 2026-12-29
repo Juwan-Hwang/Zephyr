@@ -1,5 +1,8 @@
 //! A scheduled download can update the active source, never choose a run.
-use super::{cold, profile, providers::recovery::Binding, AppHandle, CoreState};
+use super::{
+    cold, profile, providers::recovery::Binding, AppHandle, CoreState, Issue, RefreshRequest,
+    RefreshStatus, RunRef,
+};
 use crate::{
     core_manager::core::session::{ManagedAccess, Mode},
     kernel::supervisor::{idle::RefreshHandle, ProcessOwner},
@@ -15,6 +18,52 @@ use zephyr_kernel::reload::{
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, serde::Serialize)]
+struct Notice {
+    run: RunRef,
+    state: &'static str,
+}
+
+fn notify(app: &AppHandle, run: RunRef, state: &'static str) {
+    crate::backend_event::emit_to_main(app, "kernel-refresh", Notice { run, state });
+}
+
+pub(super) async fn control(
+    app: AppHandle,
+    run: &crate::kernel::commands::ExpectedRun,
+    request: RefreshRequest,
+) -> Result<Option<RefreshStatus>, Issue> {
+    let target = Target::read(&app)
+        .filter(|target| run.matches(target.owner.run))
+        .ok_or(Issue::Stale)?;
+    match request {
+        RefreshRequest::Status => (),
+        RefreshRequest::Defer(id) => {
+            if target.handle.defer(id) != Some(Decision::Deferred) {
+                return Err(Issue::Stale);
+            }
+            notify(&app, target.owner.run, "changed");
+        }
+        RefreshRequest::Apply(id) => {
+            if !matches!(target.handle.apply_now(id), Some(Decision::Apply(item)) if item.operation == id)
+            {
+                return Err(Issue::Stale);
+            }
+            target.apply(app, id).await?;
+            return Ok(None);
+        }
+    }
+    Ok(target
+        .handle
+        .status()
+        .map(|(item, elapsed, deferred, warned)| RefreshStatus {
+            operation: item.operation,
+            seconds: elapsed.as_secs(),
+            deferred,
+            warned,
+        }))
+}
 
 pub(crate) struct Target {
     owner: ProcessOwner,
@@ -77,6 +126,7 @@ impl Target {
         let Ok(Ok(replacement)) =
             tokio::task::spawn_blocking(move || cold::after_save(&host, &binding, revision)).await
         else {
+            notify(app, self.owner.run, "failed");
             return;
         };
         let slot = app.state::<CoreState>();
@@ -92,26 +142,28 @@ impl Target {
 
     fn submit(self, app: &AppHandle, cause: ReloadCause) {
         let operation = NEXT.fetch_add(1, Ordering::Relaxed);
-        if self.handle.submit(Refresh { operation, cause }) != Some(Decision::Waiting) {
+        let decision = self.handle.submit(Refresh { operation, cause });
+        notify(
+            app,
+            self.owner.run,
+            if decision.is_none() {
+                "failed"
+            } else {
+                "changed"
+            },
+        );
+        if decision != Some(Decision::Waiting) {
             return;
         }
         let host = app.clone();
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                if !matches!(self.handle.pending(), Some((item, _, false)) if item.operation == operation)
-                {
-                    return;
-                }
-                match self.handle.tick().await {
+                match self.handle.tick_for(operation).await {
                     Some(Decision::Waiting) => (),
-                    Some(Decision::Warn) => crate::backend_event::emit_to_main(
-                        &host,
-                        "kernel-refresh-warning",
-                        self.owner.run,
-                    ),
-                    Some(Decision::Apply(_)) => {
-                        self.apply(host).await;
+                    Some(Decision::Warn) => notify(&host, self.owner.run, "warning"),
+                    Some(Decision::Apply(item)) if item.operation == operation => {
+                        let _ = self.apply(host, operation).await;
                         return;
                     }
                     _ => return,
@@ -120,8 +172,21 @@ impl Target {
         });
     }
 
-    async fn apply(self, app: AppHandle) {
+    async fn apply(self, app: AppHandle, operation: u64) -> Result<(), Issue> {
+        notify(&app, self.owner.run, "applying");
         let result = profile::refresh(app.clone(), self.owner.run, self.binding).await;
-        crate::backend_event::emit_to_main(&app, "kernel-refresh-result", result.is_ok());
+        if result.is_err() {
+            let _ = self.handle.failed(operation);
+        }
+        notify(
+            &app,
+            self.owner.run,
+            if result.is_ok() {
+                "observing"
+            } else {
+                "failed"
+            },
+        );
+        result
     }
 }

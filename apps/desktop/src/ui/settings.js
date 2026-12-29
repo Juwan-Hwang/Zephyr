@@ -93,6 +93,7 @@ import { updateModeUI } from './modes.js';
 // Settings submodules
 import { initThemeSettings } from './settings/theme.js';
 import { initKernelStatus } from './kernel/status.js';
+import { initKernelRefresh } from './kernel/refresh.js';
 import { initNativeKernelAction } from './kernel/native.js';
 import { initKernelPreferences } from './kernel/preferences.js';
 import { initRoutedGroups } from './kernel/routed.js';
@@ -2027,6 +2028,7 @@ function autoSwitchDeps() {
 
 export async function initSettings() {
     initKernelStatus();
+    registerCleanup(initKernelRefresh());
     registerCleanup(initNativeKernelAction());
     registerCleanup(initKernelExtensions());
     registerCleanup(initKernelPreferences());
