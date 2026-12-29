@@ -2997,7 +2997,7 @@ pub fn run() {
                 show_or_recreate_main_window(app);
                 // Forward deep link arguments from the second instance to the first.
                 for arg in args {
-                    if arg.starts_with("clash://") {
+                    if deep_link::is_deep_link(&arg) {
                         deep_link::emit_deep_link(app, &arg);
                     }
                 }
@@ -3902,6 +3902,19 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     handle_system_resume(&app_handle).await;
                 });
+            }
+            // macOS hands `clash://` links to the running app (or to the one
+            // it is launching) as an Apple event rather than as arguments.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Opened { urls } => {
+                let mut opened = false;
+                for url in urls.iter().filter(|url| url.scheme() == "clash") {
+                    deep_link::emit_deep_link(handle, url.as_str());
+                    opened = true;
+                }
+                if opened {
+                    show_or_recreate_main_window(handle);
+                }
             }
             tauri::RunEvent::Ready
             | tauri::RunEvent::MainEventsCleared

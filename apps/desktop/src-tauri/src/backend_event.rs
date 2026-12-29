@@ -347,6 +347,8 @@ pub mod codes {
     pub const SYS_WEBVIEW_GPU_CRASH_LOOP: u16 = 6028;
     /// Start at sign-in could not use its logon task (Windows).
     pub const SYS_AUTOSTART_TASK_FAILED: u16 = 6029;
+    /// A `clash://` link was rejected and not imported.
+    pub const SYS_DEEP_LINK_REJECTED: u16 = 6030;
 
     // Updater: 7000-7999
     pub const UPDATE_CHECK_FAILED: u16 = 7001;
