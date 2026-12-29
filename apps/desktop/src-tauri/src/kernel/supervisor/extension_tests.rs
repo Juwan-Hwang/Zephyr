@@ -1680,7 +1680,7 @@ pub(in crate::kernel) async fn check_destination(
     check_http_route(mixed, receiver, expected).await
 }
 
-pub(in crate::kernel) async fn check_http_route(
+async fn check_http_route(
     mixed: u16,
     receiver: &tokio::net::TcpListener,
     expected: &[u8; 12],

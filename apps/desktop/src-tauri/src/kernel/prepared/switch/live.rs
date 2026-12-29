@@ -6,8 +6,8 @@ use crate::{
     kernel::supervisor::{
         bundled::tests::{restart_switch_fixture, switch_fixture},
         extension_tests::{
-            check_destination, check_http_route, continuity::requests_during, crash_extension,
-            open_stream, preserved_stream, prove_stream,
+            check_destination, continuity::requests_during, crash_extension, open_stream,
+            preserved_stream, prove_stream,
         },
         Supervisor,
     },
@@ -18,6 +18,7 @@ use tauri::Manager as _;
 use zephyr_kernel::{extension::pinned_plan, KernelKind};
 use zephyr_kernel_install::StagedBuild;
 
+mod blackhole;
 #[cfg(target_os = "linux")]
 mod interrupted;
 
@@ -352,16 +353,12 @@ async fn verify_rollback(
     check_destination(mixed, allowed, true)
         .await
         .map_err(during("trial: allowed"))?;
-    // Xray's HTTP inbound reports a blackholed route as 503. Keep the
-    // exact status and the independent zero-accept assertion for each core.
-    let denied = match target {
-        KernelKind::Xray => b"HTTP/1.1 503",
-        KernelKind::SingBox => b"HTTP/1.1 502",
+    match target {
+        KernelKind::Xray => blackhole::verify(mixed, blocked, allowed).await,
+        KernelKind::SingBox => check_destination(mixed, blocked, false).await,
         KernelKind::Mihomo => unreachable!("expected an extension"),
-    };
-    check_http_route(mixed, blocked, denied)
-        .await
-        .map_err(during("trial: denied"))?;
+    }
+    .map_err(during("trial: denied"))?;
     match scenario {
         Scenario::Undo => undo_stable(app, trial, mixed, allowed).await?,
         Scenario::Crash => crash_extension(&app.state::<CoreState>().0, trial)?,
