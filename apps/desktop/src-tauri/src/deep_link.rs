@@ -11,6 +11,11 @@ pub struct DeepLinkPayload {
 /// Maximum length for the `name` parameter in deep links.
 const MAX_NAME_LEN: usize = 128;
 
+/// Longest subscription URL (in bytes, after decoding) a deep link may carry.
+/// Longer links are rejected whole; this only bounds memory, real subscription
+/// links are far shorter.
+const MAX_URL_LEN: usize = 8192;
+
 /// Characters that could enable path traversal, injection, or invalid filenames.
 const DANGEROUS_CHARS: &[char] = &[
     '.', '/', '\\', '\0', '\n', '\r',
@@ -44,8 +49,8 @@ fn sanitize_name(raw: &str) -> String {
 
 /// Parse a `clash://install-config?url=<encoded>&name=<encoded>` deep link.
 ///
-/// Returns `None` if the URL is malformed or the `url` parameter is not
-/// `http://` or `https://`.
+/// Returns `None` if the URL is malformed, the `url` parameter is not
+/// `http://` or `https://`, or it is longer than [`MAX_URL_LEN`] bytes.
 ///
 /// S6: Uses `url::Url::parse()` for protocol validation instead of `starts_with`.
 /// S3: Sanitizes the `name` parameter to prevent path traversal attacks.
@@ -76,18 +81,13 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLinkPayload> {
 
     let url = url_val?;
 
-    // Truncate URL to prevent memory abuse
-    const MAX_URL_LEN: usize = 2048;
-    let safe_url = if url.len() > MAX_URL_LEN {
-        // Find the nearest UTF-8 char boundary to avoid panic on multi-byte chars
-        let mut end = MAX_URL_LEN;
-        while end > 0 && !url.is_char_boundary(end) {
-            end -= 1;
-        }
-        &url[..end]
-    } else {
-        &url
-    };
+    // Reject oversized links rather than truncating them: a shortened URL is
+    // a different destination (a signed link can lose its signature yet still
+    // parse), so the dialog and the download would use the wrong address.
+    if url.len() > MAX_URL_LEN {
+        return None;
+    }
+    let safe_url = url.as_str();
 
     // Security: only allow http:// or https:// via proper URL parsing
     // Use url::Url to parse and validate the scheme, preventing @-bypass attacks
@@ -171,13 +171,26 @@ fn deliver(app: &tauri::AppHandle, payload: DeepLinkPayload) {
     crate::backend_event::emit_to_main(app, "deep-link", ());
 }
 
+/// Whether a command-line argument is a `clash://` link. Schemes are
+/// case-insensitive, so `CLASH://` from a launcher counts too.
+#[must_use]
+pub fn is_deep_link(arg: &str) -> bool {
+    const PREFIX: &str = "clash://";
+    arg.get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+}
+
 /// Check command-line arguments for deep link URLs.
-/// On Windows, protocol associations pass the URL as a CLI argument.
-/// On macOS/Linux, they may also arrive via argv.
+///
+/// The installers register `clash://` (see `plugins.deep-link` in
+/// `tauri.conf.json`): Windows and Linux start Zephyr with the link as an
+/// argument, and a second launch hands its arguments to the running one
+/// through the single-instance plugin. macOS delivers links as
+/// `RunEvent::Opened` instead.
 pub fn handle_cli_deep_links(app: &tauri::AppHandle) {
     // `args_os`: `args` panics on an argument that is not valid Unicode.
     for arg in std::env::args_os().filter_map(|arg| arg.into_string().ok()) {
-        if arg.starts_with("clash://") {
+        if is_deep_link(&arg) {
             if let Some(payload) = parse_deep_link(&arg) {
                 deliver(app, payload);
             }
@@ -197,6 +210,24 @@ pub fn emit_deep_link(app: &tauri::AppHandle, raw_url: &str) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_subscription_url_is_rejected_not_truncated() {
+        let base = "https://example.com/sub?token=";
+        let fits = format!("{base}{}", "a".repeat(MAX_URL_LEN - base.len()));
+        let raw = format!("clash://install-config?url={fits}&name=x");
+        let payload = parse_deep_link(&raw).expect("link at the limit parses");
+        assert_eq!(payload.url, fits);
+
+        let too_long = format!("{fits}b");
+        let raw = format!("clash://install-config?url={too_long}&name=x");
+        assert!(parse_deep_link(&raw).is_none());
+
+        // Percent-encoded input counts after decoding: `%61` is one byte.
+        let encoded = format!("{base}{}", "%61".repeat(MAX_URL_LEN - base.len()));
+        let raw = format!("clash://install-config?url={encoded}");
+        assert_eq!(parse_deep_link(&raw).map(|p| p.url), Some(fits));
+    }
 
     fn link(name: &str) -> DeepLinkPayload {
         DeepLinkPayload {
@@ -229,6 +260,23 @@ mod tests {
         assert_eq!(q.pending.len(), MAX_PENDING);
         assert_eq!(q.take().first().map(|p| p.name.as_str()), Some("2"));
         assert_eq!(q.pending.len(), MAX_PENDING - 1);
+    }
+
+    #[test]
+    fn deep_link_arguments_are_recognised_in_any_case() {
+        assert!(is_deep_link(
+            "clash://install-config?url=https%3A%2F%2Fa.example%2Fs"
+        ));
+        assert!(is_deep_link(
+            "CLASH://install-config?url=https%3A%2F%2Fa.example%2Fs"
+        ));
+        assert!(!is_deep_link("clash:/install-config"));
+        assert!(!is_deep_link("--minimized"));
+        assert!(!is_deep_link("cl"));
+        assert!(!is_deep_link("é".repeat(8).as_str()));
+        let upper =
+            parse_deep_link("CLASH://install-config?url=https%3A%2F%2Fa.example%2Fs").unwrap();
+        assert_eq!(upper.url, "https://a.example/s");
     }
 
     #[test]
