@@ -4,7 +4,7 @@ use super::{
     admission::{HandoffError, HandoffResult, Lifecycle},
     cold::{preference, LaunchAccess},
     install,
-    managed::{Error, Request},
+    managed::{Error, Intent, Request},
     native::{self, eligible, observe, startup},
     previous::{Origin, Previous},
     providers::{recovery::Binding, Decision},
@@ -50,6 +50,10 @@ pub(super) struct ManagedPlan {
 }
 
 impl ManagedPlan {
+    pub(super) fn identity(&self) -> &zephyr_kernel::BuildIdentity {
+        &self.binding.build
+    }
+
     #[cfg(test)]
     pub(super) fn target(&self) -> zephyr_kernel::KernelKind {
         self.binding.build.kind
@@ -155,7 +159,9 @@ impl ManagedPlan {
             request.input.selections,
             super::providers::Selections::Profile(_)
         ) {
-            if base.run.is_some() != request.activation.is_some()
+            let refresh = request.intent == Intent::Restart;
+            if base.run.is_some() != (request.activation.is_some() || refresh)
+                || (refresh && request.activation.is_some())
                 || request.preference.is_some()
                 || accepted_stale
             {
@@ -212,8 +218,8 @@ impl ManagedPlan {
             store.reconcile_stop()
         }
         .map_err(|_disk| Issue::Recovery)?;
-        if let Source::Profile { request, .. } = &source {
-            if request.activation.is_some()
+        if let Source::Profile { .. } = &source {
+            if base.run.is_some()
                 && (journal.resume() != Resume::Normal
                     || prior.check.source.map(|source| source.snapshot) != previous)
             {

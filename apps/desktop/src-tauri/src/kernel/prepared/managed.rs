@@ -110,7 +110,7 @@ impl Review {
     #[cfg(target_os = "linux")]
     pub(super) fn activation_blocker(&self) -> Option<super::check::Blocked> {
         use super::check::Blocked;
-        if self.intent != Intent::Activate {
+        if !matches!(self.intent, Intent::Activate | Intent::Restart) {
             return Some(Issue::CheckOnly.into());
         }
         (self.retain
@@ -313,48 +313,51 @@ impl Operation {
         let active = self.work.observer();
         let app = self.app.clone();
         let base = self.base;
-        let (input, candidate) =
-            tokio::task::spawn_blocking(move || -> Result<_, Issue> {
-                if !active() {
-                    return Err(Issue::Cancelled);
-                }
-                base.require(Base::read(&app)?)?;
-                if !matches!(request.intent, Intent::Activate | Intent::Check)
-                    || request.build.is_some()
-                    || !request.files.is_empty()
-                    || !request.private_urls.is_empty()
-                    || request.input.approved_native_revision.is_some()
-                    || request.input.launch != providers::Launch::default()
+        let (input, candidate) = tokio::task::spawn_blocking(move || -> Result<_, Issue> {
+            if !active() {
+                return Err(Issue::Cancelled);
+            }
+            base.require(Base::read(&app)?)?;
+            if !matches!(
+                request.intent,
+                Intent::Activate | Intent::Restart | Intent::Check
+            ) || request.build.is_some()
+                || !request.files.is_empty()
+                || !request.private_urls.is_empty()
+                || request.input.approved_native_revision.is_some()
+                || request.input.launch != providers::Launch::default()
+            {
+                return Err(Issue::Selection);
+            }
+            let speed = request.input.speed.as_ref().map(providers::Speed::proof);
+            let (text, mixed, choices) = match &request.input.selections {
+                providers::Selections::Bundled(live)
+                    if request.selection_revision == Some(live.revision()) =>
                 {
-                    return Err(Issue::Selection);
+                    live.routed_input(speed.as_ref())
                 }
-                let speed = request.input.speed.as_ref().map(providers::Speed::proof);
-                let (text, mixed, choices) = match &request.input.selections {
-                    providers::Selections::Bundled(live)
-                        if request.selection_revision == Some(live.revision()) =>
-                    {
-                        live.routed_input(speed.as_ref())
-                    }
-                    providers::Selections::Profile(saved)
-                        if base.run.is_some() == request.activation.is_some()
-                            && request.selection_revision.is_none() =>
-                    {
-                        let pair = saved
-                            .as_ref()
-                            .map(|(group, member)| (group.as_deref(), member.as_str()));
-                        zephyr_kernel::xray::render::profile_input(
-                            &request.input.source,
-                            speed.as_ref(),
-                            pair,
-                        )
-                    }
-                    providers::Selections::Profile(_)
-                    | providers::Selections::Managed(_)
-                    | providers::Selections::Bundled(_) => None,
+                providers::Selections::Profile(saved)
+                    if base.run.is_some()
+                        == (request.activation.is_some() || request.intent == Intent::Restart)
+                        && request.selection_revision.is_none() =>
+                {
+                    let pair = saved
+                        .as_ref()
+                        .map(|(group, member)| (group.as_deref(), member.as_str()));
+                    zephyr_kernel::xray::render::profile_input(
+                        &request.input.source,
+                        speed.as_ref(),
+                        pair,
+                    )
                 }
-                .ok_or(Issue::Selection)?;
-                let candidate = Candidate::prepare(build, &text, mixed, &choices, &active)
-                    .map_err(|failure| match failure {
+                providers::Selections::Profile(_)
+                | providers::Selections::Managed(_)
+                | providers::Selections::Bundled(_) => None,
+            }
+            .ok_or(Issue::Selection)?;
+            let candidate =
+                Candidate::prepare(build, &text, mixed, &choices, &active).map_err(|failure| {
+                    match failure {
                         Failure::Cancelled => Issue::Cancelled,
                         Failure::Endpoint => Issue::Occupied,
                         Failure::Probe => Issue::Probe,
@@ -363,11 +366,12 @@ impl Operation {
                         | Failure::Readiness
                         | Failure::Launch => Issue::Check,
                         Failure::Changed => Issue::Stale,
-                    })?;
-                Ok((request, candidate))
-            })
-            .await
-            .map_err(|_worker| Issue::Unavailable)??;
+                    }
+                })?;
+            Ok((request, candidate))
+        })
+        .await
+        .map_err(|_worker| Issue::Unavailable)??;
         self.base.require(Base::read(&self.app)?)?;
         let review = Review::routed(input.intent, candidate.document().choices().len(), 0);
         let summary = Ready::new(self.plan, candidate.receipt().identity(), Some(review));

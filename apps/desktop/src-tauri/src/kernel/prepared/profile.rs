@@ -137,6 +137,29 @@ pub(super) fn confirm_published(
 }
 
 pub(super) fn confirm(app: &AppHandle, request: &managed::Request) -> Result<(), Issue> {
+    if request.intent == managed::Intent::Restart {
+        let state = app.state::<crate::core_manager::CoreState>();
+        let core = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
+        let binding = core
+            .extension_session()
+            .and_then(|session| {
+                use crate::core_manager::core::session::Mode;
+                match &session.mode {
+                    Mode::Managed { binding, .. } | Mode::Routed { binding, .. } => Some(binding),
+                    Mode::Native { .. } => None,
+                }
+            })
+            .ok_or(Issue::Stale)?;
+        let stale = binding.profile != request.profile
+            || binding.build.kind != request.target
+            || binding.committed_host() != request.host_revision
+            || request.activation.is_some()
+            || request.preference.is_some();
+        drop(core);
+        if stale {
+            return Err(Issue::Stale);
+        }
+    }
     if request.target == KernelKind::Mihomo && request.activation.is_none() {
         if request.sequence != current_prism_input_generation() {
             return Err(Issue::Stale);
@@ -848,7 +871,7 @@ fn verify(
         #[cfg(target_os = "linux")]
         Delivery::Bundled { request, .. } => Arc::clone(request),
     };
-    if current.activation.is_some() {
+    if current.activation.is_some() || current.intent == managed::Intent::Restart {
         wait_for_predecessor(app, claim.candidate().base, || {
             claim.check().map_err(Issue::from)
         })?;
@@ -876,6 +899,50 @@ pub(crate) async fn launch(
     start(app, profile, stop)
         .await
         .map_err(|_issue| "KERNEL_PROFILE_ACTIVATION_FAILED".to_owned())
+}
+
+/// Re-read and check the latest saved bytes, not a preview held over the
+/// quiet window. A background request cannot install or switch builds.
+pub(super) async fn refresh(
+    app: AppHandle,
+    run: super::RunRef,
+    binding: providers::recovery::Binding,
+) -> Result<(), Issue> {
+    let base = Base::read(&app)?;
+    if base.run != Some(run) || !native::startup::can_enter(&app) {
+        return Err(Issue::Stale);
+    }
+    let operation = managed::Operation::begin(&app, None)?;
+    base.require(operation.base)?;
+    let active = operation.work.observer();
+    let handle = app.clone();
+    let (request, text) = super::worker(move || {
+        let (mut request, text) =
+            prepare(&handle, Dispatch::Start(binding.profile), base, &active)?;
+        request.intent = managed::Intent::Restart;
+        confirm(&handle, &request)?;
+        Ok((request, text))
+    })
+    .await?;
+    let ready = operation
+        .prepare(request, None)
+        .await
+        .map_err(preparation_issue)?;
+    let (plan, access) = claim(&app, ready, text)
+        .await
+        .map_err(|_blocked| Issue::CheckOnly)?;
+    let ActivationPlan::Managed(managed) = &plan else {
+        return Err(Issue::Stale);
+    };
+    if managed.identity() != binding.build.as_ref() {
+        return Err(Issue::Build);
+    }
+    let result =
+        super::worker(move || plan.run(&app, access).map_err(|_error| Issue::Recovery)).await?;
+    match result {
+        HandoffResult::Observing { .. } => Ok(()),
+        HandoffResult::RolledBack { .. } => Err(Issue::Recovery),
+    }
 }
 
 pub(super) async fn start(

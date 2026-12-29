@@ -280,7 +280,17 @@ pub(super) fn access(
     active: &dyn Fn() -> bool,
 ) -> io::Result<ManagedAccess> {
     // A replay can never exercise the admission grant of a previous process.
-    policy(app, binding, active, None)
+    policy(app, binding, active, None, binding.source_revision)
+}
+
+// Only the scheduler can attest that the file was replaced by its own
+// successful save. The archived predecessor still has its original digest.
+pub(super) fn after_save(
+    app: &AppHandle,
+    binding: &Binding,
+    saved: Revision,
+) -> io::Result<ManagedAccess> {
+    policy(app, binding, &|| true, None, saved)
 }
 
 pub(super) struct LaunchAccess {
@@ -297,7 +307,13 @@ impl LaunchAccess {
         let pending = Arc::new(AtomicBool::new(
             binding.preference.is_some() || binding.activation.is_some(),
         ));
-        let policy = policy(app, binding, active, Some(Arc::clone(&pending)))?;
+        let policy = policy(
+            app,
+            binding,
+            active,
+            Some(Arc::clone(&pending)),
+            binding.source_revision,
+        )?;
         Ok(Self { policy, pending })
     }
 
@@ -323,6 +339,7 @@ fn policy(
     binding: &Binding,
     active: &dyn Fn() -> bool,
     pending: Option<Arc<AtomicBool>>,
+    on_disk: Revision,
 ) -> io::Result<ManagedAccess> {
     let target = binding.build.kind;
     if !matches!(target, KernelKind::SingBox | KernelKind::Xray) {
@@ -339,7 +356,7 @@ fn policy(
     let settings = Arc::clone(&app.state::<SettingsState>().0);
     let profile = binding.profile.clone();
     let digest = binding.source_revision;
-    let files = [source(&paths.profiles_dir, &profile, digest, active)?];
+    let files = [source(&paths.profiles_dir, &profile, on_disk, active)?];
     let access = ManagedAccess {
         authorize: Arc::new(move |saved| {
             if saved.profile != profile

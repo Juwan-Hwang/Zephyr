@@ -14,6 +14,8 @@ mod previous;
 #[cfg(target_os = "linux")]
 pub(crate) mod profile;
 #[cfg(target_os = "linux")]
+pub(crate) mod refresh;
+#[cfg(target_os = "linux")]
 mod reselect;
 #[cfg(target_os = "linux")]
 mod switch;

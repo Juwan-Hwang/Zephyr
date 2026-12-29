@@ -274,6 +274,26 @@ impl ForegroundRun for crate::kernel::supervisor::bundled::Restored {
 }
 
 impl CoreData {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replace_refresh_access(
+        &mut self,
+        owner: ProcessOwner,
+        expected: &ManagedAccess,
+        replacement: ManagedAccess,
+    ) -> bool {
+        let Some(session) = self.extension.as_mut().filter(|s| s.owner == owner) else {
+            return false;
+        };
+        let (Mode::Managed { access, .. } | Mode::Routed { access, .. }) = &mut session.mode else {
+            return false;
+        };
+        if !Arc::ptr_eq(&access.authorize, &expected.authorize) {
+            return false;
+        }
+        *access = replacement;
+        true
+    }
+
     #[must_use]
     pub const fn extension_session(&self) -> Option<&ExtensionSession> {
         self.extension.as_ref()

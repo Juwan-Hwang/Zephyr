@@ -64,6 +64,22 @@ describe('scheduled subscription update listener', () => {
         expect(reloadScheduledProfile).toHaveBeenCalledTimes(1);
     });
 
+    it('announces a host-managed refresh without queuing a second Prism delivery', async () => {
+        /** @type {(event: { payload?: unknown }) => void} */
+        let dispatch = () => {};
+        listen.mockImplementation(async (_event, handler) => { dispatch = handler; return async () => {}; });
+        const events = await load();
+        await events.initSubscriptionEventListener();
+        const payload = { name: 'a.yaml', profileChanged: true, hostManaged: true };
+        dispatch({ payload });
+        events.subscriptionCoreReady();
+        dispatch({ payload });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(invalidateConfigsCache).toHaveBeenCalledTimes(2);
+        expect(emit).toHaveBeenCalledWith('subscription-updated', { name: 'a.yaml' });
+        expect(reloadScheduledProfile).not.toHaveBeenCalled();
+    });
+
     it('tells a reload already under way that the window shut down', async () => {
         /** @type {(event: { payload?: unknown }) => void} */
         let dispatch = () => {};

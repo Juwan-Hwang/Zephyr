@@ -2221,6 +2221,9 @@ impl Drop for ModeRestoreGuard {
 
 #[derive(serde::Serialize)]
 pub struct DownloadSubResult {
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    pub(crate) revision: [u8; 32],
     pub name: String,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4488,6 +4491,8 @@ async fn download_sub_inner_raw(
         }
 
         Ok(DownloadSubResult {
+            #[cfg(target_os = "linux")]
+            revision: <sha2::Sha256 as sha2::Digest>::digest(final_content.as_bytes()).into(),
             graft,
             message: format!("Config saved as {clean_name}"),
             name: clean_name,

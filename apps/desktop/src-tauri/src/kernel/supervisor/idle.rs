@@ -46,9 +46,9 @@ pub(super) struct RefreshState {
 }
 
 impl RefreshState {
-    const fn new(run: RunRef) -> Self {
+    const fn new(run: RunRef, kind: KernelKind) -> Self {
         Self {
-            queue: IdleQueue::new(run, KernelKind::SingBox),
+            queue: IdleQueue::new(run, kind),
             last: None,
             ticket: 0,
         }
@@ -81,13 +81,17 @@ impl ManagedChild {
 }
 
 impl RefreshHandle {
-    fn with<T>(&self, f: impl FnOnce(&mut RefreshState, &Arc<AuditedConfig>) -> T) -> Option<T> {
+    fn with<T>(
+        &self,
+        f: impl FnOnce(&mut RefreshState, Option<&Arc<AuditedConfig>>) -> T,
+    ) -> Option<T> {
         let handle = self.0.process.upgrade()?;
         let mut process = handle.try_lock().ok()?;
         let registration = process.registration.as_ref()?;
+        let kind = registration.kind;
         if registration.owner.role != ProcessRole::Primary
             || registration.owner.run != self.0.run
-            || registration.kind != KernelKind::SingBox
+            || !matches!(kind, KernelKind::SingBox | KernelKind::Xray)
             || process.requested
             || process.delivery.frozen()
             || !matches!(process.try_wait(), Ok(None))
@@ -95,10 +99,13 @@ impl RefreshHandle {
             return None;
         }
         let delivery = &mut process.delivery;
-        let config = delivery.confirmed.as_ref()?;
+        let config = delivery.confirmed.as_ref();
+        if kind == KernelKind::SingBox && config.is_none() {
+            return None;
+        }
         let state = delivery
             .refresh
-            .get_or_insert_with(|| RefreshState::new(self.0.run));
+            .get_or_insert_with(|| RefreshState::new(self.0.run, kind));
         let outcome = f(state, config);
         drop(process);
         Some(outcome)
@@ -132,7 +139,7 @@ impl RefreshHandle {
                 return None;
             };
             state.ticket = state.ticket.checked_add(1)?;
-            Some((request, state.ticket, Arc::clone(config)))
+            Some((request, state.ticket, config.cloned()))
         })??;
         let active = |state: &RefreshState| {
             state.ticket == ticket
@@ -141,7 +148,16 @@ impl RefreshHandle {
                     .pending(Instant::now())
                     .is_some_and(|(latest, _, deferred)| !deferred && latest == request)
         };
-        let host = config.host()?;
+        // A routed process has no authenticated Clash counters. Missing data
+        // can advance the warning/deadline, never the quiet window.
+        let Some(host) = config.as_ref().and_then(|audit| audit.host()) else {
+            return self.with(|state, _| {
+                if !active(state) {
+                    return Decision::Stale;
+                }
+                state.observe(self.0.run, request.operation, Instant::now(), None)
+            });
+        };
         let body = crate::kernel::control::ready::read_primary(
             &self.0,
             host.controller_port,

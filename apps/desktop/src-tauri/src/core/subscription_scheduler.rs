@@ -46,6 +46,8 @@ pub struct SubscriptionUpdated {
     /// Whether the profile itself changed, not only its usage figures: only
     /// then does a core running it need the new content.
     pub profile_changed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub host_managed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) graft: Option<super::subscription::answers::Report>,
 }
@@ -546,6 +548,8 @@ async fn check_and_update_subscriptions(
             break;
         }
 
+        #[cfg(target_os = "linux")]
+        let refresh = crate::kernel::prepared::refresh::Target::capture(app, &name).await;
         let before = read_profile_yaml_blocking(paths.profiles_dir.join(&name)).await;
 
         // The download owns its deadline and refuses a late save. Once the
@@ -556,8 +560,21 @@ async fn check_and_update_subscriptions(
             Ok(saved) => {
                 emit_info!(Subscription, SUB_UPDATE_SUCCESS, "Updated {name}");
                 let after = read_profile_yaml_blocking(paths.profiles_dir.join(&saved.name)).await;
+                let changed = profile_changed(before.as_ref(), after.as_ref());
+                #[cfg(target_os = "linux")]
+                let host_managed = if let Some(target) = refresh {
+                    target
+                        .saved(app, &saved.name, saved.revision, changed)
+                        .await;
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(target_os = "linux"))]
+                let host_managed = false;
                 let payload = SubscriptionUpdated {
-                    profile_changed: profile_changed(before.as_ref(), after.as_ref()),
+                    profile_changed: changed,
+                    host_managed,
                     name: saved.name,
                     graft: saved.graft,
                 };
@@ -662,6 +679,7 @@ mod tests {
         let payload = SubscriptionUpdated {
             name: "a.yaml".to_owned(),
             profile_changed: true,
+            host_managed: false,
             graft: None,
         };
         assert_eq!(
