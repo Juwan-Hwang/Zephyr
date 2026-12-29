@@ -473,12 +473,9 @@ impl BundledPlan {
             id: uuid::Uuid::new_v4().into_bytes(),
             run: owner.run.durable().map_err(|_error| Issue::Recovery)?,
         };
-        let original = text
-            .profile
-            .as_ref()
-            .ok_or(Issue::RebuildProfile)?
-            .original
-            .clone();
+        if text.profile.is_none() {
+            return Err(Issue::RebuildProfile);
+        }
         let providers::Selections::Profile(remembered) = &request.input.selections else {
             return Err(Issue::Selection);
         };
@@ -499,8 +496,6 @@ impl BundledPlan {
             launch,
             snapshot,
             host: request.host_revision.ok_or(Issue::Stale)?,
-            profile: request.profile.clone(),
-            original,
             text,
             dependencies: std::collections::BTreeMap::new(),
             secret: request.input.secret.clone(),
@@ -509,8 +504,7 @@ impl BundledPlan {
             remembered: remembered.clone(),
             speed: request.input.speed.clone(),
         };
-        let (fallback, _) =
-            bundled::prepare_target(target, &key, &|| true).map_err(|_error| Issue::Check)?;
+        let fallback = bundled::prepare_target(target, &|| true).map_err(|_error| Issue::Check)?;
         let binding = fallback.binding();
         let candidate = Candidate::prepare_with_target(
             owner,

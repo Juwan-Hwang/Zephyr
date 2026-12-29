@@ -409,15 +409,13 @@ impl Observation {
 }
 
 /// Prepare a new bundled primary from a profile while another kernel owns the
-/// foreground slot. The candidate is sealed before lifecycle admission; the
-/// old extension remains untouched until the journal admits this delivery.
+/// foreground slot. Candidate preparation seals the checked target once,
+/// before lifecycle admission and while the old extension is still serving.
 pub(crate) struct TargetInput {
     pub(crate) root: PathBuf,
     pub(crate) launch: Arc<BundledLaunch>,
     pub(crate) snapshot: Snapshot,
     pub(crate) host: [u8; 32],
-    pub(crate) profile: String,
-    pub(crate) original: String,
     pub(crate) text: Arc<AcceptedText>,
     pub(crate) dependencies: BTreeMap<String, [u8; 32]>,
     pub(crate) secret: String,
@@ -430,17 +428,14 @@ pub(crate) struct TargetInput {
 
 pub(crate) fn prepare_target(
     target: TargetInput,
-    key: &[u8; 32],
     active: &dyn Fn() -> bool,
-) -> io::Result<(Fallback, SealedSnapshot)> {
+) -> io::Result<Fallback> {
     let network = network::awake_revision().ok_or_else(stale)?;
     let TargetInput {
         root,
         launch,
         snapshot,
         host,
-        profile,
-        original,
         text,
         dependencies,
         secret,
@@ -450,19 +445,21 @@ pub(crate) fn prepare_target(
         activation,
         speed,
     } = target;
+    let profile = text.profile.as_ref().ok_or_else(stale)?;
     if snapshot.run.session == [0; 16]
         || snapshot.run.instance == 0
         || host == [0; 32]
-        || profile.is_empty()
-        || original.is_empty()
+        || profile.name.is_empty()
+        || profile.original.is_empty()
         || port == 0
         || port == proxy.port
         || secret.is_empty()
         || activation.activation.is_none()
         || activation.host_revision != Some(host)
-        || activation.profile != profile
+        || activation.profile != profile.name
         || activation.build.as_ref() != launch.identity()
-        || activation.source_revision != <[u8; 32]>::from(Sha256::digest(original.as_bytes()))
+        || activation.source_revision
+            != <[u8; 32]>::from(Sha256::digest(profile.original.as_bytes()))
         || !active()
     {
         return Err(stale());
@@ -500,9 +497,9 @@ pub(crate) fn prepare_target(
     listeners(&text, &binding)?;
     let context = binding.encode()?;
     let source = BundledSource {
-        profile: &profile,
+        profile: &profile.name,
         context: &context,
-        original: original.as_bytes(),
+        original: profile.original.as_bytes(),
         base: text.base(),
         effective: text.effective(),
         delivered: text.delivered().as_bytes(),
@@ -515,7 +512,6 @@ pub(crate) fn prepare_target(
         binding.speed.as_ref().map(Speed::proof).as_ref(),
         active,
     )?;
-    let sealed = check.seal(&source, key, snapshot.id)?;
     let fallback = Fallback {
         pool,
         binding,
@@ -526,7 +522,7 @@ pub(crate) fn prepare_target(
     if !active() || !network::awake_at(network) {
         return Err(stale());
     }
-    Ok((fallback, sealed))
+    Ok(fallback)
 }
 
 fn topology(choices: &Choices) -> io::Result<[u8; 32]> {
@@ -625,6 +621,9 @@ impl Fallback {
     }
 
     pub(crate) fn seal(&self, key: &[u8; 32], id: [u8; 16]) -> io::Result<SealedSnapshot> {
+        if id != self.snapshot().id || !network::awake_at(self.network) {
+            return Err(stale());
+        }
         let profile = self.text.profile.as_ref().ok_or_else(stale)?;
         let context = self.binding.encode()?;
         let source = BundledSource {

@@ -155,8 +155,6 @@ fn seal_bundled(
         launch,
         snapshot,
         host,
-        profile: B.to_owned(),
-        original: source.to_owned(),
         proxy: core_process::extract_configured_proxy_endpoint(text.delivered()).ok_or("proxy")?,
         text: Arc::new(text),
         dependencies: std::collections::BTreeMap::new(),
@@ -167,7 +165,10 @@ fn seal_bundled(
         speed: None,
     };
     let key = crypto::kernel_snapshot_key().ok_or("snapshot key")?;
-    Ok(bundled::prepare_target(input, &key, &|| true)?)
+    let target = bundled::prepare_target(input, &|| true)?;
+    assert!(target.seal(&key, [0; 16]).is_err());
+    let sealed = target.seal(&key, snapshot.id)?;
+    Ok((target, sealed))
 }
 
 fn write_journal(
