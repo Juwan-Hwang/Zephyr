@@ -205,8 +205,9 @@ impl Wake {
         #[cfg(not(target_os = "linux"))]
         return false;
         #[cfg(target_os = "linux")]
-        Self::sample_routes(state, deadline).await
-            && self.current(state)
+        {
+            Self::sample_routes(state, deadline).await && self.current(state)
+        }
     }
 
     #[cfg(target_os = "linux")]
