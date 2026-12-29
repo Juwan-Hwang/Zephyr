@@ -190,15 +190,18 @@ mod tests {
             "retired" | "dns" | "ipv6" | "misrouted" | "released" => false,
             _ => panic!("unexpected fixture stage"),
         };
-        let servers = || nameservers("nameserver 192.0.2.53\nnameserver 2001:db8::53");
-        assert_eq!(sample_with(owner, servers).is_some(), confirmed, "{stage}");
+        assert_eq!(
+            resolvers(),
+            nameservers("nameserver 192.0.2.53\nnameserver 2001:db8::53")
+        );
+        assert_eq!(sample(owner).is_some(), confirmed, "{stage}");
         if confirmed {
             let changed = std::cell::Cell::new(false);
             assert!(sample_with(owner, || {
                 if changed.replace(true) {
                     nameservers("nameserver 192.0.2.54")
                 } else {
-                    servers()
+                    resolvers()
                 }
             })
             .is_none());

@@ -1,4 +1,5 @@
 """Packet-level Linux policy-routing fixture. Invoked only by tun_loss.sh."""
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
 import json
@@ -83,6 +84,55 @@ def probe(stage, seq, sockets, tun, wan):
     print(json.dumps(dict(stage=stage, blocked=blocked, tun=count if receiver == tun else 0,
                           wan=count if receiver == wan else 0, burst_ns=delivered)),
           file=sys.stderr, flush=True)
+
+
+def answer_dns(fd, event, name, kind, address):
+    server, port, service, data = event
+    question = bytes([len(name)]) + name.encode('ascii') + b'\x07invalid\0' + struct.pack('!HH', kind, 1)
+    if (server != socket.inet_aton('192.0.2.53') or service != 53 or len(data) < 12
+            or data[2:6] != b'\x01\x00\x00\x01' or not data[12:].startswith(question)):
+        raise RuntimeError('unexpected system DNS query')
+    # Return just this fixture answer through the receiving TUN queue. IPv4
+    # permits an absent UDP checksum, but the IP header checksum is required.
+    dns = (data[:2] + struct.pack('!5H', 0x8180, 1, 1, 0, 0) + question
+           + struct.pack('!HHHIH', 0xc00c, kind, 1, 0, len(address)) + address)
+    udp = struct.pack('!4H', 53, port, len(dns) + 8, 0) + dns
+    header = struct.pack('!BBHHHBBH4s4s', 0x45, 0, len(udp) + 20, 0, 0, 64, 17, 0,
+                         server, socket.inet_aton('10.47.0.1'))
+    total = sum(struct.unpack('!10H', header))
+    while total >> 16:
+        total = (total & 0xffff) + (total >> 16)
+    packet = header[:10] + struct.pack('!H', 0xffff - total) + header[12:] + udp
+    if os.write(fd, packet) != len(packet):
+        raise RuntimeError('short DNS response write')
+
+
+def system_dns(stage, tun, wan):
+    name = f'dns-{stage}'
+    receiver = wan if stage in ('dns', 'released') else tun
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for family, kind, address in [(socket.AF_INET, 1, '192.0.2.17'),
+                                      (socket.AF_INET6, 28, '2001:db8::17')]:
+            lookup = worker.submit(socket.getaddrinfo, name + '.invalid.', 80,
+                                   family, socket.SOCK_DGRAM)
+            deadline = time.monotonic() + 1
+            answered = False
+            while not answered:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f'{stage}: missing system DNS request {kind}')
+                for fd in select.select([tun, wan], [], [], remaining)[0]:
+                    event = receive(fd)
+                    if event is None:
+                        continue
+                    if fd != receiver or answered:
+                        raise RuntimeError(f'{stage}: unexpected system DNS route')
+                    answer_dns(fd, event, name, kind, socket.inet_pton(family, address))
+                    answered = True
+            if [row[4][0] for row in lookup.result(timeout=1)] != [address]:
+                raise RuntimeError(f'{stage}: incorrect system DNS response')
+    print(json.dumps(dict(system_dns=stage, tun=2 if receiver == tun else 0,
+                          wan=2 if receiver == wan else 0)), file=sys.stderr, flush=True)
 
 
 def transition(sockets, tun, wan):
@@ -206,6 +256,7 @@ def main():
         raise RuntimeError('expected active routes')
     sockets = connect_clients()
     probe('active', 1, sockets, tun, wan)
+    system_dns('active', tun, wan)
     binary = sys.argv[1]
     if binary:
         wake(binary, tun, 'active')
@@ -213,21 +264,24 @@ def main():
     print('ok', flush=True)
     tun = transition(sockets, tun, wan)
     probe('recovered', 3, sockets, tun, wan)
+    system_dns('recovered', tun, wan)
     if binary:
         wake(binary, retired, 'retired')
         os.close(retired)
         wake(binary, tun, 'recovered')
     print('ok', flush=True)
-    if binary:
-        for stage in ('dns', 'ipv6'):
-            if input() != stage:
-                raise RuntimeError('unexpected route stage')
+    for stage in (('dns', 'ipv6') if binary else ('dns',)):
+        if input() != stage:
+            raise RuntimeError('unexpected route stage')
+        system_dns(stage, tun, wan)
+        if binary:
             wake(binary, tun, stage)
-            print('ok', flush=True)
+        print('ok', flush=True)
     for seq, stage in enumerate(('misrouted', 'repaired', 'released'), 4):
         if input() != stage:
             raise RuntimeError('unexpected stage')
         probe(stage, seq, sockets, tun, wan)
+        system_dns(stage, tun, wan)
         if binary:
             wake(binary, tun, stage)
         print('ok', flush=True)
