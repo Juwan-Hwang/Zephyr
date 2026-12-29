@@ -60,8 +60,11 @@ exec sudo -n unshare --mount --propagation private --net -- /bin/bash -euc '
     routes
     stage recovered
     ip route add table 709 192.0.2.53/32 dev z-wan src 10.47.0.1
-    stage dns
+    stage dns4
     ip route del table 709 192.0.2.53/32
+    ip -6 route add table 709 2001:db8::53/128 dev z-wan src fd00:47::1
+    stage dns6
+    ip -6 route del table 709 2001:db8::53/128
     if [[ -n $2 ]]; then
         ip -6 route add table 709 2001:db8::99/128 dev z-wan src fd00:47::1
         stage ipv6

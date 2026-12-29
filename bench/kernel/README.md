@@ -118,7 +118,7 @@ python3 -B bench/kernel/baseline.py "$KERNEL_DIR" --rounds 30 > "$LOG_DIR/mihomo
 
 在有 iproute2、/dev/net/tun 和免交互 sudo 的独立 Linux 环境，以普通用户执行 bash bench/kernel/tun_loss.sh。仅在新网络命名空间中创建两台模拟设备、设置路由和注入故障，收发程序先降权。保留已连接的 UDP 套接字，每批各发 IPv4、IPv6 数据、DNS A/AAAA 查询和合成 STUN，共 8 包。核对真实设备、目的地址、端口与完整载荷；设备消失时必须逐包明确拒绝，恢复后必须全部返回隧道。另用故意错路、修复和显式撤销验证旁路接收器。burst_ns 是本阶段发包至收齐耗时，不是断线总时长。
 
-另在私有挂载空间绑定测试 `nsswitch.conf` 和 `resolv.conf`，不改宿主文件。`system_dns` 记录 glibc `getaddrinfo` 发出的 A、AAAA 查询，两者均使用首台 IPv4 DNS 服务器。在实际接收队列核对域名和类型，注入本地答案并核验返回地址。设备正常、恢复及修复后必须走隧道；只改 DNS 路由或解除策略时必须到旁路；只改业务目的地路由时 DNS 仍须走隧道。这些查询与连续采样的合成包分开计数。
+另在私有挂载空间绑定测试 `nsswitch.conf` 和 `resolv.conf`，不改宿主文件。`system_dns` 记录 glibc `getaddrinfo` 发出的 A、AAAA 查询。`fallback=false` 时首台 IPv4 服务器直接应答（共 2 包查询）；`fallback=true` 时先返回 SERVFAIL，必须改向第二台 IPv6 服务器查询（共 4 包）。在实际接收队列核对服务器、域名和类型，注入本地答案并核验返回地址。`dns4` 和 `dns6` 各只将一台服务器错路到旁路，此时重试组必须各有 2 包到隧道和旁路。仅业务错路时所有 DNS 查询仍走隧道；解除策略后全部走旁路。这些查询与连续采样的合成包分开计数。
 
 可传入桌面库测试可执行文件：`bash bench/kernel/tun_loss.sh "$bin"`。每阶段仅将指定队列传给降权后的唤醒采样器，通过生产入口读取私有解析器并核验双栈路由。核对同名重建设备的旧描述符、单独的 DNS 和 IPv6 错路、修复及解除；`wake` 记录表示采样结果符合该阶段预期，并不代表始终有保护。该测试不验证物理休眠。
 
