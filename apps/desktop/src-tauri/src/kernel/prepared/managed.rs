@@ -432,13 +432,16 @@ impl Operation {
                 delivery: Delivery::Bundled {
                     request: Arc::new(resolved_request),
                     text,
+                    identity: Box::new(identity.clone()),
                 },
             })
             .map_err(Issue::from)?;
         self.app
             .state::<Previews>()
             .expire(NATIVE, plan.as_u128(), deadline);
-        Ok(Ready::new(plan, &identity, None))
+        let mut review = Review::routed(Intent::Activate, 0, 0);
+        review.selector_defaults = Defaults::Unchecked;
+        Ok(Ready::new(plan, &identity, Some(review)))
     }
     pub async fn prepare(
         self,

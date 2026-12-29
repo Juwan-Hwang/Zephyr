@@ -155,6 +155,7 @@ pub enum Delivery {
     Bundled {
         request: Arc<managed::Request>,
         text: Arc<crate::kernel::state::AcceptedText>,
+        identity: Box<zephyr_kernel::BuildIdentity>,
     },
     Managed {
         request: Arc<managed::Request>,

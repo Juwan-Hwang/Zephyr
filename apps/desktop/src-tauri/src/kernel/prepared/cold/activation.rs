@@ -114,6 +114,9 @@ fn validate_return(
     previous_choice: Option<KernelKind>,
     choice: Option<KernelKind>,
 ) -> io::Result<()> {
+    if binding.preference.is_some() && binding.build.kind == KernelKind::Mihomo {
+        return super::preference::validate_return(settings, choice, binding, prior);
+    }
     let edit = binding.activation.as_ref().ok_or_else(denied)?;
     if prior.profile != edit.previous
         || prior.build.kind == KernelKind::Mihomo

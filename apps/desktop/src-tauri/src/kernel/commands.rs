@@ -392,6 +392,7 @@ impl KernelInfo {
         {
             self.can_undo_switch = session.has_live_fallback();
             if !self.native && !self.federated {
+                self.handoff_targets = vec![KernelKind::Mihomo];
                 self.activation_targets = SELECTABLE.to_vec();
             }
         }

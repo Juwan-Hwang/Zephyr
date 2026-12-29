@@ -60,12 +60,29 @@ fn switch_revision(
     switch_to(settings, profile, override_kind, NATIVE)
 }
 
-fn switch_to(
+pub(super) fn switch_to(
     settings: &Settings,
     profile: &str,
     override_kind: Option<KernelKind>,
     target: KernelKind,
 ) -> Option<Revision> {
+    if target == KernelKind::Mihomo {
+        let source = settings.kernel.for_profile(override_kind).kind;
+        if settings.dns_rewrite_enabled == Some(true)
+            || !settings.custom_args.is_empty()
+            || !pinned(settings, target)
+        {
+            return None;
+        }
+        let baseline = host_revision(settings, profile, override_kind, source)?;
+        return Some(
+            Sha256::new()
+                .chain_update(b"zephyr/bundled-switch/v1")
+                .chain_update(baseline)
+                .finalize()
+                .into(),
+        );
+    }
     let baseline = host_revision(settings, profile, override_kind, KernelKind::Mihomo)?;
     switch_stamp(settings, baseline, target)
 }

@@ -14,9 +14,9 @@ use tauri::Manager as _;
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
 use zephyr_kernel::selection::PreferenceEdit;
 
-pub(super) struct Switch {
-    plan: ManagedPlan,
-    access: cold::LaunchAccess,
+pub(super) enum Switch {
+    Extension(Box<ManagedPlan>, cold::LaunchAccess),
+    Bundled(Box<super::profile::BundledPlan>),
 }
 
 fn consent(
@@ -87,7 +87,37 @@ impl Switch {
             let admission = PreparedChange::verify_claim(app, claim, None, false)?;
             let plan = ManagedPlan::prepare(app, id, admission, None, false)?;
             let access = plan.access(app)?;
-            return Ok(Self { plan, access });
+            return Ok(Self::Extension(Box::new(plan), access));
+        }
+        if let Delivery::Bundled {
+            request, identity, ..
+        } = &change.delivery
+        {
+            if request.intent != Intent::Activate || request.activation.is_some() {
+                return Err(Issue::CheckOnly.into());
+            }
+            let current = Arc::clone(request);
+            let base = change.base;
+            super::profile::confirm(app, &current)?;
+            let dialog = Arc::clone(&previews.picker)
+                .try_lock_owned()
+                .map_err(|_busy| Issue::Busy)?;
+            consent(
+                current.target,
+                &[],
+                &identity.version.raw,
+                current.preference.map(|c| c.edit),
+                || {
+                    claim.check().map_err(Issue::from)?;
+                    base.require(Base::read(app)?)
+                },
+                ask,
+            )?;
+            drop(dialog);
+            let admission = PreparedChange::verify_claim(app, claim, Some(&current), false)?;
+            return Ok(Self::Bundled(Box::new(
+                super::profile::BundledPlan::prepare(app, id, admission)?,
+            )));
         }
         let (request, stale, version) = match &change.delivery {
             Delivery::Managed {
@@ -136,11 +166,14 @@ impl Switch {
         let admission = PreparedChange::verify_claim(app, claim, Some(&current), accepted_stale)?;
         let plan = ManagedPlan::prepare(app, id, admission, Some(text), accepted_stale)?;
         let access = plan.access(app)?;
-        Ok(Self { plan, access })
+        Ok(Self::Extension(Box::new(plan), access))
     }
 
     pub(super) fn run(self, app: &AppHandle) -> Result<HandoffResult, HandoffError> {
-        self.plan.run(app, self.access)
+        match self {
+            Self::Extension(plan, access) => plan.run(app, access),
+            Self::Bundled(plan) => plan.run(app),
+        }
     }
 }
 

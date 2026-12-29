@@ -322,7 +322,10 @@ async fn verify_rollback(
     scenario: Scenario,
 ) -> TestResult {
     let (allowed, blocked) = receivers;
-    let target = plan.plan.target();
+    let Switch::Extension(extension, _) = &plan else {
+        panic!("expected extension target");
+    };
+    let target = extension.target();
     let host = app.clone();
     let receipt = tokio::task::spawn_blocking(move || plan.run(&host))
         .await?
@@ -1149,6 +1152,116 @@ mod bundled_cases {
         second: TcpListener,
     }
 
+    #[tokio::test]
+    #[ignore = "requires Xvfb and pinned Linux kernels"]
+    async fn official_clear_override_to_bundled() -> TestResult {
+        return_to_bundled(KernelKind::SingBox, false, false).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Xvfb and pinned Linux kernels"]
+    async fn official_change_default_to_bundled() -> TestResult {
+        return_to_bundled(KernelKind::Xray, false, false).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Xvfb and pinned Linux kernels"]
+    async fn official_temporary_switch_to_bundled() -> TestResult {
+        return_to_bundled(KernelKind::SingBox, true, false).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Xvfb and pinned Linux kernels"]
+    async fn official_clear_override_reverted_on_publication_failure() -> TestResult {
+        return_to_bundled(KernelKind::SingBox, false, true).await
+    }
+
+    async fn return_to_bundled(kind: KernelKind, temporary: bool, reject: bool) -> TestResult {
+        use crate::core_manager::core::kernel_preference::{canonical_family, Change};
+        let (dir, app) = fixture(kind)?;
+        let host = app.handle();
+        let local = kind == KernelKind::SingBox;
+        let (receivers, original) = cold_source(host, kind, local).await?;
+        let tunnel = source_stream(&receivers).await?;
+        let kernel = || host.state::<SettingsState>().0.lock().unwrap().kernel.kind;
+        let paths = resolve_app_paths(host)?;
+        let family = || canonical_family(&paths, "test.yaml");
+        let before = (kernel(), family()?);
+        let run = serde_json::from_value(serde_json::to_value(original)?)?;
+        let target = KernelKind::Mihomo;
+        let intent = if temporary {
+            check::Intent::Switch { kind: target, run }
+        } else {
+            check::Intent::Preference {
+                run,
+                change: if local {
+                    Change::ClearOverride {
+                        profile: "test.yaml".to_owned(),
+                    }
+                } else {
+                    Change::SetDefault { kind: target }
+                },
+            }
+        };
+        let ready = check::preflight(host.clone(), intent, tauri::ipc::Channel::new(|_| Ok(())))
+            .await
+            .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+        assert_eq!(ready.kind, target);
+        assert_eq!(
+            serde_json::to_value(&ready)?["managed"]["intent"],
+            "activate"
+        );
+        let id = Uuid::parse_str(&ready.plan_id)?;
+        let handle = host.clone();
+        let plan = tokio::task::spawn_blocking(move || Switch::prepare(&handle, id, |_| true))
+            .await?
+            .map_err(|error| io::Error::other(format!("prepare {error:?}")))?;
+        assert_eq!((kernel(), family()?), before);
+        prove_stream(tunnel).await?;
+        if reject {
+            assert!(host.manage(profile::RejectBundledPublication::default()));
+        }
+        let handle = host.clone();
+        let outcome = tokio::task::spawn_blocking(move || plan.run(&handle))
+            .await?
+            .map_err(|error| io::Error::other(format!("run {error:?}")))?;
+        let state = host.state::<CoreState>();
+        let home = dir.path().join("kernels");
+        if reject {
+            assert!(matches!(outcome, HandoffResult::RolledBack { .. }));
+            assert_eq!((kernel(), family()?), before);
+            verify_restored(host, &receivers, original, kind, &home).await?;
+            return stop_extension(host, &home);
+        }
+        let HandoffResult::Observing { run } = outcome else {
+            panic!("unexpected rollback")
+        };
+        assert_ne!(run, original);
+        assert_eq!(state.0.lock().unwrap().kernel(), target);
+        assert_eq!(
+            (kernel(), family()?),
+            if temporary { before } else { (target, None) }
+        );
+        delivered(receivers.mixed, b"one.invalid", &receivers.first)
+            .await
+            .map_err(io::Error::other)?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while startup::require_ordinary(host).is_err() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await?;
+        assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+        state
+            .0
+            .lock()
+            .unwrap()
+            .take_process()
+            .ok_or("retired")?
+            .terminate()?;
+        Ok(())
+    }
+
     async fn start_source(
         host: &tauri::AppHandle,
         kind: KernelKind,
@@ -1222,6 +1335,10 @@ mod bundled_cases {
         ))?;
         assert_eq!(session["activeConfig"], "test.yaml");
         assert_eq!(session["info"]["canUndoSwitch"], false);
+        assert_eq!(
+            session["info"]["handoffTargets"],
+            serde_json::json!(["mihomo"])
+        );
         assert!(session["info"]["activationTargets"]
             .as_array()
             .is_some_and(|targets| targets.iter().any(|k| k == "mihomo")));

@@ -73,8 +73,14 @@ pub(super) fn valid(settings: &Settings, request: &Request, family: Option<Kerne
     request.preference.is_none_or(|commit| {
         request.intent == super::super::managed::Intent::Activate
             && matches!(
-                request.input.selections,
-                super::super::providers::Selections::Bundled(_)
+                (&request.input.selections, request.target),
+                (
+                    super::super::providers::Selections::Bundled(_),
+                    KernelKind::SingBox | KernelKind::Xray
+                ) | (
+                    super::super::providers::Selections::Profile(_),
+                    KernelKind::Mihomo
+                )
             )
             && project(
                 settings,
@@ -98,7 +104,7 @@ pub(super) fn permitted(
         && project(settings, profile, family, commit.edit, target) == Some(commit)
 }
 
-pub(super) fn commit(app: &AppHandle, binding: &Binding) -> io::Result<()> {
+pub(in crate::kernel::prepared) fn commit(app: &AppHandle, binding: &Binding) -> io::Result<()> {
     if binding.activation.is_some() {
         return super::activation::publish(app, binding, false);
     }
@@ -138,10 +144,11 @@ fn reversal(
         default: settings.kernel,
         family,
     };
-    let action = change
-        .edit
-        .reverse()
-        .reconcile(current, KernelSelection::MIHOMO);
+    let prior = match change.edit {
+        PreferenceEdit::Default { before, .. } => before,
+        PreferenceEdit::Override { before, .. } => current.default.for_profile(before),
+    };
+    let action = change.edit.reverse().reconcile(current, prior);
     // Applying may have been interrupted on either side of the atomic save.
     // Only undo the exact committed version, or accept the intact predecessor.
     let original = match action {
@@ -161,6 +168,40 @@ fn reversal(
         return Write::Conflict;
     }
     action
+}
+
+pub(super) fn validate_return(
+    settings: &Settings,
+    family: Option<KernelKind>,
+    binding: &Binding,
+    prior: &Binding,
+) -> io::Result<()> {
+    if binding.activation.is_some()
+        || binding.profile != prior.profile
+        || binding.source_revision != prior.source_revision
+        || prior.build.kind == KernelKind::Mihomo
+    {
+        return Err(denied());
+    }
+    let mut previous = settings.clone();
+    let mut choice = family;
+    match reversal(
+        settings,
+        &binding.profile,
+        family,
+        binding.preference.ok_or_else(denied)?,
+        binding.host_revision.ok_or_else(denied)?,
+        binding.build.kind,
+    ) {
+        Write::Default(default) => previous.kernel = default,
+        Write::Override(old) => choice = old,
+        Write::Conflict | Write::Unchanged => return Err(denied()),
+    }
+    let host =
+        host_revision(&previous, &prior.profile, choice, prior.build.kind).ok_or_else(denied)?;
+    (prior.committed_host() == Some(host))
+        .then_some(())
+        .ok_or_else(denied)
 }
 
 /// Compute the exact host a reversal would restore, without performing it.
@@ -235,26 +276,34 @@ pub(in crate::kernel::prepared) fn rollback_checked(
             })
             .map_err(|_lock| denied())?;
     }
-    let Some(change) = binding.preference else {
+    if binding.preference.is_none() {
         return Ok(());
-    };
-    let expected = binding.host_revision.ok_or_else(denied)?;
+    }
     lifecycle
         .with_config(|| {
             confirm().map_err(|_changed| super::Issue::Stale)?;
-            kernel_preference::publish(app, &binding.profile, |settings, family| {
-                reversal(
-                    settings,
-                    &binding.profile,
-                    family,
-                    change,
-                    expected,
-                    binding.build.kind,
-                )
-            })
-            .map_err(|_save| super::Issue::Stale.into())
+            reverse(app, binding).map_err(|_save| super::Issue::Stale.into())
         })
         .map_err(|_save| denied())
+}
+
+pub(in crate::kernel::prepared) fn reverse(app: &AppHandle, binding: &Binding) -> io::Result<()> {
+    if binding.activation.is_some() {
+        return super::activation::publish(app, binding, true);
+    }
+    let change = binding.preference.ok_or_else(denied)?;
+    let expected = binding.host_revision.ok_or_else(denied)?;
+    kernel_preference::publish(app, &binding.profile, |settings, family| {
+        reversal(
+            settings,
+            &binding.profile,
+            family,
+            change,
+            expected,
+            binding.build.kind,
+        )
+    })
+    .map_err(|_save| denied())
 }
 
 #[cfg(test)]

@@ -454,7 +454,7 @@ pub(crate) fn prepare_target(
         || port == 0
         || port == proxy.port
         || secret.is_empty()
-        || activation.activation.is_none()
+        || (activation.activation.is_some() && activation.preference.is_some())
         || activation.host_revision != Some(host)
         || activation.profile != profile.name
         || activation.build.as_ref() != launch.identity()
@@ -565,8 +565,7 @@ impl Binding {
         let activation = binding.activation.ok_or_else(stale)?;
         let replay = image.replay(launch, profile, context)?;
         if binding.topology.is_some()
-            || activation.activation.is_none()
-            || activation.preference.is_some()
+            || (activation.activation.is_some() && activation.preference.is_some())
             || activation.host_revision != Some(binding.host)
             || activation.profile != profile
             || activation.build.as_ref() != launch.identity()

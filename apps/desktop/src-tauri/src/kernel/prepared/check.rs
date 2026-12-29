@@ -341,6 +341,10 @@ pub(super) fn switch_request(
     use crate::kernel::supervisor::bundled::Capture;
     let slot = app.state::<CoreState>();
     let state = slot.0.lock().map_err(|_error| Issue::Unavailable)?;
+    if state.extension_session().is_some() {
+        drop(state);
+        return super::profile::switch_request(app, requested, base, active);
+    }
     let snapshot = Snapshot::capture(&state, base)?;
     let capture = Capture::read(&state).ok_or(Issue::RebuildProfile)?;
     drop(state);
@@ -351,6 +355,9 @@ pub(super) fn switch_request(
             (kind, Some(edit))
         }
     };
+    if target == KernelKind::Mihomo {
+        return Err(Issue::Selection);
+    }
     let (choices, stamp) = super::cold::switch_choices(app, base, capture, target, active)?;
     let paths = crate::core_manager::resolve_app_paths(app).map_err(|_error| Issue::Unavailable)?;
     let text = Arc::clone(&snapshot.text);
@@ -386,10 +393,7 @@ pub(super) async fn preflight(
         #[cfg(target_os = "linux")]
         Intent::Preference { run, .. }
         | Intent::Select { run, .. }
-        | Intent::Switch {
-            kind: KernelKind::Xray | KernelKind::SingBox,
-            run,
-        } => Some(run),
+        | Intent::Switch { run, .. } => Some(run),
         _ => return Err(Blocked::UnsupportedTarget),
     };
     let operation = managed::Operation::begin(&app, expected)?;

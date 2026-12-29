@@ -121,16 +121,28 @@ pub(super) fn confirm_published(
         .map_err(|_profile| Issue::Read)?;
     let state = app.state::<SettingsState>();
     let settings = state.0.try_lock().map_err(|_lock| Issue::Busy)?;
+    if binding.activation.is_none() && binding.preference.is_none() {
+        return (cold::switch_to(&settings, &binding.profile, family, KernelKind::Mihomo)
+            .is_some_and(|stamp| Some(stamp) == binding.host_revision))
+        .then_some(())
+        .ok_or(Issue::Stale);
+    }
     let (kind, stamp) = authorized(&settings, &binding.profile, family)?;
     let active = settings.last_config.as_deref() == Some(binding.profile.as_str());
     drop(settings);
-    if !active || kind != KernelKind::Mihomo || Some(stamp) != binding.host_revision {
+    if !active || kind != KernelKind::Mihomo || Some(stamp) != binding.committed_host() {
         return Err(Issue::Stale);
     }
     Ok(())
 }
 
 pub(super) fn confirm(app: &AppHandle, request: &managed::Request) -> Result<(), Issue> {
+    if request.target == KernelKind::Mihomo && request.activation.is_none() {
+        if request.sequence != current_prism_input_generation() {
+            return Err(Issue::Stale);
+        }
+        return cold::confirm_switch(app, request);
+    }
     let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
     let family = kernel_preference::canonical_family(&paths, &request.profile)
         .map_err(|_profile| Issue::Read)?;
@@ -160,7 +172,7 @@ struct Previous {
 }
 
 impl Previous {
-    fn read(app: &AppHandle, base: Base, profile: &str) -> Result<Self, Issue> {
+    fn read(app: &AppHandle, base: Base) -> Result<(Self, Option<[u8; 32]>), Issue> {
         use crate::core_manager::core::session::Mode;
         let slot = app.state::<crate::core_manager::CoreState>();
         let core = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
@@ -173,7 +185,7 @@ impl Previous {
             return Err(Issue::Unconfirmed);
         }
         let kind = core.kernel();
-        let (name, committed) = if let Some(session) = core.extension_session() {
+        let (name, committed, source) = if let Some(session) = core.extension_session() {
             let (Mode::Managed { binding, .. } | Mode::Routed { binding, .. }) = &session.mode
             else {
                 return Err(Issue::Unconfirmed);
@@ -184,24 +196,26 @@ impl Previous {
             (
                 binding.profile.clone(),
                 Some(binding.committed_host().ok_or(Issue::Stale)?),
+                Some(binding.source_revision),
             )
         } else if kind == KernelKind::Mihomo {
             (
                 core.last_config_path().ok_or(Issue::Selection)?.to_owned(),
+                None,
                 None,
             )
         } else {
             return Err(Issue::Unconfirmed);
         };
         drop(core);
-        if name == profile {
-            return Err(Issue::Selection);
-        }
-        Ok(Self {
-            name,
-            kind,
-            committed,
-        })
+        Ok((
+            Self {
+                name,
+                kind,
+                committed,
+            },
+            source,
+        ))
     }
 
     fn edit(
@@ -221,20 +235,60 @@ impl Previous {
     }
 }
 
+enum Dispatch<'a> {
+    Start(String),
+    Activate(String, KernelKind),
+    Switch(super::check::Target<'a>),
+}
+
+pub(super) fn switch_request(
+    app: &AppHandle,
+    requested: super::check::Target<'_>,
+    base: Base,
+    active: &dyn Fn() -> bool,
+) -> Result<(managed::Request, Arc<AcceptedText>), Issue> {
+    prepare(app, Dispatch::Switch(requested), base, active)
+}
+
 fn prepare(
     app: &AppHandle,
-    profile: String,
+    dispatch: Dispatch<'_>,
     base: Base,
-    expected: Option<KernelKind>,
     active: &dyn Fn() -> bool,
 ) -> Result<(managed::Request, Arc<AcceptedText>), Issue> {
     native::eligible(app)?;
     let sequence = current_prism_input_generation();
     let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
+    let mut predecessor = None;
+    let mut preference = None;
+    let (profile, expected) = match dispatch {
+        Dispatch::Start(name) => (name, None),
+        Dispatch::Activate(name, kind) => (name, Some(kind)),
+        Dispatch::Switch(requested) => {
+            let (previous, source) = Previous::read(app, base)?;
+            let name = previous.name.clone();
+            predecessor = Some((previous, source.ok_or(Issue::Unconfirmed)?));
+            match requested {
+                super::check::Target::Exact(KernelKind::Mihomo) => (),
+                super::check::Target::Preference(change) => {
+                    let (edit, kind) = cold::preference::resolve(app, &name, change)?;
+                    if kind != KernelKind::Mihomo {
+                        return Err(Issue::Selection);
+                    }
+                    preference = Some(edit);
+                }
+                _ => return Err(Issue::Selection),
+            }
+            (name, None)
+        }
+    };
     let family =
         kernel_preference::canonical_family(&paths, &profile).map_err(|_profile| Issue::Read)?;
     let source_profile = if expected.is_some() {
-        let origin = Previous::read(app, base, &profile)?;
+        let (origin, _) = Previous::read(app, base)?;
+        if origin.name == profile {
+            return Err(Issue::Selection);
+        }
         let old = kernel_preference::canonical_family(&paths, &origin.name)
             .map_err(|_profile| Issue::Read)?;
         Some((origin, old))
@@ -243,7 +297,9 @@ fn prepare(
     };
     let state = app.state::<SettingsState>();
     let mut settings = state.0.lock().map_err(|_lock| Issue::Unavailable)?.clone();
-    require_dispatch(settings.kernel.for_profile(family).kind, expected)?;
+    if predecessor.is_none() {
+        require_dispatch(settings.kernel.for_profile(family).kind, expected)?;
+    }
     let activation = if let Some((previous, old)) = source_profile {
         let edit = previous.edit(&settings, old)?;
         settings.last_config = Some(profile.clone());
@@ -251,7 +307,19 @@ fn prepare(
     } else {
         None
     };
-    let (target, stamp) = authorized(&settings, &profile, family)?;
+    let (target, stamp) = if let Some((previous, _)) = &predecessor {
+        let committed = cold::host_revision(&settings, &profile, family, previous.kind)
+            .or_else(|| cold::switch_to(&settings, &profile, family, previous.kind));
+        if committed.is_none() || previous.committed != committed {
+            return Err(Issue::Stale);
+        }
+        (
+            KernelKind::Mihomo,
+            cold::switch_to(&settings, &profile, family, KernelKind::Mihomo).ok_or(Issue::Stale)?,
+        )
+    } else {
+        authorized(&settings, &profile, family)?
+    };
     let selections = selections(&settings, &profile)?;
     let prefs = settings.to_global_prefs();
     drop(settings);
@@ -266,6 +334,9 @@ fn prepare(
     let speed = crate::speed_test::managed_speed_test(&yaml).map(providers::Speed::from);
     let source: Arc<str> = Arc::from(effective);
     let source_revision = Sha256::digest(original.as_bytes()).into();
+    if predecessor.is_some_and(|(_, source)| source != source_revision) {
+        return Err(Issue::RebuildProfile);
+    }
     let mut text = AcceptedText::new(Arc::clone(&source));
     text.profile = Some(Arc::new(ProfileSource {
         name: profile.clone(),
@@ -279,7 +350,7 @@ fn prepare(
         source_revision,
         selection_revision: None,
         host_revision: Some(stamp),
-        preference: None,
+        preference,
         activation,
         input: Arc::new(providers::Input {
             source,
@@ -428,7 +499,7 @@ pub(super) struct AdmissionFault {
     pub busy: std::sync::atomic::AtomicBool,
 }
 
-struct BundledPlan {
+pub(super) struct BundledPlan {
     activation: providers::recovery::Binding,
     ticket: AdmissionTicket<PreparedChange, super::NativeDraft>,
     base: Base,
@@ -439,12 +510,26 @@ struct BundledPlan {
 }
 
 impl BundledPlan {
-    fn prepare(app: &AppHandle, id: Uuid, admission: super::Admission) -> Result<Self, Issue> {
+    pub(super) fn prepare(
+        app: &AppHandle,
+        id: Uuid,
+        admission: super::Admission,
+    ) -> Result<Self, Issue> {
         let (change, ticket) = admission.claim.split();
-        let Delivery::Bundled { request, text } = change.delivery else {
+        let Delivery::Bundled {
+            request,
+            text,
+            identity,
+        } = change.delivery
+        else {
             return Err(Issue::Selection);
         };
         let base = change.base;
+        if request.activation.is_none() {
+            wait_for_predecessor(app, base, || ticket.check().map_err(Issue::from))?;
+            plain_profile(app, &request.profile)?;
+            confirm(app, &request)?;
+        }
         let instance = base
             .instance
             .checked_add(if base.run.is_some() { 2 } else { 1 })
@@ -467,6 +552,9 @@ impl BundledPlan {
             BundledLaunch::verify(&paths.core_dir, &exe, &[], &|| true)
                 .map_err(|_error| Issue::Build)?,
         );
+        if launch.identity() != identity.as_ref() {
+            return Err(Issue::Build);
+        }
         let proxy =
             core_process::extract_configured_proxy_endpoint(text.delivered()).ok_or(Issue::Read)?;
         let snapshot = Snapshot {
@@ -484,7 +572,7 @@ impl BundledPlan {
             build: Box::new(launch.identity().clone()),
             scope: Sha256::digest(text.delivered().as_bytes()).into(),
             host_revision: request.host_revision,
-            preference: None,
+            preference: request.preference,
             activation: request.activation.clone(),
             source_revision: request.source_revision,
             selection_revision: None,
@@ -526,7 +614,7 @@ impl BundledPlan {
         })
     }
 
-    fn run(self, app: &AppHandle) -> Result<HandoffResult, HandoffError> {
+    pub(super) fn run(self, app: &AppHandle) -> Result<HandoffResult, HandoffError> {
         use crate::core_manager::core::core_process::user_stopped_since;
         use crate::core_manager::CoreState;
         use crate::kernel::prepared::admission::Lifecycle;
@@ -676,8 +764,12 @@ impl BundledPlan {
                     .revalidate(&self.profiles_dir, &|| !stopping())
                     .map_err(|_source| Issue::Stale)?;
                 confirm(app, &request)?;
-                cold::activation::publish(app, &self.activation, false)
-                    .map_err(|_settings| Issue::Recovery)?;
+                let write =
+                    self.activation.activation.is_some() || self.activation.preference.is_some();
+                if write {
+                    cold::preference::commit(app, &self.activation)
+                        .map_err(|_settings| Issue::Recovery)?;
+                }
                 pending.set(false);
                 if stopping()
                     || !matches!(store.stop_requested(), Ok(false))
@@ -685,8 +777,10 @@ impl BundledPlan {
                     || !matches!(store.stop_requested(), Ok(false))
                     || host.publish_with(live, ()).is_err()
                 {
-                    cold::activation::publish(app, &self.activation, true)
-                        .map_err(|_reverse| Issue::Recovery)?;
+                    if write {
+                        cold::preference::reverse(app, &self.activation)
+                            .map_err(|_reverse| Issue::Recovery)?;
+                    }
                     return Err(Issue::Recovery.into());
                 }
                 Ok(())
@@ -798,7 +892,7 @@ pub(super) async fn start(
     let active = operation.work.observer();
     let handle = app.clone();
     let (request, text) =
-        super::worker(move || prepare(&handle, profile, base, None, &active)).await?;
+        super::worker(move || prepare(&handle, Dispatch::Start(profile), base, &active)).await?;
     let ready = operation
         .prepare(request, None)
         .await
@@ -843,7 +937,7 @@ pub(super) async fn activate(
     let active = operation.work.observer();
     let handle = app.clone();
     let (request, text) =
-        super::worker(move || prepare(&handle, profile, base, Some(kind), &active))
+        super::worker(move || prepare(&handle, Dispatch::Activate(profile, kind), base, &active))
             .await
             .map_err(blocked)?;
     let ready =
