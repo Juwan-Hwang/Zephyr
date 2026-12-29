@@ -40,6 +40,7 @@ pub(super) struct Wake {
     port: u16,
     proxy: Option<ProxyEndpoint>,
     text: Arc<AcceptedText>,
+    tun_patch: Option<(u64, bool)>,
     secret: String,
     peer: PrimaryPeer,
 }
@@ -66,6 +67,7 @@ impl Wake {
             port: core.last_port().filter(|port| *port != 0)?,
             proxy: core.last_proxy_endpoint(),
             text: Arc::clone(&applied.text),
+            tun_patch: applied.tun_patch,
             secret: core.last_secret().to_owned(),
             peer,
         };
@@ -79,9 +81,10 @@ impl Wake {
             && state.0.lock().is_ok_and(|core| {
                 same_delivery(&core, self.run, self.started, self.port, &self.secret)
                     && core.last_proxy_endpoint() == self.proxy
-                    && core
-                        .applied()
-                        .is_some_and(|applied| Arc::ptr_eq(&self.text, &applied.text))
+                    && core.applied().is_some_and(|applied| {
+                        Arc::ptr_eq(&self.text, &applied.text)
+                            && applied.tun_patch == self.tun_patch
+                    })
                     && match core.process() {
                         Some(child) => self.peer.owns_child(child),
                         #[cfg(target_os = "macos")]
@@ -147,12 +150,7 @@ impl Wake {
         if facts.endpoint.confirmed()? != self.proxy {
             return None;
         }
-        let text = Arc::clone(&self.text);
-        let tun = tokio::task::spawn_blocking(move || {
-            zephyr_core::config::tun::extract_tun_enabled_from_yaml(text.delivered())
-        })
-        .await
-        .ok()?;
+        let tun = self.tun_enabled().await?;
         if facts.tun_enabled.confirmed()? != tun || !self.current(state) {
             return None;
         }
@@ -163,20 +161,35 @@ impl Wake {
         Some(())
     }
 
+    async fn tun_enabled(&self) -> Option<bool> {
+        if let Some((_, enabled)) = self.tun_patch {
+            return Some(enabled);
+        }
+        let text = Arc::clone(&self.text);
+        tokio::task::spawn_blocking(move || {
+            zephyr_core::config::tun::extract_tun_enabled_from_yaml(text.delivered())
+        })
+        .await
+        .ok()
+    }
+
     #[cfg(target_os = "linux")]
     async fn routes_current(&self, state: &CoreState) -> bool {
-        let text = Arc::clone(&self.text);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let Ok(Some(enabled)) = tokio::time::timeout_at(deadline, self.tun_enabled()).await else {
+            return false;
+        };
+        if !enabled {
+            return self.current(state);
+        }
         let owner = state
             .0
             .lock()
             .ok()
             .and_then(|core| core.process()?.identity());
-        let result = tokio::time::timeout(
-            Duration::from_secs(4),
+        let result = tokio::time::timeout_at(
+            deadline,
             tokio::task::spawn_blocking(move || {
-                if !zephyr_core::config::tun::extract_tun_enabled_from_yaml(text.delivered()) {
-                    return Some(());
-                }
                 crate::kernel::supervisor::linux::tun::sample(owner?)
             }),
         )
@@ -412,6 +425,26 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_tun_patch_tracks_only_the_current_delivery() {
+        let mut core = CoreData::new();
+        let source = "tun: {enable: false}";
+        core.set_confirmed_runtime_config(Some(source.to_owned()));
+        let run = core.run_ref().unwrap();
+        core.applied.as_mut().unwrap().confirm_tun_patch(true);
+        let first = core.applied().unwrap().tun_patch;
+        assert_eq!(core.runtime_facts().tun_enabled.confirmed(), Some(true));
+        core.applied.as_mut().unwrap().confirm_tun_patch(false);
+        assert_eq!(core.runtime_facts().tun_enabled.confirmed(), Some(false));
+        core.applied.as_mut().unwrap().confirm_tun_patch(true);
+        assert_ne!(core.applied().unwrap().tun_patch, first);
+        assert_eq!(core.run_ref(), Some(run));
+        assert_eq!(core.confirmed_runtime_config(), Some(source));
+        core.set_confirmed_runtime_config(Some(source.to_owned()));
+        assert_eq!(core.applied().unwrap().tun_patch, None);
+        assert_eq!(core.runtime_facts().tun_enabled.confirmed(), None);
+    }
+
+    #[test]
     fn wake_authority_expires_on_reload_even_with_the_same_start_time_and_port() {
         let mut core = CoreData::new();
         let started = std::time::Instant::now();
@@ -459,6 +492,27 @@ mod tests {
         assert_eq!(wake.probe(&state).await, Health::Verified);
         assert!(!wake.still_stalled(&state).await);
         assert!(Wake::capture(&state, revision.wrapping_sub(1)).is_none());
+
+        // Inject a contrary receipt: the real controller remains TUN-off.
+        let patch = |enabled| {
+            state
+                .0
+                .lock()
+                .unwrap()
+                .applied
+                .as_mut()
+                .unwrap()
+                .confirm_tun_patch(enabled);
+        };
+        patch(true);
+        assert!(!wake.current(&state));
+        let patched = Wake::capture(&state, revision).unwrap();
+        assert_eq!(patched.probe(&state).await, Health::Unknown);
+        patch(false);
+        assert!(!patched.current(&state));
+        assert!(!wake.current(&state));
+        let wake = Wake::capture(&state, revision).unwrap();
+        assert_eq!(wake.probe(&state).await, Health::Verified);
 
         // A valid controller cannot confirm a different protocol on the same port.
         let proxy = wake.proxy.unwrap();

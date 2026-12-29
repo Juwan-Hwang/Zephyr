@@ -204,8 +204,12 @@ impl CoreData {
     pub const fn last_port(&self) -> Option<u16> {
         self.last_port
     }
-    pub(crate) const fn runtime_facts(&self) -> RuntimeFacts {
-        self.runtime_facts
+    pub(crate) fn runtime_facts(&self) -> RuntimeFacts {
+        let mut facts = self.runtime_facts;
+        if let Some((_, enabled)) = self.applied().and_then(|config| config.tun_patch) {
+            facts.tun_enabled = Fact::Kernel(enabled);
+        }
+        facts
     }
     #[must_use]
     pub const fn last_proxy_endpoint(&self) -> Option<ProxyEndpoint> {
@@ -311,6 +315,7 @@ impl CoreData {
                     revision.unwrap_or_else(crate::config_manager::next_reload_revision),
                 ),
                 text: std::sync::Arc::new(text),
+                tun_patch: None,
                 dns,
                 report,
             })

@@ -102,6 +102,16 @@ pub struct AppliedConfig {
     pub report: RenderReport,
     pub text: std::sync::Arc<AcceptedText>,
     pub(crate) dns: EffectiveDns,
+    /// A confirmed runtime PATCH supersedes only the delivered TUN bit. The
+    /// serial prevents an off/on cycle from validating an earlier wake probe.
+    pub(crate) tun_patch: Option<(u64, bool)>,
+}
+
+impl AppliedConfig {
+    pub(crate) fn confirm_tun_patch(&mut self, enabled: bool) {
+        let serial = self.tun_patch.map_or(0, |(n, _)| n.wrapping_add(1));
+        self.tun_patch = Some((serial, enabled));
+    }
 }
 
 /// Resolved from the final candidate before dispatch, alongside the route.

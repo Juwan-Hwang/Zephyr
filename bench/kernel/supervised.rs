@@ -933,6 +933,7 @@ async fn supervised_trial(trial: Trial) -> Result {
     let applied = AppliedConfig {
         run: RunRef::new(1, 1),
         text: Arc::new(text),
+        tun_patch: None,
         report: zephyr_kernel::RenderReport::default(),
         dns: EffectiveDns::default(),
     };

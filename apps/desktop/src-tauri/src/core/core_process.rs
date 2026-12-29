@@ -2325,6 +2325,7 @@ fn store_child_in_core_state(
                     crate::config_manager::next_reload_revision(),
                 ),
                 text: std::sync::Arc::new(candidate.confirmed_config?),
+                tun_patch: None,
                 dns: candidate.dns,
                 report: candidate.report,
             };

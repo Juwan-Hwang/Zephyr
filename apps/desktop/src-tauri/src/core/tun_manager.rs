@@ -2024,11 +2024,17 @@ pub(crate) async fn record_tun_enabled(
                 return Err(RETIRED.to_owned());
             }
             let state = host.state::<super::CoreState>();
-            let core = crate::backend_event::lock_best_effort(&state.0);
+            let mut core = crate::backend_event::lock_best_effort(&state.0);
             require_current_tun_record(&core, expected_instance, enable)?;
-            if core.run_ref().is_none() || core.last_port().is_none() {
+            if core.last_port().is_none() {
                 return Err(RETIRED.to_owned());
             }
+            // The kernel already confirmed this value. A later disk error
+            // must not make the original YAML authoritative for wake checks.
+            core.applied
+                .as_mut()
+                .ok_or(RETIRED)?
+                .confirm_tun_patch(enable);
             let runtime_saved = resolve_app_paths(host).and_then(|paths| {
                 let path = paths.core_dir.join("run_config.yaml");
                 let source = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;

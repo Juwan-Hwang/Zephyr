@@ -1090,6 +1090,7 @@ impl Standby {
                 run: owner.run,
                 text: self.text,
                 report: self.delivery.report().clone(),
+                tun_patch: None,
                 dns: self.dns,
             },
             network: self.network,
