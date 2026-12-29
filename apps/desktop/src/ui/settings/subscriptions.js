@@ -31,6 +31,7 @@ import { generateDomId } from '../../utils/dom-id.js';
 import { SVG_ICONS, svgElement } from '../icons.js';
 import { pasteWithFeedback, renderPasteButtonHtml } from '../../utils/clipboard.js';
 import { initCustomDropdown } from '../dropdown.js';
+import { stopSmoothScrollAround } from '../smooth-scroll.js';
 import { createFocusTrap, focusRespectingModality } from '../../utils/focus-trap.js';
 import { showLinkDialog } from '../link-dialog.js';
 import { validateHttpUrl } from '../../utils/url-validate.js';
@@ -1746,6 +1747,7 @@ export function initSubscriptionSettings({
             pendingText.textContent = t2.notifDownloadingSub || 'Downloading subscription...';
             pending.append(spin, pendingText);
             configsList?.appendChild(pending);
+            stopSmoothScrollAround(pending);
             pending.scrollIntoView({ block: 'nearest' });
             let downloaded = false;
             try {

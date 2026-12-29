@@ -22,6 +22,7 @@ import { rulesLogger } from '../utils/logger.js';
 import { showContextMenu, markContextMenuAnchor } from '../utils/context-menu.js';
 import { SVG_ICONS } from './icons.js';
 import { createVirtualScroll } from '../utils/virtual-scroll.js';
+import { EDGE_FADE_SELECTOR, observeEdgeFade } from '../utils/edge-fade.js';
 import { createEditor, getEditorContent } from './editor/prism-editor.js';
 import { parseRulesFromYaml, rebuildYamlWithRules, wrapRulesAsPrismYaml, mixedRuleOperators, hasStructuredRules, isYamlCollection, isRawRuleRows } from './rule-library/yaml-utils.js';
 import { queueRuleWrite } from './rule-library/write-queue.js';
@@ -481,6 +482,10 @@ function buildGroupSection(group, files, fileMap, isUngrouped = false) {
         header.style.opacity = isCollapsed ? '' : '0.55';
         const arrow = /** @type {SVGElement|null} */ (header.querySelector('.collapse-arrow'));
         if (arrow) arrow.style.transform = isCollapsed ? '' : 'rotate(-90deg)';
+        // Showing or hiding a group changes how far the list scrolls without
+        // a scroll, a resize or a child change: re-measure its edge fades.
+        const list = body.closest(EDGE_FADE_SELECTOR);
+        if (list instanceof HTMLElement) observeEdgeFade(list);
     });
 
     // File cards
