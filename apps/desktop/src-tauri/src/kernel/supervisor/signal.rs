@@ -166,7 +166,7 @@ impl ManagedChild {
         .await
         .ok()?
         .ok()??;
-        let facts = self.sample(&verified, None, deadline).await?;
+        let facts = self.sample(&verified, Start::Spawn, deadline).await?;
         // A new cache is empty until the child initializes its database.
         // Require live writer evidence after readiness, before publication.
         if verified.fake_ip_database().is_some() {
@@ -192,11 +192,10 @@ impl ManagedChild {
     pub(super) async fn sample(
         &self,
         next: &AuditedConfig,
-        previous: Option<&AuditedConfig>,
+        start: Start<'_>,
         deadline: Instant,
     ) -> Option<RuntimeFacts> {
         while Instant::now() < deadline {
-            let start = previous.map_or(Start::Spawn, |old| Start::Signal { previous: old });
             if let Some(facts) = initial(self, next, start, deadline).await {
                 let required = next.loopback_bindings()?;
                 let identity = self
@@ -329,7 +328,13 @@ impl ManagedChild {
             return None;
         }
         let facts = self
-            .sample(attempt.pair.next(), Some(attempt.pair.previous()), deadline)
+            .sample(
+                attempt.pair.next(),
+                Start::Signal {
+                    previous: attempt.pair.previous(),
+                },
+                deadline,
+            )
             .await?;
         Some(SignalProof {
             attempt,

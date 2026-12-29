@@ -1,6 +1,12 @@
 //! Stability belongs to a single checked process and delivery. A timer
 //! cannot keep a child, its controller credentials or its build lease alive.
 use super::{native::NativeObservation, ManagedChild, ProcessOwner};
+use crate::core_manager::{
+    core::session::{Mode, RecoveryAccess},
+    CoreData,
+};
+#[cfg(target_os = "linux")]
+use crate::kernel::control::ready::Start;
 use std::{sync::Arc, time::Duration};
 use tokio::time::{sleep, Instant};
 use zephyr_kernel::recovery::{Change, Health, Observation, Snapshot};
@@ -56,9 +62,84 @@ impl Evidence {
                     return false;
                 };
                 child.managed_current(owner, &audit)
-                    && child.sample(&audit, None, deadline).await == Some(*facts)
+                    && child.sample(&audit, Start::Spawn, deadline).await == Some(*facts)
             }
         }
+    }
+}
+
+/// A read-only check for a published extension, independent of promotion.
+/// Do not carry a process lease across the blocking authorization checks.
+pub(crate) struct ExtensionWake {
+    process: std::sync::Weak<std::sync::Mutex<super::Process>>,
+    owner: ProcessOwner,
+    snapshot: Snapshot,
+    evidence: Evidence,
+    access: Arc<RecoveryAccess>,
+    network: u64,
+}
+
+impl ExtensionWake {
+    pub(crate) fn capture(core: &CoreData, network: u64) -> Option<Self> {
+        let session = core.extension_session()?;
+        let evidence = match &session.mode {
+            Mode::Native { evidence, .. } => Evidence::Native(*evidence),
+            #[cfg(target_os = "linux")]
+            Mode::Managed { audited, .. } => Evidence::Managed {
+                config: Arc::downgrade(audited),
+                facts: core.runtime_facts(),
+            },
+            #[cfg(target_os = "linux")]
+            Mode::Routed { document, .. } => Evidence::Routed(Arc::downgrade(document)),
+        };
+        let wake = Self {
+            process: Arc::downgrade(&core.process()?.0),
+            owner: session.owner,
+            snapshot: session.snapshot,
+            evidence,
+            access: Arc::new(session.recovery_access()),
+            network,
+        };
+        wake.current(core).then_some(wake)
+    }
+
+    pub(crate) fn current(&self, core: &CoreData) -> bool {
+        super::network::awake_at(self.network)
+            && !core.runtime_reload_unconfirmed()
+            && self.owner.run.durable().ok() == Some(self.snapshot.run)
+            && core.instance_revision() == self.owner.run.instance
+            && core.extension_session().is_some_and(|session| {
+                session.owner == self.owner && session.snapshot == self.snapshot
+            })
+            && core
+                .process()
+                .is_some_and(|child| self.process.ptr_eq(&Arc::downgrade(&child.0)))
+    }
+
+    pub(crate) fn access(&self) -> Arc<RecoveryAccess> {
+        Arc::clone(&self.access)
+    }
+
+    pub(crate) async fn probe(&self, deadline: Instant) -> bool {
+        let Some(child) = self.process.upgrade().map(ManagedChild) else {
+            return false;
+        };
+        let current =
+            || super::network::awake_at(self.network) && self.evidence.current(&child, self.owner);
+        if !current() {
+            return false;
+        }
+        let healthy = match &self.evidence {
+            #[cfg(target_os = "linux")]
+            Evidence::Managed { config, facts } => {
+                let Some(audit) = config.upgrade() else {
+                    return false;
+                };
+                child.sample(&audit, Start::Resume, deadline).await == Some(*facts)
+            }
+            _ => self.evidence.healthy(&child, self.owner, deadline).await,
+        };
+        healthy && current()
     }
 }
 

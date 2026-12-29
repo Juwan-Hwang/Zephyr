@@ -401,9 +401,14 @@ pub(crate) async fn handshake(mut stream: TcpStream, scheme: ProxyScheme) -> Opt
 
 /// A signal must invalidate the previous generation's credential on the
 /// same controller. A new process must reject an invalid challenge too.
+#[derive(Clone, Copy)]
 pub enum Start<'a> {
     Spawn,
-    Signal { previous: &'a AuditedConfig },
+    Signal {
+        previous: &'a AuditedConfig,
+    },
+    /// Already published: manual choices may differ from the launch defaults.
+    Resume,
 }
 
 /// Sample one generation, without publishing it. A missing sample is
@@ -418,7 +423,7 @@ pub async fn initial(
     let host = config.host()?;
     let port = host.controller_port;
     let reject = match start {
-        Start::Spawn => "invalid-challenge",
+        Start::Spawn | Start::Resume => "invalid-challenge",
         Start::Signal { previous } => {
             let old = previous.host()?;
             if old.controller_port != port || old.secret == host.secret {
@@ -472,7 +477,11 @@ pub async fn initial(
             || true,
         )
         .await?;
-        (config.confirms_initial_groups(&groups) && Instant::now() < deadline).then_some(facts)
+        let confirmed = match start {
+            Start::Resume => config.read_selections(&groups).is_ok(),
+            Start::Spawn | Start::Signal { .. } => config.confirms_initial_groups(&groups),
+        };
+        (confirmed && Instant::now() < deadline).then_some(facts)
     })
     .await
     .ok()

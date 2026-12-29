@@ -221,7 +221,7 @@ async fn official_routed_journal_replays_the_checked_selection_with_a_fresh_endp
             commands,
             providers::recovery::{Binding, Delivery, Saved},
             supervisor::{
-                observe::StabilityWindow,
+                observe::{ExtensionWake, StabilityWindow},
                 recovery::managed::{ManagedCandidate, ManagedRun, Pending},
                 retry::FallbackCheck,
             },
@@ -326,6 +326,12 @@ rules: ['MATCH,Pick']
             crate::kernel::supervisor::network::revision(),
         )
         .ok_or("origin")?;
+        let wake = ExtensionWake::capture(
+            &state.lock().unwrap(),
+            crate::kernel::supervisor::network::revision(),
+        )
+        .ok_or("wake")?;
+        assert!(runtime.block_on(wake.probe(deadline())));
         assert!(origin.delivered(deadline()).is_some());
         let session = serde_json::to_value(commands::Session::snapshot(
             &state.lock().unwrap(),
@@ -350,6 +356,8 @@ rules: ['MATCH,Pick']
             .unwrap()
             .stop_request();
         stop.execute(&mut store, &state)?;
+        assert!(!wake.current(&state.lock().unwrap()));
+        assert!(!runtime.block_on(wake.probe(deadline())));
         assert!(origin.delivered(deadline()).is_none());
         assert!(!socket.exists());
         let delivery = saved.replay(

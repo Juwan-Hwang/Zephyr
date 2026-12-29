@@ -4,7 +4,7 @@ use super::{core_process, CoreData, CoreState};
 use crate::kernel::{
     control::ready::{interactive, DispatchError},
     state::RunRef,
-    supervisor::{network, PrimaryPeer},
+    supervisor::{network, observe::ExtensionWake, PrimaryPeer},
 };
 use std::time::Duration;
 use tauri::{AppHandle, Manager as _};
@@ -147,7 +147,47 @@ fn same_delivery(
         && core.last_secret() == secret
 }
 
-async fn check(state: &CoreState, revision: u64) -> Option<Wake> {
+async fn check_extension(app: &AppHandle, state: &CoreState, wake: ExtensionWake, stops: u64) {
+    let current = || {
+        !core_process::user_stopped_since(stops)
+            && state.0.lock().is_ok_and(|core| wake.current(&core))
+    };
+    let authorized = || {
+        let handle = app.clone();
+        let access = wake.access();
+        tokio::task::spawn_blocking(move || {
+            crate::kernel::prepared::native::authorize_extension(&handle, &access).is_ok()
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let verified = tokio::time::timeout_at(deadline, async {
+        current()
+            && matches!(authorized().await, Ok(true))
+            && current()
+            && wake.probe(deadline).await
+            && current()
+            && matches!(authorized().await, Ok(true))
+    })
+    .await;
+    if current() && !matches!(verified, Ok(true)) {
+        crate::emit_warn!(
+            System,
+            SYS_RESUMED_HEALTH_CHECK,
+            "Extension authorization or local readiness unconfirmed, keeping current process"
+        );
+    }
+}
+
+async fn check(app: &AppHandle, state: &CoreState, revision: u64) -> Option<Wake> {
+    let stops = core_process::user_stop_count();
+    let extension = {
+        let core = state.0.lock().ok()?;
+        ExtensionWake::capture(&core, revision)
+    };
+    if let Some(wake) = extension {
+        check_extension(app, state, wake, stops).await;
+        return None;
+    }
     let wake = Wake::capture(state, revision)?;
     let mut stalls = 0;
     for attempt in 0..3 {
@@ -198,7 +238,9 @@ pub(crate) fn install(app: &AppHandle) {
             }
             let revision = event.revision;
             let state = handle.state::<CoreState>();
-            let Some(Some(wake)) = network::sample(&changes, check(&state, revision)).await else {
+            let Some(Some(wake)) =
+                network::sample(&changes, check(&handle, &state, revision)).await
+            else {
                 continue;
             };
             match Box::pin(core_process::start_core_after_pending(

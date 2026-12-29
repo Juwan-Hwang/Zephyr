@@ -1187,20 +1187,22 @@ fn check_managed_foreground(
     archived: &managed::AuditedConfig,
     mixed: u16,
 ) -> std::io::Result<super::foreground::Capture> {
-    use super::{foreground::Capture, network};
+    use super::{foreground::Capture, network, observe::ExtensionWake};
     use crate::kernel::control::ready::write_primary;
     use zephyr_kernel::ClashRequest;
     let runtime = tokio::runtime::Handle::current();
-    let (sample, peer, proxy) = {
+    let (sample, peer, proxy, wake) = {
         let core = state.lock().unwrap();
         let net = network::revision();
         assert!(Capture::read(&core, net.wrapping_add(1)).is_none());
+        assert!(ExtensionWake::capture(&core, net.wrapping_add(1)).is_none());
         (
             Capture::read(&core, net).unwrap(),
             core.process()
                 .unwrap()
                 .primary_peer(core.run_ref().unwrap()),
             crate::kernel::providers::ManagedProxy::capture(&core).unwrap(),
+            ExtensionWake::capture(&core, net).unwrap(),
         )
     };
     let host = archived.host().unwrap();
@@ -1224,12 +1226,17 @@ fn check_managed_foreground(
     assert!(sample.delivered(Instant::now()).is_none());
     change(ClashRequest::select("GLOBAL", "REJECT"));
     assert!(sample.delivered(deadline()).is_none());
+    assert!(runtime.block_on(wake.probe(deadline())));
+    assert!(sample.delivered(deadline()).is_none());
     change(ClashRequest::select("GLOBAL", "DIRECT"));
     assert!(sample.delivered(deadline()).unwrap() == initial);
     change(ClashRequest::patch_mode("direct"));
+    assert!(!runtime.block_on(wake.probe(Instant::now() + Duration::from_millis(300))));
     assert!(runtime.block_on(proxy.connect(deadline())).is_none());
     assert!(sample.delivered(deadline()).is_none());
     change(ClashRequest::patch_mode("rule"));
+    assert!(runtime.block_on(wake.probe(deadline())));
+    assert!(wake.current(&state.lock().unwrap()));
     assert!(sample.delivered(deadline()).unwrap() == initial);
     assert!(sample.current(&state.lock().unwrap()));
     runtime.block_on(prove_stream(stream))?;
@@ -1970,6 +1977,12 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let trial_snapshot = trial.snapshot;
         let pid = trial.child.identity();
         displaced.publish_replacing(trial, (), fallback)?;
+        let native_wake = super::observe::ExtensionWake::capture(
+            &state.lock().unwrap(),
+            super::network::revision(),
+        )
+        .unwrap();
+        assert!(runtime.block_on(native_wake.probe(deadline())));
         assert!(!sample.current(&state.lock().unwrap()));
         assert!(sample.delivered(deadline()).is_none());
         let trial_stop = state
@@ -2060,6 +2073,8 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         )
         .map_err(|failure| std::io::Error::other(format!("restore {failure:?}")))?;
         let (restored, restored_config) = managed_restore(&state, base.id, 6);
+        assert!(!native_wake.current(&state.lock().unwrap()));
+        assert!(!runtime.block_on(native_wake.probe(deadline())));
         assert_rotation(&archived, &restored_config);
         assert_eq!(store.read()?.resume(), Resume::Normal);
         runtime.block_on(check_destination(mixed, &control, true))?;

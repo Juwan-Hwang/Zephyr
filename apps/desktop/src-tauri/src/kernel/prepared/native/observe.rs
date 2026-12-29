@@ -259,7 +259,7 @@ fn finish(
     Ok(Action::Done)
 }
 
-fn authorize_extension(app: &AppHandle, access: &RecoveryAccess) -> Result<(), Failure> {
+pub(crate) fn authorize_extension(app: &AppHandle, access: &RecoveryAccess) -> Result<(), Failure> {
     match access {
         #[cfg(target_os = "linux")]
         RecoveryAccess::Bundled(_) => return Err(Failure::Stale),
