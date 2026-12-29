@@ -183,10 +183,20 @@ async fn check(state: &CoreState, revision: u64) -> Option<Wake> {
 /// retains the newest revision for another pass after publication.
 pub(crate) fn install(app: &AppHandle) {
     let mut changes = network::observe();
+    let mut last_wake = changes.borrow().wake;
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         while changes.changed().await.is_ok() {
-            let revision = changes.borrow_and_update().revision;
+            let event = *changes.borrow_and_update();
+            if event.sleeping {
+                continue;
+            }
+            // A resolver change can coalesce with wake before this task runs.
+            if event.wake != last_wake {
+                last_wake = event.wake;
+                crate::handle_system_resume(&handle);
+            }
+            let revision = event.revision;
             let state = handle.state::<CoreState>();
             let Some(Some(wake)) = network::sample(&changes, check(&state, revision)).await else {
                 continue;

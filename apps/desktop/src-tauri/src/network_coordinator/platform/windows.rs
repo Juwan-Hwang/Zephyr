@@ -19,7 +19,10 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
+use crate::kernel::supervisor::network;
 use crate::network_coordinator::types::NetworkChangeReason;
+
+mod power;
 
 /// Prevents multiple watcher threads from being spawned if `start_windows_listener`
 /// is called more than once.
@@ -278,7 +281,12 @@ pub fn start_windows_listener(
     if let Err(e) = std::thread::Builder::new()
         .name("zephyr-win-net-watcher".to_owned())
         .spawn(move || {
+            let power = power::Registration::start();
             run_windows_watcher_loop(&event_tx, &shutdown, &shutdown_signal);
+            drop(power);
+            if network::sleeping() {
+                network::power(false);
+            }
             WATCHER_STARTED.store(false, Ordering::SeqCst);
         })
     {

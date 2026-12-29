@@ -7,6 +7,7 @@ use tokio::sync::watch;
 pub(crate) struct Network {
     pub revision: u64,
     pub sleeping: bool,
+    pub wake: u64,
 }
 
 static NETWORK: LazyLock<watch::Sender<Network>> =
@@ -17,19 +18,22 @@ impl Network {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, target_os = "linux", target_os = "windows"))]
     fn power(&mut self, sleeping: bool) {
         self.sleeping = sleeping;
         self.advance();
+        if !sleeping {
+            self.wake = self.revision;
+        }
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn power(sleeping: bool) {
     NETWORK.send_modify(|state| state.power(sleeping));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn sleeping() -> bool {
     NETWORK.borrow().sleeping
 }
@@ -104,7 +108,9 @@ mod tests {
             None::<()>
         );
         events.send_modify(|state| state.power(false));
-        assert_eq!(changes.borrow_and_update().revision, 3);
+        events.send_modify(Network::advance);
+        let observed = *changes.borrow_and_update();
+        assert_eq!((observed.wake, observed.revision), (3, 4));
         assert_eq!(sample(&changes, async { true }).await, Some(true));
     }
 }
