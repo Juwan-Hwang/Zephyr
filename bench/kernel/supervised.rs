@@ -163,6 +163,7 @@ async fn assert_unused(listener: &TcpListener) {
     );
 }
 
+#[derive(Default)]
 struct Targets {
     installation: PathBuf,
     arrivals: Arc<Arrivals>,
@@ -216,6 +217,7 @@ impl Targets {
 
     async fn native_during<T>(
         &self,
+        explicit: usize,
         operation: impl std::future::Future<Output = Result<T>>,
     ) -> Result<(T, usize)> {
         let before = self.arrivals.native.load(Ordering::SeqCst);
@@ -225,7 +227,10 @@ impl Targets {
         let (result, sent) =
             super::super::extension_tests::continuity::requests_during(operation, request).await?;
         let outcome = result?;
-        assert_eq!(self.arrivals.native.load(Ordering::SeqCst), before + sent);
+        assert_eq!(
+            self.arrivals.native.load(Ordering::SeqCst),
+            before + sent + explicit
+        );
         Ok((outcome, sent))
     }
 
@@ -236,6 +241,16 @@ impl Targets {
         );
         drop(fresh?);
         existing.map_err(|_elapsed| io::ErrorKind::TimedOut)?
+    }
+
+    async fn suspended_traffic(&self, old: &mut TcpStream) -> io::Result<()> {
+        // The entire suspend can fit between two ticks of the outer sampler.
+        let (blocked, native) = tokio::join!(
+            blocked_request(self.mixed, self.extra),
+            self.native_pair(old),
+        );
+        assert!(blocked?, "dependent request admitted during suspend");
+        native
     }
 
     async fn cold_pair(
@@ -366,7 +381,8 @@ async fn exercise(
             .await?;
         Ok((pair, selected))
     };
-    let (((mut quiet, first, pair), selected), cold_requests) = targets.native_during(cold).await?;
+    let (((mut quiet, first, pair), selected), cold_requests) =
+        targets.native_during(0, cold).await?;
     ping(&mut old, b'N').await?;
     let timing = supervisor
         .first_helper_ready
@@ -415,8 +431,9 @@ async fn exercise(
         sample["idle_rss_kib"] = idle_peak.into();
         sample["helpers_reclaimed"] = 0.into();
         sample["release_ms"] = serde_json::json!(closed.elapsed().as_millis());
-        let ((stream, micros), requests) =
-            targets.native_during(targets.reactivate(&mut old)).await?;
+        let ((stream, micros), requests) = targets
+            .native_during(0, targets.reactivate(&mut old))
+            .await?;
         quiet = stream;
         ping(&mut old, b'N').await?;
         Some((micros, requests))
@@ -425,7 +442,7 @@ async fn exercise(
     };
     ping(&mut quiet, b'R').await?;
     let ((fault, recovery), native_requests) = targets
-        .native_during(exercise_crash(supervisor, targets, &mut old, &mut quiet))
+        .native_during(0, exercise_crash(supervisor, targets, &mut old, &mut quiet))
         .await?;
     targets.native_pair(&mut old).await?;
     sample["traffic"] = serde_json::json!({"cold_pair_ms":pair.as_millis(),"warm_us":warm_us,
@@ -724,6 +741,49 @@ impl Trial {
     }
 }
 
+#[tokio::test]
+async fn suspended_traffic_detects_loss_of_only_new_native_connections() -> Result {
+    let listener = TcpListener::bind((LOCAL, 0)).await?;
+    let targets = Targets {
+        mixed: listener.local_addr()?.port(),
+        native: 42,
+        extra: 43,
+        ..Targets::default()
+    };
+    let accept = || async {
+        let (mut socket, _) = listener.accept().await?;
+        let request = header(&mut socket).await?;
+        socket.write_all(ESTABLISHED).await?;
+        assert_eq!(socket.read_u8().await?, b'?');
+        io::Result::Ok((socket, request))
+    };
+    let serve = async {
+        let (mut old, _) = accept().await?;
+        old.write_u8(b'N').await?;
+        // Close both new tunnels during suspend. The old one stays healthy.
+        let mut requests = [accept().await?.1, accept().await?.1];
+        requests.sort();
+        assert!(requests[0].starts_with(b"CONNECT 127.0.0.1:42 "));
+        assert!(requests[1].starts_with(b"CONNECT 127.0.0.1:43 "));
+        for _ in 0..2 {
+            assert_eq!(old.read_u8().await?, b'?');
+            old.write_u8(b'N').await?;
+        }
+        accept().await?.0.write_u8(b'N').await
+    };
+    let exercise = async {
+        let mut old = hit(targets.mixed, targets.native, b'N').await?;
+        let error = targets.suspended_traffic(&mut old).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        targets.native_pair(&mut old).await
+    };
+    timeout(Duration::from_secs(3), async {
+        tokio::try_join!(serve, exercise)
+    })
+    .await??;
+    Ok(())
+}
+
 async fn suspend_and_resume(
     supervisor: &Supervisor,
     queue: &super::HelperQueue,
@@ -743,20 +803,18 @@ async fn suspend_and_resume(
 
     let before = targets.arrivals.extra.load(Ordering::SeqCst);
     let (first, requests) = targets
-        .native_during(async {
+        .native_during(1, async {
             network::power(true);
             let wake = Wake;
             network::invalidate();
             let slot = SourceId::proxy_slot(1).ok_or("slot")?;
-            let (permit, blocked, existing, datagrams) = tokio::join!(
+            let (permit, traffic, datagrams) = tokio::join!(
                 queue.acquire(slot, Instant::now() + Duration::from_secs(3)),
-                blocked_request(targets.mixed, targets.extra),
-                ping(native, b'N'),
+                targets.suspended_traffic(native),
                 targets.check_datagrams(),
             );
             assert!(permit.is_none());
-            assert!(blocked?, "dependent request admitted during suspend");
-            existing?;
+            traffic?;
             datagrams?;
             assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), before);
             drop(wake);
@@ -771,7 +829,7 @@ async fn suspend_and_resume(
         })
         .await?;
     assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), before + 1);
-    println!("B16_WAKE previous_arrivals={before} native_requests={requests}");
+    println!("B16_WAKE previous_arrivals={before} native_requests={requests} suspended_requests=1");
     Ok((first, requests))
 }
 
@@ -870,7 +928,7 @@ async fn exercise_network(
     assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 3);
     assert_eq!(
         targets.arrivals.native.load(Ordering::SeqCst),
-        4 + cold + warm
+        4 + 2 + cold + warm
     );
     Ok(())
 }
@@ -1147,7 +1205,7 @@ async fn subscription_rejection(
 async fn exercise_timeout(supervisor: &Supervisor, targets: &Targets) -> Result {
     let mut old = hit(targets.mixed, targets.native, b'N').await?;
     targets
-        .native_during(delayed_start(supervisor, targets, &mut old))
+        .native_during(0, delayed_start(supervisor, targets, &mut old))
         .await?;
     targets.native_pair(&mut old).await?;
     Ok(())

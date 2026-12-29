@@ -19,7 +19,9 @@ MODE = 'linux-ordinary-rule-tcp4-v3'
 MULTI_UA = 'linux-ordinary-multi-ua-select-naive-tcp4-v4'
 FIXTURES = {MODE: 'official_supervised_federation', MULTI_UA: 'official_supervised_multi_ua'}
 STAGES = ('initial native request', 'first helper request', 'warm request', 'recovery request')
-FAILURES = (*STAGES, 'fixture', 'timeout', 'sample count', 'invalid sample')
+SAMPLING_ERRORS = (b'no CONNECT in 20 ms window at +', b'missing CONNECT write',
+                   b'initial CONNECT not sent', b'no sampling window')
+FAILURES = (*STAGES, 'sampling gap', 'fixture', 'timeout', 'sample count', 'invalid sample')
 LIMITS = {'cold_spawn_us': 500_000, 'idle_rss_kib': 64 * 1024,
           'warm_added_ns': 1_000_000, 'throughput_loss_pct': 10, 'cpu_increase_pct': 20}
 
@@ -173,9 +175,12 @@ def trial(binary, slots, mode=MODE):
     except subprocess.TimeoutExpired:
         return {'failure': 'timeout'}
     if proc.returncode:
+        output = proc.stderr + b'\n' + proc.stdout
         for stage in STAGES:
-            if stage.encode() in proc.stderr + proc.stdout:
+            if stage.encode() in output:
                 return {'failure': stage}
+        if any(marker in output for marker in SAMPLING_ERRORS):
+            return {'failure': 'sampling gap'}
         return {'failure': 'fixture'}
     records = [line.partition(b'B16_SAMPLE ')[2] for line in proc.stdout.splitlines() if b'B16_SAMPLE ' in line]
     if len(records) != 1:

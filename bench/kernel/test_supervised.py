@@ -218,6 +218,24 @@ class SupervisorReport(unittest.TestCase):
         self.assertEqual(trial('fixture', 1), sample(1))
 
     @patch('supervised.subprocess.run')
+    def test_sampling_gaps_fail_the_round_without_publishing_diagnostics(self, run):
+        for i, marker in enumerate((b'no CONNECT in 20 ms window at +391 ms', b'missing CONNECT write',
+                                    b'initial CONNECT not sent', b'no sampling window')):
+            diagnostic = b'Error: Custom { kind: Other, error: "' + marker + b'" }\nsecret'
+            streams = (b'B16_SAMPLE {}', diagnostic)
+            run.return_value = subprocess.CompletedProcess([], 101, *(streams if i % 2 else streams[::-1]))
+            row = trial('fixture', 100, MULTI_UA)
+            self.assertEqual(row, {'failure': 'sampling gap'})
+            self.samples[100, i] = timed_sample(row, 100, BUILDS, 1, MULTI_UA)
+        run.return_value = subprocess.CompletedProcess([], 101, b'', b'UnexpectedEof: secret')
+        self.samples[100, 4] = trial('fixture', 100, MULTI_UA)
+        group = summarize(self.samples, 5, BUILDS, MULTI_UA)['groups'][3]
+        self.assertEqual(group['failure_counts'], {'sampling gap': 4, 'fixture': 1})
+        self.assertEqual(group['failed_or_missing'], 5)
+        self.assertEqual(group['metrics'], {})
+        self.assertFalse(group['within_measured_budgets'])
+
+    @patch('supervised.subprocess.run')
     def test_failure_discards_partial_records_and_sensitive_output(self, run):
         run.return_value = subprocess.CompletedProcess([], 101, b'B16_SAMPLE {}', b'first helper request: secret')
         self.assertEqual(trial('fixture', 10), {'failure': 'first helper request'})
