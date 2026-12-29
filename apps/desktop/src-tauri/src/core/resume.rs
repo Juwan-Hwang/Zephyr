@@ -67,7 +67,21 @@ impl Restart {
         }
     }
 
-    pub(super) fn accepts(&self, source: Option<&ProfileSource>, delivery: &str) -> bool {
+    pub(super) fn bind(
+        &self,
+        source: Option<&ProfileSource>,
+        delivery: &str,
+        text: Option<&mut AcceptedText>,
+    ) -> bool {
+        let Some(text) = text else { return false };
+        if !self.accepts(source, delivery) {
+            return false;
+        }
+        text.wake_tun = self.patched.then_some(self.tun);
+        true
+    }
+
+    fn accepts(&self, source: Option<&ProfileSource>, delivery: &str) -> bool {
         self.source.as_deref() == source
             && serde_yaml::from_str::<serde_yaml::Value>(delivery).is_ok_and(|document| {
                 document_tun(&document) == Some(self.tun)
@@ -235,7 +249,7 @@ impl Wake {
             source: self.text.profile.clone(),
             proxy: self.proxy,
             tun: self.tun_enabled().await?,
-            patched: self.tun_patch.is_some(),
+            patched: self.tun_patch.is_some() || self.text.wake_tun.is_some(),
         })
     }
 
@@ -526,6 +540,35 @@ mod tests {
                 original: "mixed-port: 7890".into(),
             };
             assert!(!restart.accepts(Some(&updated), &candidate));
+
+            let mut route = crate::speed_test::route_from_config(&candidate);
+            assert!(restart.bind(Some(profile), &candidate, route.confirmed_config.as_mut()));
+            let mut core = CoreData::new();
+            core.set_confirmed_runtime_config(Some(profile.original.clone()));
+            core.applied.as_mut().unwrap().record_tun_patch(Some(tun));
+            let previous = core.run_ref();
+            core.record_applied(
+                route.confirmed_config,
+                route.revision,
+                route.report,
+                route.dns,
+            );
+            assert_ne!(core.run_ref(), previous);
+            assert_eq!(core.applied().unwrap().tun_patch, None);
+            let shown = |core: &CoreData, running| {
+                crate::tray::TrayTun::snapshot(core, running)
+                    .resolve(|| None, || saved.tun_enabled.unwrap())
+            };
+            assert_eq!(shown(&core, true), Some(tun));
+            assert_eq!(
+                shown(&core, true).map(|enabled| !enabled),
+                saved.tun_enabled
+            );
+            assert_eq!(shown(&core, false), saved.tun_enabled);
+            core.applied.as_mut().unwrap().record_tun_patch(None);
+            assert_eq!(shown(&core, true), None);
+            core.set_confirmed_runtime_config(Some(profile.original.clone()));
+            assert_eq!(shown(&core, true), saved.tun_enabled);
         }
     }
 
@@ -538,6 +581,9 @@ mod tests {
             proxy: Some(ProxyEndpoint::http(7890)),
         };
         assert!(restart.accepts(None, "<<: {mixed-port: 7890}"));
+        let mut text = AcceptedText::new("mixed-port: 7890");
+        assert!(restart.bind(None, "mixed-port: 7890", Some(&mut text)));
+        assert_eq!(text.wake_tun, None);
         for candidate in [
             "socks-port: 7890",
             "mixed-port: 7891",

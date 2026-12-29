@@ -499,11 +499,12 @@ pub fn get_tray_proxy_status_blocking(app: AppHandle) -> Result<String, String> 
 const TUN_UNCONFIRMED: &str = "TUN_UPDATE_UNCONFIRMED: no current TUN readback";
 
 /// A missing PATCH and a PATCH with no readback have different meanings.
-/// Only the former can still use an override or startup preference.
+/// A checked wake delivery can differ from the saved preference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrayTun {
     Stopped,
     Running,
+    Delivered(bool),
     Patched(Option<bool>),
 }
 
@@ -528,10 +529,15 @@ impl TrayTun {
         if core.runtime_reload_unconfirmed() {
             return Self::Patched(None);
         }
-        match core.applied().and_then(|config| config.tun_patch) {
-            Some(patch) => Self::Patched(patch.enabled),
-            None => Self::Running,
+        if let Some(config) = core.applied() {
+            if let Some(patch) = config.tun_patch {
+                return Self::Patched(patch.enabled);
+            }
+            if let Some(tun) = config.text.wake_tun {
+                return Self::Delivered(tun);
+            }
         }
+        Self::Running
     }
 
     fn shown(self, app: &AppHandle) -> Option<bool> {
@@ -544,13 +550,14 @@ impl TrayTun {
         )
     }
 
-    fn resolve(
+    pub(crate) fn resolve(
         self,
         live: impl FnOnce() -> Option<bool>,
         saved: impl FnOnce() -> bool,
     ) -> Option<bool> {
         match self {
             Self::Patched(value) => value,
+            Self::Delivered(value) => Some(value),
             Self::Running => Some(live().unwrap_or_else(saved)),
             Self::Stopped => Some(saved()),
         }

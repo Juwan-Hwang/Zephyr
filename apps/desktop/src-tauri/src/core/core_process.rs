@@ -3175,7 +3175,11 @@ async fn start_core_locked(
             };
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             if restart.as_ref().is_some_and(|expected| {
-                !expected.accepts(profile.as_ref().map(|item| &item.source), &config_to_write)
+                !expected.bind(
+                    profile.as_ref().map(|item| &item.source),
+                    &config_to_write,
+                    speed_test_listener.confirmed_config.as_mut(),
+                )
             }) {
                 emit_warn!(
                     System,
