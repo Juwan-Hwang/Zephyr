@@ -487,6 +487,12 @@ async fn official_supervised_subscription() -> Result {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned releases and the private CA from isolated.sh"]
+async fn official_supervised_subscription_traffic() -> Result {
+    supervised_trial(Trial::SubscriptionTraffic).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires pinned releases and an isolated local IPv4 fixture address"]
 async fn official_supervised_network() -> Result {
     supervised_trial(Trial::Network).await
@@ -499,12 +505,17 @@ enum Trial {
     Timeout,
     Selection,
     Subscription,
+    SubscriptionTraffic,
 }
 
 impl Trial {
+    const fn subscription(self) -> bool {
+        matches!(self, Self::Subscription | Self::SubscriptionTraffic)
+    }
+
     fn slots(self) -> Result<usize> {
         match self {
-            Self::Subscription | Self::Network => Ok(1),
+            Self::Subscription | Self::SubscriptionTraffic | Self::Network => Ok(1),
             // aux1 exists but is not a member of the selector.
             Self::Selection => Ok(2),
             Self::Rule | Self::Timeout => {
@@ -523,7 +534,7 @@ impl Trial {
         ip: Ipv4Addr,
         count: usize,
     ) -> Result<(String, Option<TcpListener>)> {
-        if self == Self::Subscription {
+        if self.subscription() {
             let exit = TcpListener::bind((ip, 0)).await?;
             let merged = subscription_source(targets, ip, exit.local_addr()?.port()).await?;
             return Ok((merged, Some(exit)));
@@ -539,7 +550,7 @@ impl Trial {
         run: RunRef,
         targets: &Targets,
         count: usize,
-        naive: Option<TcpListener>,
+        naive: Option<(TcpListener, PathBuf)>,
     ) -> Result<serde_json::Value> {
         let deadline = Duration::from_secs(30);
         match self {
@@ -550,13 +561,12 @@ impl Trial {
                 )
                 .await?
             }
-            Self::Subscription => {
-                let exit = naive.ok_or("missing subscription receiver")?;
-                timeout(
-                    deadline,
-                    exercise_subscription(supervisor, child, run, targets, exit),
-                )
-                .await??;
+            Self::Subscription | Self::SubscriptionTraffic => {
+                let (exit, binary) = naive.ok_or("missing subscription receiver")?;
+                let server = (self == Self::SubscriptionTraffic).then_some(binary);
+                let operation =
+                    exercise_subscription(supervisor, child, run, targets, exit, server);
+                timeout(deadline, operation).await??;
             }
             Self::Network => {
                 timeout(deadline, exercise_network(supervisor, child, targets)).await??;
@@ -782,9 +792,81 @@ async fn exercise_subscription(
     run: RunRef,
     targets: &Targets,
     exit: TcpListener,
+    server: Option<PathBuf>,
 ) -> Result {
     let mut old = select_helper(supervisor, primary, run, targets, "native 2").await?;
     assert_unused(&exit).await;
+    if let Some(binary) = server {
+        subscription_traffic(&binary, exit, targets, &mut old).await?;
+    } else {
+        subscription_rejection(exit, targets, &mut old).await?;
+    }
+    ping(&mut old, b'N').await?;
+    assert_eq!(targets.arrivals.native.load(Ordering::SeqCst), 3);
+    assert_eq!(helpers(supervisor).len(), 1);
+    Ok(())
+}
+
+// The test server has only an HTTP CONNECT outbound. Its receiver accepts
+// the original target, replies with R and never forwards the request.
+async fn subscription_traffic(
+    binary: &std::path::Path,
+    exit: TcpListener,
+    targets: &Targets,
+    old: &mut TcpStream,
+) -> Result {
+    let address = exit.local_addr()?;
+    let std::net::IpAddr::V4(ip) = address.ip() else {
+        return Err("expected private IPv4 address".into());
+    };
+    let certs = PathBuf::from(std::env::var_os("ZEPHYR_NAIVE_CERTS").ok_or("use isolated.sh")?);
+    let port = receiver(ip, targets.extra, b'R', Arc::clone(&targets.arrivals)).await?;
+    let config = serde_json::json!({
+        "log": {"disabled":true},
+        "inbounds":[{"type":"naive","listen":ip,"listen_port":address.port(),"network":"tcp",
+            "users":[{"username":"fixture","password":"fixture"}],
+            "tls":{"enabled":true,"certificate_path":certs.join("edge.crt"),
+                "key_path":certs.join("edge.key")}}],
+        "outbounds":[{"type":"http","server":ip,"server_port":port}]
+    });
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("receiver.json");
+    zephyr_kernel_install::write_new_private_file(&path, &serde_json::to_vec(&config)?)?;
+    let mut command = std::process::Command::new(binary);
+    command
+        .env_clear()
+        .current_dir(home.path())
+        .args(["run", "-c", "receiver.json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    drop(exit);
+    let server = Supervisor::spawn(command)?;
+    timeout(Duration::from_secs(5), async {
+        while TcpStream::connect(address).await.is_err() {
+            assert!(server.try_wait()?.is_none(), "Naive receiver exited");
+            sleep(Duration::from_millis(20)).await;
+        }
+        io::Result::Ok(())
+    })
+    .await??;
+    let (first, native) = tokio::join!(
+        hit(targets.mixed, targets.extra, b'R'),
+        targets.native_pair(old)
+    );
+    native?;
+    let mut stream = first?;
+    ping(&mut stream, b'R').await?;
+    assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 1);
+    server.terminate()?;
+    Ok(())
+}
+
+async fn subscription_rejection(
+    exit: TcpListener,
+    targets: &Targets,
+    old: &mut TcpStream,
+) -> Result {
     let reject = async move {
         let (stream, peer) = exit.accept().await?;
         assert_eq!(peer.ip(), exit.local_addr()?.ip());
@@ -804,14 +886,11 @@ async fn exercise_subscription(
     let (received, blocked, native) = tokio::join!(
         reject,
         blocked_request(targets.mixed, targets.extra),
-        targets.native_pair(&mut old)
+        targets.native_pair(old)
     );
     received?;
     assert!(blocked?);
     native?;
-    ping(&mut old, b'N').await?;
-    assert_eq!(targets.arrivals.native.load(Ordering::SeqCst), 3);
-    assert_eq!(helpers(supervisor).len(), 1);
     Ok(())
 }
 
@@ -902,11 +981,11 @@ async fn supervised_trial(trial: Trial) -> Result {
         dns: dns.local_addr()?.port(),
         secret: uuid::Uuid::new_v4().to_string(),
     };
-    let (source, naive) = trial.source(&targets, ip, count).await?;
+    let (source, exit) = trial.source(&targets, ip, count).await?;
     let mut text = AcceptedText::new(source.as_str());
-    let pending = if count == 0 {
+    let (pending, naive) = if count == 0 {
         crate::kernel::launch::check_candidate(&exe, home.path(), &[], source.as_bytes(), || true)?;
-        None
+        (None, None)
     } else {
         let kind = KernelKind::SingBox;
         let pin = pinned_plan(kind)?;
@@ -914,11 +993,12 @@ async fn supervised_trial(trial: Trial) -> Result {
         let helper = StagedBuild::pinned(root.path(), kind, &fs::read(releases.join(filename))?)?
             .install()?;
         helper_build = Some(helper.build.identity().clone());
+        let receiver = exit.map(|listener| (listener, helper.build.executable()));
         let plan = PreparedBridge::prepare(
             &source,
             launch,
             helper,
-            if trial == Trial::Subscription {
+            if trial.subscription() {
                 NativeTrust::Unconfirmed
             } else {
                 NativeTrust::ApprovedSnapshot
@@ -927,7 +1007,7 @@ async fn supervised_trial(trial: Trial) -> Result {
         )
         .map_err(|issue| format!("prepare {issue:?}"))?;
         text.projection = Some(String::from_utf8(plan.delivery().to_vec())?);
-        Some(plan)
+        (Some(plan), receiver)
     };
     zephyr_kernel_install::write_new_private_file(&config_path, text.delivered().as_bytes())?;
     let applied = AppliedConfig {

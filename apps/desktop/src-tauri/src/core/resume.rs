@@ -71,9 +71,9 @@ impl Restart {
         &self,
         source: Option<&ProfileSource>,
         delivery: &str,
-        text: Option<&mut AcceptedText>,
+        accepted: Option<&mut AcceptedText>,
     ) -> bool {
-        let Some(text) = text else { return false };
+        let Some(text) = accepted else { return false };
         if !self.accepts(source, delivery) {
             return false;
         }
