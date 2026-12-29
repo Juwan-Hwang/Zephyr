@@ -356,3 +356,26 @@ describe('morphChildren', () => {
         }
     });
 });
+
+describe('runtime classes on kept containers', () => {
+    it('keeps edge-fade and Lenis classes a morph would otherwise reset', () => {
+        morphChildren(box, '<div class="list" data-edge-fade><p>a</p></div>');
+        const list = /** @type {HTMLElement} */ (box.querySelector('.list'));
+        list.classList.add('fade-bottom', 'lenis', 'lenis-scrolling');
+        morphChildren(box, '<div class="list wide" data-edge-fade><p>b</p></div>');
+        expect(box.querySelector('.list')).toBe(list);
+        expect([...list.classList].sort()).toEqual(['fade-bottom', 'lenis', 'lenis-scrolling', 'list', 'wide']);
+        // Markup classes still come and go as written.
+        morphChildren(box, '<div data-edge-fade><p>c</p></div>');
+        expect([...list.classList].sort()).toEqual(['fade-bottom', 'lenis', 'lenis-scrolling']);
+        expect(list.textContent).toBe('c');
+    });
+
+    it('drops other classes the markup no longer has', () => {
+        morphChildren(box, '<div class="a b"></div>');
+        const el = /** @type {HTMLElement} */ (box.firstElementChild);
+        el.classList.add('stray');
+        morphChildren(box, '<div class="a"></div>');
+        expect(el.className).toBe('a');
+    });
+});
