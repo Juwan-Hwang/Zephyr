@@ -401,6 +401,11 @@ async fn exercise(
     let helper = helpers(supervisor).pop().ok_or("missing helper")?;
     let owner = helper.identity().ok_or("helper identity")?;
     if std::env::var_os("ZEPHYR_BRIDGE_MEASURE").is_some() {
+        let spawned = *supervisor
+            .first_helper_spawned
+            .get()
+            .ok_or("missing spawn time")?;
+        measurement::report_startup(selected, timing.0, spawned, timing.1)?;
         sample["paired"] = measurement::paired(primary, &helper, targets).await?;
     }
     drop(helper);

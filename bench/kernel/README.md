@@ -245,6 +245,8 @@ python3 -B bench/kernel/supervised.py "$TEST_BINARY" --rounds 30 > "$LOG_DIR/b16
 python3 -B bench/kernel/supervised.py "$TEST_BINARY" --rounds 30 --verify "$LOG_DIR/b16-supervised.jsonl"
 ~~~
 
+单独以 `ZEPHYR_BRIDGE_MEASURE=1` 和 `--nocapture` 跑实核用例可查看两行诊断。`B16_STARTUP` 分列选组至入队（规则为零）、入队至受监督子进程返回（含自检）、等待监听与全部入口归属及认证确认。`B16_HELPER_RSS` 在热请求配对前、30 对请求后、双路各 128 MiB 传输后读取同一个辅助进程的 RSS。两行都不是完整样本，不参与复算，不能代替回收前的空闲峰值或整轮冷启。
+
 另行采集双答 Naive 选组结果，保留相同轮数与回收检查。需要 Python 3.11 以上，`ZEPHYR_RELEASE_DIR` 与上文一致。以下命令在独立命名空间中启动测量器，复算不需要特权：
 
 ~~~sh

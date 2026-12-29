@@ -9,6 +9,25 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 const CHUNK: usize = 32 * 1024;
 const CHUNKS: usize = 4096;
 
+pub(super) fn report_startup(
+    selection: Option<Instant>,
+    queued: Instant,
+    spawned: Instant,
+    ready: Instant,
+) -> Result {
+    let start = selection.unwrap_or(queued);
+    if !(start <= queued && queued <= spawned && spawned <= ready) {
+        return Err("invalid helper stage order".into());
+    }
+    println!(
+        "B16_STARTUP resolve_us={} launch_us={} confirm_us={}",
+        (queued - start).as_micros(),
+        (spawned - queued).as_micros(),
+        (ready - spawned).as_micros(),
+    );
+    Ok(())
+}
+
 pub(super) async fn send(stream: &mut TcpStream, marker: u8) -> io::Result<()> {
     let block = vec![marker; CHUNK];
     for _ in 0..CHUNKS {
@@ -73,6 +92,7 @@ pub(super) async fn paired(
         primary.identity().ok_or("primary")?,
         helper.identity().ok_or("helper")?,
     ];
+    let (before, _, _) = memory::sample(processes[1])?;
     let mut pairs = Vec::new();
     for index in 0..30 {
         let native = latency(targets.mixed, targets.native, b'N');
@@ -86,6 +106,7 @@ pub(super) async fn paired(
         };
         pairs.push(pair);
     }
+    let (after_pairs, _, _) = memory::sample(processes[1])?;
     let mut native = hit(targets.mixed, targets.native, b'N').await?;
     let mut bridge = hit(targets.mixed, targets.extra, b'R').await?;
     let direct = bulk(&mut native, b'N', &processes).await?;
@@ -96,11 +117,23 @@ pub(super) async fn paired(
         return Err("CPU frequency unavailable".into());
     }
     let (_, peak, pss) = memory::sample(processes[0])?;
-    let (_, helper_peak, helper_pss) = memory::sample(processes[1])?;
+    let (after_bulk, helper_peak, helper_pss) = memory::sample(processes[1])?;
+    println!("B16_HELPER_RSS before_pairs_kib={before} after_pairs_kib={after_pairs} after_bulk_kib={after_bulk}");
     Ok(
         json!({"warm_pairs_ns": pairs, "native":direct,"assisted":assisted,"ticks_per_second":hz,
         "primary_peak_kib":peak,"primary_pss_kib":pss,"helper_peak_kib":helper_peak,"helper_pss_kib":helper_pss}),
     )
+}
+
+#[test]
+fn startup_rejects_misordered_samples() {
+    let start = Instant::now();
+    let next = start + std::time::Duration::from_millis(1);
+    assert!(report_startup(Some(start), next, next, next).is_ok());
+    assert!(report_startup(None, start, next, next).is_ok());
+    assert!(report_startup(Some(next), start, next, next).is_err());
+    assert!(report_startup(None, next, start, next).is_err());
+    assert!(report_startup(None, start, next, start).is_err());
 }
 
 #[test]

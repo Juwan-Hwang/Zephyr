@@ -201,6 +201,7 @@ impl Scope {
         let child = timeout_at(deadline, launch).await.ok()?.ok()??;
         #[cfg(test)]
         if generation == 1 {
+            let _ = self.supervisor.first_helper_spawned.set(Instant::now());
             if let Some(started) = &self.supervisor.stall_first_helper {
                 started.notify_one();
                 sleep_until(deadline).await;

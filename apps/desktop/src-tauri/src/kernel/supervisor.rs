@@ -746,6 +746,8 @@ pub struct Supervisor {
     #[cfg(all(test, target_os = "linux"))]
     first_helper_ready: Arc<OnceLock<(tokio::time::Instant, tokio::time::Instant)>>,
     #[cfg(all(test, target_os = "linux"))]
+    first_helper_spawned: Arc<OnceLock<tokio::time::Instant>>,
+    #[cfg(all(test, target_os = "linux"))]
     stall_first_helper: Option<Arc<tokio::sync::Notify>>,
 }
 
@@ -760,6 +762,8 @@ impl Supervisor {
                 exits,
                 #[cfg(all(test, target_os = "linux"))]
                 first_helper_ready: Arc::default(),
+                #[cfg(all(test, target_os = "linux"))]
+                first_helper_spawned: Arc::default(),
                 #[cfg(all(test, target_os = "linux"))]
                 stall_first_helper: None,
             },
