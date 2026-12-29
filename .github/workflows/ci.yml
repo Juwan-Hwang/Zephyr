@@ -59,18 +59,23 @@ jobs:
       - name: TypeScript/JSDoc typecheck
         run: pnpm typecheck
 
-      - name: Generated frontend assets are up to date
-        # The CodeMirror bundle is committed; rebuild it from the locked
-        # dependencies and fail when it differs from the committed copy.
+      - name: Generated frontend bundles are up to date
+        # The CodeMirror and Lenis bundles are committed; rebuild both from
+        # the locked dependencies and fail when either differs from the
+        # committed copy.
         run: |
-          pnpm --filter @zephyr/desktop run build:cm6
-          # ls-files: a bundle missing from the commit is rebuilt as an
-          # untracked file, which git diff alone would not report.
-          if ! git ls-files --error-unmatch apps/desktop/src/cm6.bundle.js >/dev/null \
-            || ! git diff --exit-code -- apps/desktop/src/cm6.bundle.js; then
-            echo "::error::apps/desktop/src/cm6.bundle.js is out of date. Run 'pnpm --filter @zephyr/desktop run build:cm6' and commit the result."
-            exit 1
-          fi
+          pnpm --filter @zephyr/desktop run build:bundles
+          stale=0
+          for bundle in apps/desktop/src/cm6.bundle.js apps/desktop/src/lenis.bundle.js; do
+            # ls-files: a bundle missing from the commit is rebuilt as an
+            # untracked file, which git diff alone would not report.
+            if ! git ls-files --error-unmatch "$bundle" >/dev/null \
+              || ! git diff --exit-code -- "$bundle"; then
+              echo "::error file=$bundle::$bundle is out of date. Run 'pnpm --filter @zephyr/desktop run build:bundles' and commit the result."
+              stale=1
+            fi
+          done
+          exit "$stale"
 
       - name: Run frontend tests (with coverage)
         run: pnpm --filter @zephyr/desktop run test:coverage

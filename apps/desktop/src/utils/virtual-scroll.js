@@ -57,6 +57,11 @@ export function createVirtualScroll(/** @type {VirtualScrollOptions} */ opts) {
     const heightCache = new Map();
     /** Last scrollTop at render time (for quantum gate) */
     let lastRenderedScrollTop = -1;
+    // Marks the container as JS-positioned: ui/smooth-scroll.js leaves a
+    // virtual list to native scrolling (it writes scrollTop itself to keep
+    // its anchor and to stick to the bottom).
+    container.dataset.virtualScroll = '';
+
     /** Currently mounted item indices */
     /** @type {Set<number>} */
     const mountedSet = new Set();
@@ -485,6 +490,7 @@ export function createVirtualScroll(/** @type {VirtualScrollOptions} */ opts) {
     }
 
     function destroy() {
+        delete container.dataset.virtualScroll;
         container.removeEventListener('scroll', onScrollWithDecay);
         clearTimeout(velocityDecayTimer);
         if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
