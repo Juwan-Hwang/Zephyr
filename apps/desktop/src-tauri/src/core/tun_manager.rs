@@ -2357,8 +2357,8 @@ pub fn reconcile_tun_with_core(app: &AppHandle, applied: bool, epoch: u64) -> bo
 
 /// Repaint the tray after [`reconcile_tun_with_core`] changed the live
 /// state: the icon is backend-owned in lightweight mode, where no
-/// frontend sync runs to repaint it, and the menu rebuild stays
-/// lightweight-only for the same reason. Call this only after the
+/// frontend sync runs to repaint it. The full menu keeps its submenus
+/// and only updates the TUN item. Call this only after the
 /// reload-and-reconcile sequence lock has been released (see
 /// [`reconcile_tun_with_core`]).
 pub fn refresh_tray_after_reconcile(app: &AppHandle) {

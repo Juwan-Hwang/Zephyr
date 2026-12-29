@@ -22,7 +22,7 @@
     clippy::panic
 )]
 mod tests {
-    use super::super::{format_proxy_env, resolve_proxy_format, tun_item_label, TrayTun};
+    use super::super::{format_proxy_env, resolve_proxy_format, tun_item_state, TrayTun};
     use crate::core_manager::core::{ProxyEndpoint, ProxyScheme};
 
     #[test]
@@ -40,7 +40,11 @@ mod tests {
             assert_eq!(shown(TrayTun::snapshot(&core, true)), None);
             assert_eq!(shown(TrayTun::snapshot(&core, false)), Some(saved));
         }
-        assert_eq!(tun_item_label("TUN", None), "? TUN");
+        assert_eq!(tun_item_state("TUN", None), ("? TUN".to_owned(), false));
+        for (actual, label) in [(false, "○ TUN"), (true, "● TUN")] {
+            let confirmed = TrayTun::Patched(Some(actual)).resolve(|| None, || actual);
+            assert_eq!(tun_item_state("TUN", confirmed), (label.to_owned(), true));
+        }
     }
 
     /// The listener these snapshots describe: an HTTP mixed-port endpoint.

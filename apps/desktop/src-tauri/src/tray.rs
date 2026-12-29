@@ -62,12 +62,13 @@ impl Default for TrayLabels {
 }
 
 /// Wrapper for tray state to work with Tauri's State
-pub struct TrayState(pub Arc<Mutex<TrayMenuState>>);
+#[derive(Default)]
+pub struct TrayState(pub Arc<Mutex<TrayMenuState>>, Mutex<Option<FullMenuTun>>);
 
-impl Default for TrayState {
-    fn default() -> Self {
-        Self(Arc::new(Mutex::new(TrayMenuState::default())))
-    }
+#[derive(Clone)]
+struct FullMenuTun {
+    item: MenuItem<tauri::Wry>,
+    label: String,
 }
 
 /// Configuration info for subscription list
@@ -515,7 +516,9 @@ impl TrayTun {
             core.process().is_some(),
             core.last_port().is_some(),
         );
-        Self::snapshot(&core, running)
+        let snapshot = Self::snapshot(&core, running);
+        drop(core);
+        snapshot
     }
 
     pub(crate) fn snapshot(core: &CoreData, running: bool) -> Self {
@@ -579,13 +582,25 @@ fn tray_tun_shown_enabled(app: &AppHandle) -> Option<bool> {
     TrayTun::capture(app).shown(app)
 }
 
-fn tun_item_label(text: &str, enabled: Option<bool>) -> String {
+fn tun_item_state(text: &str, enabled: Option<bool>) -> (String, bool) {
     let indicator = match enabled {
         Some(true) => "●",
         Some(false) => "○",
         None => "?",
     };
-    format!("{indicator} {text}")
+    (format!("{indicator} {text}"), enabled.is_some())
+}
+
+// A delayed confirmation can leave the store's value unchanged, in which
+// case the webview never sends another full menu. Read at repaint time.
+fn repaint_full_menu_tun(app: &AppHandle) {
+    let state = app.state::<TrayState>();
+    let current = crate::backend_event::lock_best_effort(&state.1).clone();
+    if let Some(current) = current {
+        let (label, enabled) = tun_item_state(&current.label, tray_tun_shown_enabled(app));
+        let _ = current.item.set_text(label);
+        let _ = current.item.set_enabled(enabled);
+    }
 }
 
 /// Get TUN status from config file
@@ -1075,16 +1090,9 @@ pub fn update_tray_full_menu(app: AppHandle, params: TrayMenuParams) -> Result<(
     .map_err(|e| format!("Failed to create sys proxy item: {e}"))?;
 
     // TUN Mode toggle - use MenuItem with circle indicator instead of CheckMenuItem
-    let tun_on = tray_tun_shown_enabled(&app);
-    let tun_label = tun_item_label(&params.tun_text, tun_on);
-    let tun_i = MenuItem::with_id(
-        &app,
-        "toggle_tun",
-        &tun_label,
-        tun_on.is_some(),
-        None::<&str>,
-    )
-    .map_err(|e| format!("Failed to create tun item: {e}"))?;
+    let (tun_label, can_toggle) = tun_item_state(&params.tun_text, tray_tun_shown_enabled(&app));
+    let tun_i = MenuItem::with_id(&app, "toggle_tun", &tun_label, can_toggle, None::<&str>)
+        .map_err(|e| format!("Failed to create tun item: {e}"))?;
 
     // Mode items - use MenuItem with circle indicator
     let mode_sep = PredefinedMenuItem::separator(&app)
@@ -1203,20 +1211,25 @@ pub fn update_tray_full_menu(app: AppHandle, params: TrayMenuParams) -> Result<(
     tray.set_menu(Some(menu))
         .map_err(|e| format!("Failed to set tray menu: {e}"))?;
 
+    let previous = crate::backend_event::lock_best_effort(&state.1).replace(FullMenuTun {
+        item: tun_i,
+        label: params.tun_text,
+    });
+    drop(previous);
+    // A PATCH may have completed while the submenus were being built.
+    repaint_full_menu_tun(&app);
+
     Ok(())
 }
 
-/// Rebuild the reduced menu only when no main window exists. With a main
-/// window the frontend owns the tray menu — it builds the full one, with
-/// the Subscriptions and Proxies submenus this reduced build does not
-/// have — and its own store sync re-pushes it when the TUN state it
-/// displays changes. Rebuilding the reduced menu there would strip those
-/// submenus until some unrelated store change happened to restore them.
-/// Without a window (lightweight mode) nothing else can repaint the
-/// menu, so the backend rebuild is the only one that keeps it honest.
+/// Keep the webview's submenus when present. Serialize native TUN repaints
+/// with full-menu installation, without queuing a stale value or item.
 pub(crate) fn rebuild_tray_menu_from_state_if_lightweight(app: &AppHandle) {
     if app.get_webview_window("main").is_none() {
         rebuild_tray_menu_from_state(app);
+    } else {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || repaint_full_menu_tun(&handle));
     }
 }
 
@@ -1292,14 +1305,8 @@ pub(crate) fn rebuild_tray_menu_from_state(app: &AppHandle) {
         Err(_) => return,
     };
 
-    let tun_label = tun_item_label(&labels.tun_mode, tun_on);
-    let tun_i = match MenuItem::with_id(
-        app,
-        "toggle_tun",
-        &tun_label,
-        tun_on.is_some(),
-        None::<&str>,
-    ) {
+    let (tun_label, can_toggle) = tun_item_state(&labels.tun_mode, tun_on);
+    let tun_i = match MenuItem::with_id(app, "toggle_tun", &tun_label, can_toggle, None::<&str>) {
         Ok(i) => i,
         Err(_) => return,
     };
