@@ -172,6 +172,15 @@ impl Candidate {
         self.verify_with(Pass::Full)
     }
 
+    fn hold_files(&self) -> io::Result<crate::AdmissionFiles> {
+        let dependencies = self
+            .dependencies
+            .iter()
+            .map(|(name, file)| (name.as_str(), file.digest));
+        let pins = std::iter::once((self.filename, self.config.digest)).chain(dependencies);
+        crate::AdmissionFiles::directory(self.directory.path(), pins)
+    }
+
     fn verify_with(&self, pass: Pass<'_>) -> io::Result<()> {
         #[cfg(windows)]
         self.directory.protected.verify()?;
@@ -624,9 +633,7 @@ impl CheckedConfig {
     pub fn verify_for_admission(&mut self) -> io::Result<LaunchCheck> {
         self.launch = None;
         let build = self.probed.build.hold_files()?;
-        let names = std::iter::once(self.candidate.filename)
-            .chain(self.candidate.dependencies.keys().map(String::as_str));
-        let held = crate::AdmissionFiles::directory(self.working_directory(), names)?;
+        let held = self.candidate.hold_files()?;
         #[cfg(feature = "singbox")]
         let candidate = held.with_cache(self.guard.clone());
         #[cfg(not(feature = "singbox"))]
@@ -905,22 +912,31 @@ mod tests {
     }
 
     #[test]
+    fn capture_checks_staged_bytes_even_if_the_file_changed_before_hold() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let files = BTreeMap::from([("local.srs".to_owned(), b"first".as_slice())]);
+        let candidate = Candidate::write(root.path(), KernelKind::SingBox, b"{}", &files)?;
+        fs::write(candidate.directory.path().join("local.srs"), b"other")?;
+        let held = candidate.hold_files()?;
+        assert!(candidate.verify_with(Pass::Capture(&held)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn large_attachment_read_budget_depends_on_operating_system_protection() -> io::Result<()> {
         use crate::admission::HASHED;
         let root = tempfile::tempdir()?;
         let rules = vec![42; 4 * 1024 * 1024];
         let files = BTreeMap::from([("large.srs".to_owned(), rules.as_slice())]);
         let candidate = Candidate::write(root.path(), KernelKind::SingBox, b"{}", &files)?;
-        let held = crate::AdmissionFiles::directory(
-            candidate.directory.path(),
-            [candidate.filename, "large.srs"].into_iter(),
-        )?;
         let size = rules.len() as u64 + 2;
         HASHED.set(0);
+        let held = candidate.hold_files()?;
+        assert_eq!(HASHED.get(), 0);
         candidate.verify_with(Pass::Capture(&held))?;
         assert_eq!(HASHED.replace(0), size);
         held.confirm()?;
-        assert_eq!(HASHED.get(), 0);
+        assert_eq!(HASHED.replace(0), if cfg!(windows) { 0 } else { size });
         candidate.verify_with(Pass::Launch(&held))?;
         assert_eq!(HASHED.replace(0), if cfg!(windows) { 0 } else { size });
         drop(held);
@@ -1311,15 +1327,18 @@ mod tests {
         assert!(fs::read(receipt.working_directory().join("local.json"))? == dependency);
         let attachment_path = receipt.working_directory().join("local.json");
         crate::admission::HASHED.set(0);
-        let admission = receipt.verify_for_admission()?;
+        receipt.verify()?;
         let full = crate::admission::HASHED.replace(0);
         assert!(full > (original.len() + dependency.len()) as u64);
+        let admission = receipt.verify_for_admission()?;
+        let mutable = if cfg!(windows) { 0 } else { full };
+        assert_eq!(crate::admission::HASHED.replace(0), full + mutable);
         admission.confirm()?;
-        assert_eq!(crate::admission::HASHED.get(), 0);
+        assert_eq!(crate::admission::HASHED.replace(0), mutable);
         drop(receipt.primary_command()?);
         let launch = crate::admission::HASHED.replace(0);
-        eprintln!("admission_bytes={full} launch_bytes={launch}");
-        assert_eq!(launch, if cfg!(windows) { 0 } else { full });
+        eprintln!("admission_bytes={} launch_bytes={launch}", full + mutable);
+        assert_eq!(launch, 3 * mutable);
         #[cfg(unix)]
         {
             // Identical bytes with a new identity after retirement must fail.

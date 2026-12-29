@@ -30,6 +30,8 @@ fn digest(file: &File) -> io::Result<[u8; 32]> {
         if read == 0 {
             break;
         }
+        #[cfg(test)]
+        HASHED.set(HASHED.get() + read as u64);
         hash.update(block.get(..read).ok_or_else(invalid)?);
     }
     Ok(hash.finalize().into())
@@ -98,20 +100,23 @@ pub struct AdmissionFiles {
 }
 
 impl AdmissionFiles {
+    /// Use independent pins from the install plan or staged input, not
+    /// another reading of the same disk bytes. Capture still hashes every
+    /// file against those pins on the retained identity before admission.
     pub(crate) fn directory<'a>(
         path: &Path,
-        names: impl Iterator<Item = &'a str>,
+        pins: impl Iterator<Item = (&'a str, [u8; 32])>,
     ) -> io::Result<Self> {
-        Self::hold(path, names, false)
+        Self::hold(path, pins.map(|(name, pin)| (name, Some(pin))), false)
     }
 
     pub(crate) fn snapshot(path: &Path, name: &str) -> io::Result<Self> {
-        Self::hold(path, std::iter::once(name), true)
+        Self::hold(path, std::iter::once((name, None)), true)
     }
 
     fn hold<'a>(
         path: &Path,
-        names: impl Iterator<Item = &'a str>,
+        pins: impl Iterator<Item = (&'a str, Option<[u8; 32]>)>,
         private_snapshot: bool,
     ) -> io::Result<Self> {
         let mut files = Self {
@@ -121,10 +126,13 @@ impl AdmissionFiles {
             cache: None,
             private_snapshot,
         };
-        for name in names {
+        for (name, pin) in pins {
             let file = files.open(name)?;
             let version = Version::read(&file)?;
-            let digest = digest(&file)?;
+            let digest = match pin {
+                Some(expected) => expected,
+                None => digest(&file)?,
+            };
             if Version::read(&file)? != version {
                 return Err(invalid());
             }
@@ -157,7 +165,7 @@ impl AdmissionFiles {
     }
 
     /// Confirm all paths and handles, including replacement, chmod and
-    /// in-place edits, without rehashing large binaries under host locks.
+    /// in-place edits. Only OS-protected contents may skip rehashing.
     pub fn confirm(&self) -> io::Result<()> {
         #[cfg(feature = "singbox")]
         if let Some(cache) = &self.cache {
@@ -193,7 +201,17 @@ impl VerifiedBuild {
     /// Capture before re-probing an archived build. The caller must verify
     /// its digests and permissions between capture and confirmation.
     pub fn hold_files(&self) -> io::Result<AdmissionFiles> {
-        AdmissionFiles::directory(&self.dir, self.plan.files.keys().map(String::as_str))
+        let pins = self
+            .plan
+            .files
+            .iter()
+            .map(|(name, hash)| {
+                let mut pin = [0; 32];
+                hex::decode_to_slice(hash.as_str(), &mut pin).map_err(|_| invalid())?;
+                Ok((name.as_str(), pin))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        AdmissionFiles::directory(&self.dir, pins.into_iter())
     }
 }
 
@@ -207,7 +225,10 @@ mod tests {
         let dir = crate::private_workspace(home.path(), ".candidate-")?;
         let path = dir.path().join("config");
         crate::write_new_private_file(&path, b"before")?;
-        let hold = || AdmissionFiles::directory(dir.path(), std::iter::once("config"));
+        let hold = || {
+            let pin = Sha256::digest(fs::read(&path)?).into();
+            AdmissionFiles::directory(dir.path(), std::iter::once(("config", pin)))
+        };
         let guard = hold()?;
         guard.confirm()?;
         #[cfg(unix)]
