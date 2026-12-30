@@ -281,7 +281,7 @@ impl ProviderFile {
     /// Keep the original file index live while trading the provider's
     /// deny-delete reservation for a handle that can retire this exact name.
     #[cfg(windows)]
-    pub(crate) fn retire_private(self, home: &Path) -> io::Result<()> {
+    pub fn retire_private(self, home: &Path) -> io::Result<()> {
         use crate::windows;
         use std::os::windows::fs::OpenOptionsExt as _;
         use windows_sys::Win32::{

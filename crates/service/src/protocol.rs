@@ -16,7 +16,7 @@ use std::num::NonZeroU64;
 use zephyr_kernel::KernelKind;
 
 /// Bumped whenever a request or response changes shape or meaning.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The service's name in the service control manager.
 pub const SERVICE_NAME: &str = "ZephyrService";
@@ -43,7 +43,9 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 pub enum Request {
     /// First request on every connection.
     Hello { protocol: u32 },
-    /// Start only in an empty slot. Never implicitly stop a live generation.
+    /// Authorize and stage a snapshot without claiming or stopping a core.
+    PrepareCore(StartCore),
+    /// Consume the exact preparation on this pipe, only in an empty slot.
     StartCore(StartCore),
     /// A delayed stop cannot match a replacement on this connection.
     StopCore { instance: NonZeroU64 },
@@ -79,8 +81,10 @@ impl std::fmt::Debug for StartCore {
 pub enum Response {
     /// The service's protocol and build version.
     Hello { protocol: u32, version: String },
+    /// Acknowledges the checked snapshot, not a running process.
+    Prepared(StartCore),
     /// The core runs. `process_handle` is a handle to it, already duplicated
-    /// into the calling process (synchronize, query and terminate rights).
+    /// into the calling process (synchronize and limited query rights only).
     Started {
         kernel: KernelKind,
         instance: NonZeroU64,
@@ -272,18 +276,19 @@ mod tests {
 
     #[test]
     fn requests_round_trip() {
-        let start = Request::StartCore(StartCore {
+        let start = StartCore {
             kernel: KernelKind::SingBox,
             instance: NonZeroU64::MIN,
             build: [43; 32],
             delivery: [97; 32],
-        });
+        };
         assert!(!format!("{start:?}").contains("97"));
         for request in [
             Request::Hello {
                 protocol: PROTOCOL_VERSION,
             },
-            start,
+            Request::PrepareCore(start.clone()),
+            Request::StartCore(start),
             Request::StopCore {
                 instance: NonZeroU64::MIN,
             },
@@ -329,6 +334,12 @@ mod tests {
                 protocol: 7,
                 version: "0.1.0".to_owned(),
             },
+            Response::Prepared(StartCore {
+                kernel: KernelKind::SingBox,
+                instance: NonZeroU64::MIN,
+                build: [1; 32],
+                delivery: [2; 32],
+            }),
             Response::Started {
                 kernel: KernelKind::Mihomo,
                 instance: NonZeroU64::MIN,
@@ -364,7 +375,7 @@ mod tests {
             protocol: PROTOCOL_VERSION,
         })
         .unwrap_or_default();
-        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":3}\n");
+        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":4}\n");
         let line = encode(&Response::Error {
             code: ErrorCode::ProtocolMismatch,
         })

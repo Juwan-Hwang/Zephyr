@@ -21,6 +21,27 @@ struct ServiceProcess {
     pid: u32,
 }
 
+/// Closing this pipe before start discards only the staged snapshot.
+#[cfg(windows)]
+struct PreparedService {
+    connection: zephyr_service::client::Connection,
+    request: zephyr_service::protocol::StartCore,
+}
+
+#[cfg(windows)]
+impl PreparedService {
+    fn start(mut self) -> std::io::Result<ManagedChild> {
+        use zephyr_service::protocol::Request;
+        let kernel = self.request.kernel;
+        let instance = self.request.instance;
+        let response = self
+            .connection
+            .request(&Request::StartCore(self.request))
+            .map_err(std::io::Error::other)?;
+        ManagedChild::from_service(self.connection, kernel, instance, response)
+    }
+}
+
 #[cfg(windows)]
 enum ProcessHandle {
     Local(Child),
@@ -421,6 +442,18 @@ impl From<Child> for ManagedChild {
 }
 
 #[cfg(any(windows, test))]
+fn service_prepared(
+    expected: &zephyr_service::protocol::StartCore,
+    reply: &zephyr_service::protocol::Response,
+) -> std::io::Result<()> {
+    if matches!(reply, zephyr_service::protocol::Response::Prepared(actual) if actual == expected) {
+        Ok(())
+    } else {
+        Err(std::io::ErrorKind::InvalidData.into())
+    }
+}
+
+#[cfg(any(windows, test))]
 fn service_stopped(
     expected: std::num::NonZeroU64,
     reply: &zephyr_service::protocol::Response,
@@ -515,6 +548,40 @@ fn service_attempt<C, T>(
         Err(error) if error.is_unreachable() => Ok(None),
         Err(error) => Err(std::io::Error::other(error)),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn service_preparation_requires_the_exact_build_and_delivery() {
+    use zephyr_service::protocol::{Response, StartCore};
+    let expected = StartCore {
+        kernel: KernelKind::SingBox,
+        instance: std::num::NonZeroU64::MIN,
+        build: [1; 32],
+        delivery: [2; 32],
+    };
+    assert!(service_prepared(&expected, &Response::Prepared(expected.clone())).is_ok());
+    for changed in [
+        StartCore {
+            build: [3; 32],
+            ..expected.clone()
+        },
+        StartCore {
+            delivery: [4; 32],
+            ..expected.clone()
+        },
+        StartCore {
+            kernel: KernelKind::Mihomo,
+            ..expected.clone()
+        },
+        StartCore {
+            instance: std::num::NonZeroU64::MAX,
+            ..expected.clone()
+        },
+    ] {
+        assert!(service_prepared(&expected, &Response::Prepared(changed)).is_err());
+    }
+    assert!(service_prepared(&expected, &Response::Status { running: None }).is_err());
 }
 
 #[cfg(test)]
@@ -952,14 +1019,7 @@ impl Supervisor {
         Ok(managed)
     }
 
-    /// Start a checked bundled mihomo through the Windows TUN service.
-    ///
-    /// The service never receives a caller path. The exact checked bytes are
-    /// atomically published under the app-owned host handoff name, then the
-    /// service copies and verifies them before admitting the process. A
-    /// timed-out pipe request intentionally leaves the handoff file in place:
-    /// the service may still be reading it, and the next generation replaces
-    /// it atomically after a fresh admission.
+    /// Start a checked managed core through the Windows TUN service.
     #[cfg(windows)]
     pub(crate) fn spawn_service_managed(
         identity: BuildIdentity,
@@ -967,6 +1027,21 @@ impl Supervisor {
         instance: std::num::NonZeroU64,
         app_data_dir: &Path,
     ) -> std::io::Result<Option<ManagedChild>> {
+        Self::prepare_service_managed(&identity, config, instance, app_data_dir)?
+            .map(PreparedService::start)
+            .transpose()
+    }
+
+    /// The host chooses all paths and verifies its own pins. A timeout leaves
+    /// the private handoff file in place: the service may still be reading it.
+    #[cfg(windows)]
+    fn prepare_service_managed(
+        identity: &BuildIdentity,
+        config: &[u8],
+        instance: std::num::NonZeroU64,
+        app_data_dir: &Path,
+    ) -> std::io::Result<Option<PreparedService>> {
+        use zephyr_kernel_install::ProviderFile;
         use zephyr_service::client::{ClientError, Connection};
         use zephyr_service::protocol::{Request, StartCore, APP_IDENTIFIER};
 
@@ -976,16 +1051,16 @@ impl Supervisor {
         if app_data_dir != Path::new(&roaming).join(APP_IDENTIFIER) {
             return Ok(None);
         }
-        if identity.kind != KernelKind::Mihomo {
+        if !matches!(identity.kind, KernelKind::Mihomo | KernelKind::SingBox) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "the TUN service only accepts the bundled mihomo build",
+                "unsupported TUN service kernel",
             ));
         }
         let text = std::str::from_utf8(config).map_err(|error| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("checked mihomo config is not UTF-8: {error}"),
+                format!("checked managed config is not UTF-8: {error}"),
             )
         })?;
         let connection = match Connection::open() {
@@ -998,25 +1073,26 @@ impl Supervisor {
             other => other,
         };
         service_attempt(connection, |mut connection| {
-            let request = StartCore::managed(instance, &identity, text.as_bytes())
+            let request = StartCore::managed(instance, identity, config)
                 .map_err(|error| std::io::Error::other(error.as_str()))?;
-            let document = app_data_dir
+            let home = app_data_dir
                 .join("kernels")
-                .join(KernelKind::Mihomo.id())
-                .join("host")
-                .join(instance.to_string());
-            if let Some(parent) = document.parent() {
-                std::fs::create_dir_all(parent)?;
+                .join(identity.kind.id())
+                .join("host");
+            let name = instance.to_string();
+            std::fs::create_dir_all(&home)?;
+            crate::core_manager::core::secure_io::write_file_secure_atomic(&home.join(&name), text)
+                .map_err(std::io::Error::other)?;
+            let file = ProviderFile::verify(&home, &name, request.delivery, &|| true)?;
+            let response = connection.request(&Request::PrepareCore(request.clone()));
+            if matches!(response, Ok(_) | Err(ClientError::Service { .. })) {
+                file.retire_private(&home)?;
             }
-            crate::core_manager::core::secure_io::write_file_secure_atomic(&document, &text)
-                .map_err(std::io::Error::other)?;
-
-            let response = connection
-                .request(&Request::StartCore(request))
-                .map_err(std::io::Error::other)?;
-            let child = ManagedChild::from_service(connection, identity.kind, instance, response)?;
-            let _cleanup = std::fs::remove_file(document);
-            Ok(child)
+            service_prepared(&request, &response.map_err(std::io::Error::other)?)?;
+            Ok(PreparedService {
+                connection,
+                request,
+            })
         })
     }
 

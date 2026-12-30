@@ -6,6 +6,7 @@ use crate::protocol::{
 };
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Implementations retain the original process handle until exit is confirmed.
 pub trait Process {
@@ -83,6 +84,7 @@ impl<P: Process> Account<P> {
             connection: Arc::new(()),
             phase: Phase::Hello,
             last: None,
+            prepared: None,
         }
     }
 }
@@ -94,11 +96,53 @@ enum Phase {
     Closed,
 }
 
+struct Prepared<P> {
+    request: StartCore,
+    admission: Arc<()>,
+    created: Instant,
+    launch: Box<dyn FnOnce() -> Result<P, ErrorCode> + Send>,
+}
+
+const PREPARED_TTL: Duration = Duration::from_secs(300);
+
+// The pipe worker can block indefinitely on a partial next frame. Expire the
+// staged directory and token independently; cancellation wakes the timer too.
+fn expiring<T: Send + 'static>(
+    value: T,
+    ttl: Duration,
+) -> Result<impl FnOnce() -> Result<T, ErrorCode>, ErrorCode> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let pending = Arc::new(Mutex::new(Some(value)));
+    let weak = Arc::downgrade(&pending);
+    let (cancel, wait) = channel::<()>();
+    std::thread::Builder::new()
+        .spawn(move || {
+            if wait.recv_timeout(ttl) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+            let Some(staged) = weak.upgrade() else { return };
+            let Ok(mut guard) = staged.lock() else { return };
+            let expired = guard.take();
+            drop(guard);
+            drop(expired);
+        })
+        .map_err(|_thread| ErrorCode::Internal)?;
+    Ok(move || {
+        drop(cancel);
+        pending
+            .lock()
+            .map_err(|_lock| ErrorCode::Internal)?
+            .take()
+            .ok_or(ErrorCode::Occupied)
+    })
+}
+
 pub struct Session<P: Process> {
     account: Arc<Account<P>>,
     connection: Arc<()>,
     phase: Phase,
     last: Option<NonZeroU64>,
+    prepared: Option<Prepared<P>>,
 }
 
 impl<P: Process> Session<P> {
@@ -115,7 +159,7 @@ impl<P: Process> Session<P> {
         prepare: impl FnOnce(&StartCore) -> Result<F, ErrorCode>,
     ) -> Response
     where
-        F: FnOnce() -> Result<P, ErrorCode>,
+        F: FnOnce() -> Result<P, ErrorCode> + Send + 'static,
     {
         if let (Phase::Hello, Request::Hello { protocol }) = (&self.phase, &request) {
             self.phase = match compatibility(*protocol) {
@@ -143,31 +187,63 @@ impl<P: Process> Session<P> {
         prepare: impl FnOnce(&StartCore) -> Result<F, ErrorCode>,
     ) -> Result<Response, ErrorCode>
     where
-        F: FnOnce() -> Result<P, ErrorCode>,
+        F: FnOnce() -> Result<P, ErrorCode> + Send + 'static,
     {
-        let mut slot = self.account.lock()?;
         match request {
             Request::Hello { .. } => Err(ErrorCode::ProtocolMismatch),
-            Request::StartCore(start) => {
+            Request::PrepareCore(start) => {
+                // A second attempt revokes the old snapshot even if denied.
+                self.prepared = None;
                 if self.last.is_some_and(|last| start.instance <= last) {
                     return Err(ErrorCode::InvalidRequest);
                 }
                 self.last = Some(start.instance);
+                let mut slot = self.account.lock()?;
                 slot.reap()?;
-                if slot.active.is_some() {
+                // Cancellation closes this pipe. It must not own the predecessor.
+                if slot
+                    .active
+                    .as_ref()
+                    .is_some_and(|core| Arc::ptr_eq(&core.connection, &self.connection))
+                {
                     return Err(ErrorCode::Occupied);
                 }
                 let admission = Arc::clone(&slot.admission);
                 drop(slot);
+                let created = Instant::now();
                 let launch = prepare(&start)?;
+                let remaining = PREPARED_TTL
+                    .checked_sub(created.elapsed())
+                    .ok_or(ErrorCode::Occupied)?;
+                let consume = expiring(launch, remaining)?;
+                if !Arc::ptr_eq(&self.account.lock()?.admission, &admission) {
+                    return Err(ErrorCode::Occupied);
+                }
+                self.prepared = Some(Prepared {
+                    request: start.clone(),
+                    admission,
+                    created,
+                    launch: Box::new(move || consume()?()),
+                });
+                Ok(Response::Prepared(start))
+            }
+            Request::StartCore(start) => {
+                let prepared = self.prepared.take().ok_or(ErrorCode::InvalidRequest)?;
+                if prepared.request != start {
+                    return Err(ErrorCode::InvalidRequest);
+                }
                 let mut current = self.account.lock()?;
-                if !Arc::ptr_eq(&current.admission, &admission) || current.active.is_some() {
+                current.reap()?;
+                if !Arc::ptr_eq(&current.admission, &prepared.admission)
+                    || current.active.is_some()
+                    || prepared.created.elapsed() >= PREPARED_TTL
+                {
                     return Err(ErrorCode::Occupied);
                 }
                 // Invalidate any other preparations, even if this process exits
                 // before those calls reacquire the slot.
                 current.admission = Arc::new(());
-                let process = launch()?;
+                let process = (prepared.launch)()?;
                 let pid = process.pid();
                 let kernel = start.kernel;
                 let instance = start.instance;
@@ -195,6 +271,7 @@ impl<P: Process> Session<P> {
                 }
             }
             Request::StopCore { instance } => {
+                let mut slot = self.account.lock()?;
                 if !slot.active.as_ref().is_some_and(|core| {
                     Arc::ptr_eq(&core.connection, &self.connection)
                         && core.identity.instance == instance
@@ -207,6 +284,7 @@ impl<P: Process> Session<P> {
                 })
             }
             Request::Status {} => {
+                let mut slot = self.account.lock()?;
                 slot.reap()?;
                 Ok(Response::Status {
                     running: slot

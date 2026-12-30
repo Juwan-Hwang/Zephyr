@@ -60,7 +60,8 @@ impl Connection {
             },
             // Refused (this account is not authorized, say): keep the reason.
             Response::Error { code } => Err(ClientError::Service { code }),
-            other @ (Response::Started { .. }
+            other @ (Response::Prepared(_)
+            | Response::Started { .. }
             | Response::Stopped { .. }
             | Response::Status { .. }) => Err(unexpected(&other)),
         }
@@ -81,6 +82,7 @@ impl Connection {
         match self.exchange(request)? {
             Response::Error { code } => Err(ClientError::Service { code }),
             response @ (Response::Hello { .. }
+            | Response::Prepared(_)
             | Response::Started { .. }
             | Response::Stopped { .. }
             | Response::Status { .. }) => Ok(response),
@@ -129,6 +131,7 @@ impl Connection {
 const fn step_name(request: &Request) -> &'static str {
     match request {
         Request::Hello { .. } => "hello",
+        Request::PrepareCore(_) => "prepare_core",
         Request::StartCore(_) => "start_core",
         Request::StopCore { .. } => "stop_core",
         Request::Status { .. } => "status",
