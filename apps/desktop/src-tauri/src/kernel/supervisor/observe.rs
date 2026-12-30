@@ -84,7 +84,7 @@ impl ExtensionWake {
         let session = core.extension_session()?;
         let evidence = match &session.mode {
             Mode::Native { evidence, .. } => Evidence::Native(*evidence),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Mode::Managed { audited, .. } => Evidence::Managed {
                 config: Arc::downgrade(audited),
                 facts: core.runtime_facts(),

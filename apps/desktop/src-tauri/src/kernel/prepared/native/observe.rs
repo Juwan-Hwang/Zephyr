@@ -281,7 +281,7 @@ pub(crate) fn authorize_extension(app: &AppHandle, access: &RecoveryAccess) -> R
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         RecoveryAccess::Bundled(_) => return Err(Failure::Stale),
         RecoveryAccess::Native(binding) => authorize(app, binding),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         RecoveryAccess::Managed {
             binding,
             access: policy,

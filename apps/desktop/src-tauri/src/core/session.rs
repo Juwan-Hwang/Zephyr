@@ -6,7 +6,7 @@ use crate::kernel::supervisor::{
     recovery::{NativeBinding, NativeRun, SessionHost},
     ProcessOwner,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 use crate::kernel::{
     providers::{recovery::Binding, Effective},
     supervisor::recovery::managed::{ManagedRun, Protocol},
@@ -19,16 +19,16 @@ use zephyr_kernel::{
 
 /// Keep the host's revocable policy with the foreground generation. The
 /// callbacks must read current host state, never capture a positive decision.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 #[derive(Clone)]
 pub struct ManagedAccess {
     pub authorize: std::sync::Arc<Authorize>,
     pub resolve: std::sync::Arc<Resolve>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 type Authorize = dyn Fn(&Binding) -> std::io::Result<()> + Send + Sync;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 type Resolve =
     dyn Fn(&Binding) -> std::io::Result<zephyr_kernel_install::VerifiedBuild> + Send + Sync;
 
@@ -44,7 +44,7 @@ pub enum Mode {
         binding: NativeBinding,
         evidence: NativeObservation,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Managed {
         binding: Binding,
         access: ManagedAccess,
@@ -61,6 +61,18 @@ pub enum Mode {
     },
 }
 
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+impl Mode {
+    pub(crate) const fn binding(&self) -> Option<&Binding> {
+        match self {
+            Self::Native { .. } => None,
+            Self::Managed { binding, .. } => Some(binding),
+            #[cfg(target_os = "linux")]
+            Self::Routed { binding, .. } => Some(binding),
+        }
+    }
+}
+
 /// Copy the policy and checked identity, without retaining the process, a
 /// build lease or the delivery bytes across a delay.
 #[derive(Clone)]
@@ -68,7 +80,7 @@ pub(crate) enum RecoveryAccess {
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Bundled(Arc<crate::kernel::supervisor::bundled::Access>),
     Native(NativeBinding),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Managed {
         binding: Box<Binding>,
         receipt: std::sync::Arc<zephyr_kernel_install::BuildReceipt>,
@@ -125,25 +137,29 @@ impl ExtensionSession {
     }
 
     pub(crate) fn recovery_access(&self) -> RecoveryAccess {
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        let managed =
+            |binding: &Binding, receipt: &Arc<_>, access: &ManagedAccess| RecoveryAccess::Managed {
+                binding: Box::new(binding.clone()),
+                receipt: Arc::clone(receipt),
+                access: access.clone(),
+            };
         match &self.mode {
             Mode::Native { binding, .. } => RecoveryAccess::Native(binding.clone()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Mode::Managed {
                 binding,
                 receipt,
                 access,
                 ..
-            }
-            | Mode::Routed {
+            } => managed(binding, receipt, access),
+            #[cfg(target_os = "linux")]
+            Mode::Routed {
                 binding,
                 receipt,
                 access,
                 ..
-            } => RecoveryAccess::Managed {
-                binding: Box::new(binding.clone()),
-                receipt: std::sync::Arc::clone(receipt),
-                access: access.clone(),
-            },
+            } => managed(binding, receipt, access),
         }
     }
 }
@@ -189,12 +205,12 @@ impl ForegroundRun for NativeRun {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl ForegroundRun for ManagedRun {
     type Binding = Binding;
     type Access = ManagedAccess;
     fn accepts(mode: &Mode) -> bool {
-        matches!(mode, Mode::Managed { .. } | Mode::Routed { .. })
+        mode.binding().is_some()
     }
     fn identity(&self) -> (ProcessOwner, Snapshot, &Binding) {
         (self.owner, self.snapshot, &self.binding)
@@ -213,6 +229,7 @@ impl ForegroundRun for ManagedRun {
                 audited,
                 effective,
             },
+            #[cfg(target_os = "linux")]
             Protocol::Routed(document) => Mode::Routed {
                 binding: self.binding,
                 receipt: self.receipt,

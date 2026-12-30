@@ -49,7 +49,7 @@ impl Runtime {
             if !self.running() {
                 return Err(Failure::StaleRun);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             if matches!(self.route.source, Source::Managed(_)) {
                 let proxy = self
                     .inspect(super::ManagedProxy::capture)?

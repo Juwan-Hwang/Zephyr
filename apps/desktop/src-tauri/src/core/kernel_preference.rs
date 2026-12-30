@@ -190,7 +190,7 @@ enum Active {
     Stopped,
     Builtin,
     Profile(String),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Extension(String),
     Native,
 }
@@ -208,10 +208,8 @@ impl Active {
                 .map(|session| &session.mode)
             {
                 Some(Mode::Native { .. }) => Self::Native,
-                #[cfg(target_os = "linux")]
-                Some(Mode::Managed { binding, .. } | Mode::Routed { binding, .. }) => {
-                    Self::Extension(binding.profile.clone())
-                }
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                Some(mode) => Self::Extension(mode.binding().ok_or(STALE)?.profile.clone()),
                 None => core
                     .last_config_path()
                     .map_or(Self::Builtin, |name| Self::Profile(name.to_owned())),
@@ -256,7 +254,7 @@ fn apply(
             live = Choice::load(paths, name)?;
             Session::Running(Some(live.profile()))
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         Active::Extension(name) => {
             live = Choice::load(paths, name)?;
             if live.name != *name {

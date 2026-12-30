@@ -1,6 +1,6 @@
 //! A stable primary exit can only restart its own sealed image. Observation
 //! failures are exclusively owned by the transition's observation task.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 use super::recovery::managed::ManagedRun;
 use super::{
     native::check_listeners,
@@ -8,12 +8,12 @@ use super::{
     recovery::{ClaimedRollback, Failure, NativeBinding, NativeRun, Rollback, SessionHost},
     ExitReport, ProcessOwner, ProcessRole, Supervisor,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 use crate::core_manager::core::session::ManagedAccess;
 use crate::core_manager::core::session::{
     ForegroundRun, RecoveryAccess, RecoveryFallback, RecoverySource, RecoverySources, SessionOwner,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 use crate::kernel::providers::recovery::{Binding, Delivery, Saved};
 use std::{collections::BTreeSet, net::SocketAddr, path::Path, time::Instant};
 use zephyr_kernel::{
@@ -42,7 +42,7 @@ impl ExitReport {
 /// authenticated fallback may need a different installation receipt.
 pub(crate) enum Restart {
     Native(Box<PreparedRetry>),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Managed(Box<PreparedRetry<Binding, Delivery>>, ManagedAccess),
 }
 
@@ -53,7 +53,7 @@ impl Restart {
     fn after_check(mut self, root: &Path, active: &dyn Fn() -> bool) -> Result<Self, Failure> {
         let (request, revision) = match &mut self {
             Self::Native(plan) => (&mut plan.request, plan.revision),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Self::Managed(plan, _) => (&mut plan.request, plan.revision),
         };
         let Purpose::Restart(kind, permit) = &request.purpose else {
@@ -85,7 +85,7 @@ impl Restart {
     pub(crate) fn previous(&self) -> Snapshot {
         match self {
             Self::Native(plan) => plan.previous(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Self::Managed(plan, _) => plan.previous(),
         }
     }
@@ -364,7 +364,7 @@ impl RetryRequest {
                 }
                 Ok(Restart::Native(Box::new(plan)))
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             RecoveryAccess::Managed {
                 binding,
                 receipt,
@@ -404,7 +404,7 @@ impl RetryRequest {
 
     /// Release the installation journal before resolving or probing the
     /// saved build. A different profile cannot lend its authorization.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     fn prepare_managed(
         self,
         store: Store,
@@ -535,7 +535,7 @@ fn native_matches(current: &NativeBinding, old: &NativeBinding) -> bool {
     current.profile == old.profile && current.source_revision == old.source_revision
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn managed_matches(current: &Binding, old: &Binding) -> bool {
     current.profile == old.profile
         && current.source_revision == old.source_revision
@@ -548,7 +548,7 @@ fn managed_matches(current: &Binding, old: &Binding) -> bool {
 fn same_intent(current: &RecoveryAccess, old: &RecoveryAccess) -> bool {
     match (current, old) {
         (RecoveryAccess::Native(a), RecoveryAccess::Native(b)) => native_matches(a, b),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         (
             RecoveryAccess::Managed { binding: a, .. },
             RecoveryAccess::Managed { binding: b, .. },
@@ -614,7 +614,7 @@ fn native_material(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn managed_material(
     saved: Saved,
     replay: impl FnOnce(Saved) -> std::io::Result<Delivery>,
@@ -660,7 +660,7 @@ enum StandbyDelivery {
         std::sync::Arc<super::bundled::Access>,
     ),
     Native(Box<Material<NativeBinding, CheckedConfig>>),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Managed(Box<Material<Binding, Delivery>>, ManagedAccess),
 }
 
@@ -673,7 +673,7 @@ pub(crate) struct FallbackCheck<'a> {
 
 // Only preflight may project a pending profile reversal. Never put a
 // projected policy into the standby or pass it to the process launcher.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 type Projection<'a> = &'a dyn Fn(&Binding) -> std::io::Result<()>;
 
 impl FallbackCheck<'_> {
@@ -681,7 +681,7 @@ impl FallbackCheck<'_> {
         self.prepare_with(
             store,
             old,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             None,
         )
     }
@@ -690,7 +690,9 @@ impl FallbackCheck<'_> {
         &self,
         store: &Store,
         old: Snapshot,
-        #[cfg(target_os = "linux")] projection: Option<Projection<'_>>,
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))] projection: Option<
+            Projection<'_>,
+        >,
     ) -> std::io::Result<Standby> {
         use std::io::ErrorKind;
         let policy = self
@@ -699,7 +701,7 @@ impl FallbackCheck<'_> {
             .ok_or(ErrorKind::InvalidData)?;
         let file = store.hold_snapshot(old.id)?;
         let active = || matches!(store.stop_requested(), Ok(false));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if projection.is_some() && !matches!(policy.access, RecoveryAccess::Managed { .. }) {
             return Err(ErrorKind::InvalidData.into());
         }
@@ -719,7 +721,7 @@ impl FallbackCheck<'_> {
                 }
                 StandbyDelivery::Native(Box::new(material))
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             RecoveryAccess::Managed {
                 binding,
                 access,
@@ -773,7 +775,7 @@ impl Standby {
     pub(crate) fn confirm(&self, retiring: Option<super::OwnedPid>) -> std::io::Result<()> {
         self.confirm_with(
             retiring,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             None,
         )
     }
@@ -781,9 +783,11 @@ impl Standby {
     pub(crate) fn confirm_with(
         &self,
         retiring: Option<super::OwnedPid>,
-        #[cfg(target_os = "linux")] projection: Option<Projection<'_>>,
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))] projection: Option<
+            Projection<'_>,
+        >,
     ) -> std::io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if projection.is_some() && !matches!(self.delivery, StandbyDelivery::Managed(..)) {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
@@ -794,7 +798,7 @@ impl Standby {
                 return plan.admit(retiring);
             }
             StandbyDelivery::Native(plan) => (&plan.files, &plan.sockets),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             StandbyDelivery::Managed(plan, access) => {
                 match projection {
                     Some(check) => check(&plan.binding)?,
@@ -834,7 +838,7 @@ impl Standby {
                     .map_err(|_commit| Failure::Frozen)?;
                 Ok(Some(snapshot))
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Some(StandbyDelivery::Managed(plan, access)) => {
                 let allowed = |binding: &Binding| {
                     check()?;
@@ -986,7 +990,7 @@ impl AdmittedRetry<'_, NativeBinding, CheckedConfig> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl AdmittedRetry<'_, Binding, Delivery> {
     pub fn launch_managed(
         self,

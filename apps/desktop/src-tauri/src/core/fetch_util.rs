@@ -16,7 +16,7 @@
  */
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) mod managed;
 pub(super) mod verified;
 
@@ -391,7 +391,7 @@ pub(crate) async fn read_active_runtime_config(
     if !super::subscription::is_core_running(app_handle) {
         return None;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         use tauri::Manager as _;
         let state = app_handle.state::<super::CoreState>();

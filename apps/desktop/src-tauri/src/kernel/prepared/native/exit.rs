@@ -191,8 +191,9 @@ impl Admission<'_> {
                 host.publish_retry(live, (), fallback)
                     .map_err(|_evidence| Failure::Frozen)
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Restart::Managed(plan, access) => {
+                #[cfg(target_os = "linux")]
                 use super::super::refresh;
                 use crate::{
                     core_manager::core::session::SessionOwner,
@@ -212,6 +213,7 @@ impl Admission<'_> {
                     replacing,
                 )
                 .map_err(|_owner| Failure::Stale)?;
+                #[cfg(target_os = "linux")]
                 let pending = replacing
                     .filter(|_| plan.restarts_current())
                     .and_then(|snapshot| {
@@ -222,11 +224,12 @@ impl Admission<'_> {
                     .admit_retry(|| plan.admit(store, supervisor, &mut host))?;
                 let live = admission.launch_managed(&mut host)?;
                 self.check_stop(store)?;
-                let owner = live.owner;
-                let resumed = pending.and_then(|item| item.restore(&live));
+                #[cfg(target_os = "linux")]
+                let resumed = pending.and_then(|item| item.restore(&live).map(|r| (live.owner, r)));
                 host.publish_retry(live, access.clone(), fallback)
                     .map_err(|_evidence| Failure::Frozen)?;
-                if let Some((operation, decision)) = resumed {
+                #[cfg(target_os = "linux")]
+                if let Some((owner, (operation, decision))) = resumed {
                     refresh::restarted(self.app, owner, operation, decision);
                 }
                 Ok(())

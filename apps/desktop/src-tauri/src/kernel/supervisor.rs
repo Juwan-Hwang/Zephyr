@@ -123,7 +123,7 @@ mod delivery;
 pub(crate) mod extension_tests;
 #[cfg(target_os = "linux")]
 pub mod federation;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) mod foreground;
 #[cfg(target_os = "linux")]
 pub mod idle;

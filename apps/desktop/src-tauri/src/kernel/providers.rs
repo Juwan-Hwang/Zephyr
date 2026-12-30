@@ -11,7 +11,7 @@ pub use effective::{Effective, Launch, Retention, Running};
 use futures_util::{stream, StreamExt as _};
 pub use pool::Failure;
 use pool::{Freshness, Loaded, Pool, PARALLEL};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) use session::{download_ranges, ManagedProxy};
 use sha2::{Digest as _, Sha256};
 use std::{

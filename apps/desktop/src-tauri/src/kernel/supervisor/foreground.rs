@@ -21,6 +21,7 @@ use zephyr_kernel::{
 
 enum Receipt {
     Clash(Arc<AuditedConfig>),
+    #[cfg(target_os = "linux")]
     Routed(Arc<zephyr_kernel::xray::render::Audited>),
 }
 
@@ -44,6 +45,7 @@ impl Capture {
                 audited,
                 ..
             } => (binding, access, Receipt::Clash(Arc::clone(audited))),
+            #[cfg(target_os = "linux")]
             Mode::Routed {
                 binding,
                 access,
@@ -74,6 +76,7 @@ impl Capture {
                     Receipt::Clash(config) => {
                         ManagedChild(child).managed_current(self.owner, config)
                     }
+                    #[cfg(target_os = "linux")]
                     Receipt::Routed(document) => {
                         ManagedChild(child).routed_current(self.owner, document)
                     }
@@ -95,6 +98,7 @@ impl Capture {
                 },
                 Receipt::Clash(expected),
             ) if Arc::ptr_eq(audited, expected) => (binding, access),
+            #[cfg(target_os = "linux")]
             (
                 Mode::Routed {
                     binding,
@@ -123,6 +127,7 @@ impl Capture {
         let choices = self.delivered(deadline)?;
         Some(match &self.config {
             Receipt::Clash(_) => Selections::Managed(choices.into()),
+            #[cfg(target_os = "linux")]
             Receipt::Routed(doc) => Selections::Routed(doc.static_paths()),
         })
     }
@@ -134,14 +139,18 @@ impl Capture {
             return None;
         }
         (self.access.authorize)(&self.binding).ok()?;
-        let Receipt::Clash(config) = &self.config else {
-            // The encrypted snapshot stores static choices. A runtime pin
-            // must be reset explicitly before this process can be displaced.
-            let child = ManagedChild(self.peer.process.upgrade()?);
-            tokio::runtime::Handle::current()
-                .block_on(child.routed_pristine(self.owner, deadline))?;
-            (self.access.authorize)(&self.binding).ok()?;
-            return (self.live() && Instant::now() < deadline).then(Vec::new);
+        let config = match &self.config {
+            Receipt::Clash(config) => config,
+            #[cfg(target_os = "linux")]
+            Receipt::Routed(_) => {
+                // The encrypted snapshot stores static choices. A runtime pin
+                // must be reset explicitly before this process can be displaced.
+                let child = ManagedChild(self.peer.process.upgrade()?);
+                tokio::runtime::Handle::current()
+                    .block_on(child.routed_pristine(self.owner, deadline))?;
+                (self.access.authorize)(&self.binding).ok()?;
+                return (self.live() && Instant::now() < deadline).then(Vec::new);
+            }
         };
         let host = config.host()?;
         let port = host.controller_port;

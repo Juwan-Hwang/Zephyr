@@ -47,7 +47,7 @@ pub struct Binding {
 impl Binding {
     /// A verified preference edit supersedes the source host stamp. Profile
     /// activations already carry the destination's committed stamp.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn committed_host(&self) -> Option<[u8; 32]> {
         self.preference
             .map(|change| change.after)
@@ -277,7 +277,7 @@ impl Saved {
         self.replay_probed(probed, active)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn replay_receipt(
         self,
         root: &std::path::Path,

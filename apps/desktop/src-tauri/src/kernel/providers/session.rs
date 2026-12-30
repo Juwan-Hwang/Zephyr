@@ -11,7 +11,7 @@ use zephyr_kernel::control::ProxyEndpoint;
 pub(super) enum Source {
     Ordinary,
     Native,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Managed(Option<[u8; 5]>),
     #[cfg(target_os = "linux")]
     Routed,
@@ -40,7 +40,7 @@ impl Route {
             }
             match &session.mode {
                 Mode::Native { .. } if child.native_current(session.owner) => Source::Native,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 Mode::Managed { audited, .. } if child.managed_current(session.owner, audited) => {
                     Source::Managed(audited.fake_ip_pool())
                 }
@@ -72,7 +72,7 @@ impl Route {
                 .filter(|applied| Some(applied.run) == self.run)
                 .and_then(|applied| applied.dns.ranges.clone())
                 .ok_or(Failure::StaleRun),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Source::Managed(Some([a, b, c, d, bits])) => FakeIpRanges::default()
                 .with_ipv4_pool([a, b, c, d].into(), bits)
                 .ok_or(Failure::StaleRun),
@@ -98,11 +98,13 @@ impl Route {
 
 /// An extension never publishes a legacy Mihomo controller or proxy port.
 /// Only an audited, still-owned delivery can authorize direct downloads.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) fn download_ranges(core: &CoreData) -> Option<FakeIpRanges> {
     let route = Route::read(core).ok()?;
     match route.source {
-        Source::Managed(_) | Source::Routed => route.ranges(core).ok(),
+        Source::Managed(_) => route.ranges(core).ok(),
+        #[cfg(target_os = "linux")]
+        Source::Routed => route.ranges(core).ok(),
         Source::Native | Source::Ordinary => None,
     }
 }
@@ -127,7 +129,7 @@ impl Policy {
 
 /// A weak reference authorizes only a fresh, process-verified connection.
 /// The caller must use this socket for the transfer, without reconnecting.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) struct ManagedProxy {
     peer: crate::kernel::supervisor::PrimaryPeer,
     endpoint: ProxyEndpoint,
@@ -136,7 +138,7 @@ pub(crate) struct ManagedProxy {
     access: crate::core_manager::core::session::ManagedAccess,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl ManagedProxy {
     pub(crate) fn capture(core: &CoreData) -> Option<Self> {
         let route = Route::read(core).ok()?;
