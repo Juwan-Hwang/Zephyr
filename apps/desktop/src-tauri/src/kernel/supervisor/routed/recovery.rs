@@ -66,7 +66,8 @@ impl Candidate {
     ) -> io::Result<SealedSnapshot> {
         // Keep the original subscription independent of the accepted runtime
         // input. The latter includes host rules and the active mode.
-        if binding.build.as_ref() != self.checked.identity()
+        if binding.device.is_some()
+            || binding.build.as_ref() != self.checked.identity()
             || binding.build.kind != KernelKind::Xray
             || self.document.source_revision() != binding.scope
             || <[u8; 32]>::from(Sha256::digest(original)) != binding.source_revision

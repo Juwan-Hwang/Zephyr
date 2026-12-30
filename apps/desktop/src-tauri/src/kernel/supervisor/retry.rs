@@ -565,7 +565,7 @@ fn same_intent(current: &RecoveryAccess, old: &RecoveryAccess) -> bool {
 enum ArchivedIntent {
     Native(NativeBinding),
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-    Managed(Binding),
+    Managed(Box<Binding>),
 }
 
 impl ArchivedIntent {
@@ -576,7 +576,7 @@ impl ArchivedIntent {
                 .map_err(|_json| Failure::Frozen),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             ExtensionImage::Managed(image) => Saved::from_image(image)
-                .map(|saved| Self::Managed(saved.binding().clone()))
+                .map(|saved| Self::Managed(Box::new(saved.binding().clone())))
                 .map_err(|_image| Failure::Frozen),
             #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             ExtensionImage::Managed(_) => Err(Failure::Frozen),

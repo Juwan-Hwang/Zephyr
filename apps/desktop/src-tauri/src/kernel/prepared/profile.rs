@@ -705,6 +705,7 @@ impl BundledPlan {
             host_revision: request.host_revision,
             preference: request.preference,
             activation: request.activation.clone(),
+            device: None,
             source_revision: request.source_revision,
             selection_revision: None,
             intent_revision: request.sequence,
@@ -900,8 +901,7 @@ impl BundledPlan {
                     .revalidate(&self.profiles_dir, &|| !stopping())
                     .map_err(|_source| Issue::Stale)?;
                 confirm(app, &request)?;
-                let write =
-                    self.activation.activation.is_some() || self.activation.preference.is_some();
+                let write = self.activation.writes_settings();
                 if write {
                     cold::preference::commit(app, &self.activation)
                         .map_err(|_settings| Issue::Recovery)?;

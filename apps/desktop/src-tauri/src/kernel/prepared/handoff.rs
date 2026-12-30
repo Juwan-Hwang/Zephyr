@@ -154,6 +154,7 @@ impl ManagedPlan {
                 host_revision: None,
                 preference: None,
                 activation: None,
+                device: None,
                 source_revision: request.source_revision,
                 selection_revision: request.selection_revision,
                 intent_revision: request.sequence,

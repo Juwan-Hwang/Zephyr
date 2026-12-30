@@ -105,6 +105,9 @@ pub(super) fn permitted(
 }
 
 pub(in crate::kernel::prepared) fn commit(app: &AppHandle, binding: &Binding) -> io::Result<()> {
+    if binding.device.is_some() {
+        return super::device::publish(app, binding, false);
+    }
     if binding.activation.is_some() {
         return super::activation::publish(app, binding, false);
     }
@@ -216,6 +219,13 @@ pub(super) fn projected_host(
     let Some(binding) = undo else {
         return host_revision(settings, profile, family, KernelKind::Mihomo);
     };
+    if let Some(device) = binding.device {
+        if binding.profile != profile {
+            return None;
+        }
+        super::device::published(settings, family, binding)?;
+        return Some(device.previous_host);
+    }
     if binding.activation.is_some() {
         return super::activation::previous_host(settings, profile, family, binding);
     }
@@ -277,15 +287,7 @@ pub(in crate::kernel::prepared) fn rollback_checked(
     binding: &Binding,
     confirm: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    if binding.activation.is_some() {
-        return lifecycle
-            .with_config(|| {
-                confirm().map_err(|_changed| super::Issue::Stale)?;
-                Ok(super::activation::publish(app, binding, true))
-            })
-            .map_err(|_lock| denied())?;
-    }
-    if binding.preference.is_none() {
+    if !binding.writes_settings() {
         return Ok(());
     }
     lifecycle
@@ -297,6 +299,9 @@ pub(in crate::kernel::prepared) fn rollback_checked(
 }
 
 pub(in crate::kernel::prepared) fn reverse(app: &AppHandle, binding: &Binding) -> io::Result<()> {
+    if binding.device.is_some() {
+        return super::device::publish(app, binding, true);
+    }
     if binding.activation.is_some() {
         return super::activation::publish(app, binding, true);
     }
@@ -390,6 +395,7 @@ mod tests {
             }),
             host_revision: switch_revision(&settings, name, None),
             activation: None,
+            device: None,
             preference: None,
             scope: [1; 32],
             source_revision: [2; 32],

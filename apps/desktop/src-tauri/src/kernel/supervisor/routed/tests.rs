@@ -269,6 +269,7 @@ rules: ['MATCH,Pick']
             selection_revision: None,
             preference: None,
             activation: None,
+            device: None,
             scope: candidate.document().source_revision(),
             host_revision: None,
         };

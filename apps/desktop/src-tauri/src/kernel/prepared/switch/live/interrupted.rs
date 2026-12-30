@@ -100,6 +100,7 @@ pub(super) fn seal(
         host_revision: Some(host_revision(settings, name, None, KIND).ok_or_else(invalid)?),
         preference: None,
         activation,
+        device: None,
         selection_revision: None,
         intent_revision: snapshot.run.instance,
     };
@@ -149,6 +150,7 @@ fn seal_bundled(
         host_revision: Some(host),
         preference: None,
         activation: Some(edit),
+        device: None,
         selection_revision: None,
         intent_revision: snapshot.run.instance,
     };

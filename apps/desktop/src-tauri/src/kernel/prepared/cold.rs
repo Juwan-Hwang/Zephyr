@@ -37,6 +37,7 @@ use zephyr_kernel_install::{
 type Revision = [u8; 32];
 
 pub(super) mod activation;
+pub(super) mod device;
 pub(super) mod preference;
 
 #[cfg(test)]
@@ -317,7 +318,10 @@ pub(super) fn confirm_published(app: &AppHandle, binding: &Binding) -> Result<()
     let choice = family(&paths, &binding.profile).map_err(|_profile| Issue::Read)?;
     let state = app.state::<SettingsState>();
     let settings = state.0.try_lock().map_err(|_lock| Issue::Busy)?;
-    if binding.activation.is_none() && binding.preference.is_none() {
+    if binding.device.is_some() {
+        return device::published(&settings, choice, binding).ok_or(Issue::Stale);
+    }
+    if !binding.writes_settings() {
         return (switch_to(&settings, &binding.profile, choice, KernelKind::Mihomo)
             .is_some_and(|stamp| Some(stamp) == binding.host_revision))
         .then_some(())
@@ -479,7 +483,7 @@ fn policy(
     let elevated = binding.elevated;
     let preference = binding.preference;
     let activation = binding.activation.clone();
-    if activation.is_some() && preference.is_some() {
+    if binding.device.is_some() || (activation.is_some() && preference.is_some()) {
         return Err(denied());
     }
     let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
@@ -631,7 +635,12 @@ impl OrdinaryHost {
             self.settings.lock().map_err(|_lock| denied())?
         };
         let current = preference::projected_host(&settings, &self.profile, choice, undo);
-        if binding.elevated && !device_policy(&settings) {
+        if let Some(target) = undo.filter(|edit| edit.device.is_some()) {
+            // projected_host verified the policy on the pre-edit settings.
+            if binding.elevated == target.elevated {
+                return Err(denied());
+            }
+        } else if binding.elevated && !device_policy(&settings) {
             return Err(denied());
         }
         drop(settings);

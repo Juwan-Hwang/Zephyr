@@ -554,6 +554,7 @@ pub(crate) fn prepare_target(
         || port == 0
         || port == proxy.port
         || secret.is_empty()
+        || activation.device.is_some()
         || (activation.activation.is_some() && activation.preference.is_some())
         || activation.host_revision != Some(host)
         || activation.profile != profile.name
@@ -674,6 +675,7 @@ impl Binding {
         let activation = binding.activation.ok_or_else(stale)?;
         let replay = image.replay(launch, profile, context)?;
         if binding.topology.is_some()
+            || activation.device.is_some()
             || (activation.activation.is_some() && activation.preference.is_some())
             || activation.host_revision != Some(binding.host)
             || activation.profile != profile
@@ -686,16 +688,96 @@ impl Binding {
         Ok(*activation)
     }
 
+    /// A sealed device edit is only evidence for reversing this exact pair.
+    /// Never accept the target itself as a launchable recovery snapshot.
+    pub(crate) fn interrupted_device(
+        store: &Store,
+        key: &[u8; 32],
+        launch: &BundledLaunch,
+        transition: &zephyr_kernel::recovery::Transition,
+        profile: &str,
+    ) -> io::Result<ProfileBinding> {
+        let previous = transition.fallback.ok_or_else(stale)?;
+        if transition.displaced != Some(previous) {
+            return Err(stale());
+        }
+        let target = transition.change.target;
+        let image = BundledImage::open(store, key, target.id)?;
+        let context = image.context(launch, profile)?;
+        let (_, saved): (&str, Self) = serde_json::from_slice(context).map_err(|_json| stale())?;
+        let binding = Self::decode(context, target, saved.host)?;
+        let edit = binding.activation.as_deref().ok_or_else(stale)?;
+        let device = edit.device.ok_or_else(stale)?;
+        let replay = image.replay(launch, profile, context)?;
+        let old = BundledImage::open(store, key, previous.id)?;
+        let old_context = old.context(launch, profile)?;
+        let prior = Self::decode(old_context, previous, device.previous_host)?;
+        let fallback = old.replay(launch, profile, old_context)?;
+        let original = replay.source().original;
+        if original != fallback.source().original
+            || edit.profile != profile
+            || edit.build.as_ref() != launch.identity()
+            || edit.source_revision != <[u8; 32]>::from(Sha256::digest(original))
+            || edit.intent_revision != transition.change.operation
+        {
+            return Err(stale());
+        }
+        binding.verify_switch(
+            &prior,
+            fallback.source().delivered,
+            replay.source().delivered,
+        )?;
+        Ok(edit.clone())
+    }
+
+    fn verify_switch(&self, prior: &Self, old: &[u8], delivered: &[u8]) -> io::Result<()> {
+        let edit = self.activation.as_deref().ok_or_else(stale)?;
+        let device = edit.device.ok_or_else(stale)?;
+        if !cfg!(windows)
+            || !self.device_switch()
+            || prior.activation.is_some()
+            || prior.host != device.previous_host
+            || prior.elevated == self.elevated
+            || prior.snapshot.run.session != self.snapshot.run.session
+            || prior.snapshot.run.instance.checked_add(2) != Some(self.snapshot.run.instance)
+            || !self.dependencies.is_empty()
+            || edit.elevated != self.elevated
+            || edit.activation.is_some()
+            || edit.preference.is_some()
+            || edit.selection_revision.is_some()
+            || edit.host_revision != Some(self.host)
+            || edit.scope != <[u8; 32]>::from(Sha256::digest(delivered))
+        {
+            return Err(stale());
+        }
+        // Keep all live choices, controller credentials, speed proof, mode
+        // and listener intent. A device grant cannot also change these.
+        let mut expected = prior.clone();
+        expected.snapshot = self.snapshot;
+        expected.host = self.host;
+        expected.elevated = self.elevated;
+        expected.activation.clone_from(&self.activation);
+        let text = std::str::from_utf8(old).map_err(|_utf8| stale())?;
+        if expected != *self || delivered != device_document(text, self.elevated)?.as_bytes() {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
     fn decode(context: &[u8], snapshot: Snapshot, host: [u8; 32]) -> io::Result<Self> {
         let (version, binding): (&str, Self) =
             serde_json::from_slice(context).map_err(|_json| stale())?;
         if version != "zephyr/bundled-host/v2"
             || binding.snapshot != snapshot
             || binding.host != host
+            || binding.device_switch()
+                != binding
+                    .activation
+                    .as_deref()
+                    .is_some_and(|edit| edit.device.is_some())
             || (binding.elevated
                 && (!cfg!(windows)
                     || !binding.dependencies.is_empty()
-                    || binding.activation.is_some()
                     || binding.topology.is_none()))
             || binding.port == 0
             || binding.proxy.port == 0
@@ -819,41 +901,21 @@ impl Fallback {
     fn switch_delivery(&self, old: &Standby) -> io::Result<()> {
         let edit = self.binding.activation.as_ref().ok_or_else(stale)?;
         let profile = self.text.profile.as_ref().ok_or_else(stale)?;
-        let prior = &old.binding;
-        if !cfg!(windows)
-            || !self.binding.device_switch()
-            || prior.activation.is_some()
-            || prior.elevated == self.binding.elevated
-            || prior.snapshot.run.session != self.binding.snapshot.run.session
-            || prior.snapshot.run.instance.checked_add(2) != Some(self.snapshot().run.instance)
-            || self.network != old.network
+        if self.network != old.network
             || self.text.profile != old.text.profile
             || self.pool.is_some()
-            || !self.binding.dependencies.is_empty()
-            || edit.elevated != self.binding.elevated
-            || edit.activation.is_some()
-            || edit.preference.is_some()
+            || old.pool.is_some()
             || edit.profile != profile.name
-            || edit.host_revision != Some(self.binding.host)
             || edit.build.as_ref() != self.check.launch().identity()
             || edit.source_revision != <[u8; 32]>::from(Sha256::digest(profile.original.as_bytes()))
-            || edit.scope != <[u8; 32]>::from(Sha256::digest(self.check.delivered()))
         {
             return Err(stale());
         }
-        // Keep all live choices, controller credentials, speed proof, mode
-        // and listener intent. A device grant cannot also change these.
-        let mut expected = prior.clone();
-        expected.snapshot = self.snapshot();
-        expected.host = self.binding.host;
-        expected.elevated = self.binding.elevated;
-        expected.activation.clone_from(&self.binding.activation);
-        if expected != self.binding
-            || self.text.delivered()
-                != device_document(old.text.delivered(), self.binding.elevated)?
-        {
-            return Err(stale());
-        }
+        self.binding.verify_switch(
+            &old.binding,
+            old.text.delivered().as_bytes(),
+            self.check.delivered(),
+        )?;
         old.confirm()
     }
 

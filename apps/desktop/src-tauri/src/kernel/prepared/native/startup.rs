@@ -513,8 +513,16 @@ fn recover_ordinary(
     let (standby, access) = match reopen() {
         Ok(ready) => ready,
         Err(_) if !matches!(transition.stage, Stage::Restored(_)) => {
-            recover_preference(app, store, key, transition.change.target, stopping)?;
-            reopen().map_err(|_check| Failure::Frozen)?
+            let target = transition.change.target;
+            if zephyr_kernel_install::recovery::BundledImage::identifies(store, key, target.id)
+                .map_err(|_io| Failure::Frozen)?
+            {
+                super::super::cold::device::recover(app, store, key, journal, stopping)
+                    .map_err(|_conflict| Failure::Frozen)?
+            } else {
+                recover_preference(app, store, key, target, stopping)?;
+                reopen().map_err(|_check| Failure::Frozen)?
+            }
         }
         Err(_) => return Err(Failure::Frozen),
     };

@@ -29,6 +29,15 @@ pub struct ProfileEdit {
     pub previous_host: [u8; 32],
 }
 
+/// A live bundled handoff changes just one preference. The destination
+/// value is the target host, not evidence that it was authorized to launch.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceEdit {
+    pub before: Option<bool>,
+    pub previous_host: [u8; 32],
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
@@ -41,12 +50,18 @@ pub struct Binding {
     pub host_revision: Option<[u8; 32]>,
     pub preference: Option<PreferenceCommit>,
     pub activation: Option<ProfileEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceEdit>,
     pub source_revision: [u8; 32],
     pub selection_revision: Option<[u8; 32]>,
     pub intent_revision: u64,
 }
 
 impl Binding {
+    pub(crate) const fn writes_settings(&self) -> bool {
+        self.preference.is_some() || self.activation.is_some() || self.device.is_some()
+    }
+
     /// A verified preference edit supersedes the source host stamp. Profile
     /// activations already carry the destination's committed stamp.
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -57,7 +72,8 @@ impl Binding {
     }
 
     fn verify(&self, profile: &str, original: &[u8]) -> io::Result<()> {
-        if profile != self.profile
+        if self.device.is_some()
+            || profile != self.profile
             || self.source_revision != <[u8; 32]>::from(Sha256::digest(original))
         {
             return Err(invalid());
@@ -142,6 +158,7 @@ impl Candidate {
             host_revision: None,
             preference: None,
             activation: None,
+            device: None,
             source_revision,
             selection_revision,
             intent_revision,

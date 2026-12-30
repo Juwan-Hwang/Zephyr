@@ -71,11 +71,8 @@ impl Validation {
         }
         // Q7 and a successor that inherited the stable predecessor may
         // have no profile edit or temporary selection to reverse.
-        let undo = binding.filter(|target| {
-            target.activation.is_some()
-                || target.preference.is_some()
-                || target.selection_revision.is_some()
-        });
+        let undo = binding
+            .filter(|target| target.writes_settings() || target.selection_revision.is_some());
         let retiring = app
             .state::<CoreState>()
             .0
