@@ -67,7 +67,7 @@ impl Startup {
 
     // After journal promotion there is no longer a rollback claim. A failed
     // publish must block managed handoffs as well as ordinary restarts.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(super) fn published(&self, result: std::io::Result<()>) -> std::io::Result<()> {
         self.0.send_replace(if result.is_ok() {
             Status::Ordinary
@@ -627,7 +627,7 @@ mod tests {
         assert!(chinese.contains("本机") && chinese.contains("绕过代理"));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[tokio::test]
     async fn failed_publication_freezes_both_startup_paths() {
         let gate = Startup::default();

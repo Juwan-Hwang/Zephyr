@@ -12,7 +12,7 @@ use tokio::time::{sleep, Instant};
 use zephyr_kernel::recovery::{Change, Health, Observation, Snapshot};
 
 enum Evidence {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Bundled(
         Box<(
             super::bundled::Observation,
@@ -33,7 +33,7 @@ enum Evidence {
 impl Evidence {
     fn current(&self, child: &ManagedChild, owner: ProcessOwner) -> bool {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Self::Bundled(_) => child.bundled_current(owner.run),
             Self::Native(_) => child.native_current(owner),
             #[cfg(target_os = "linux")]
@@ -49,7 +49,7 @@ impl Evidence {
 
     async fn healthy(&self, child: &ManagedChild, owner: ProcessOwner, deadline: Instant) -> bool {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Self::Bundled(proof) => proof.0.reconfirm(deadline).await,
             #[cfg(target_os = "linux")]
             Self::Routed(_) => child.sample_routed(owner, deadline).await,
@@ -156,7 +156,7 @@ pub struct StabilityWindow {
 }
 
 impl StabilityWindow {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn bundled(
         live: &super::bundled::Restored,
         binding: crate::kernel::providers::recovery::Binding,
@@ -170,15 +170,18 @@ impl StabilityWindow {
         )
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn trial_file(&self) -> Option<&zephyr_kernel_install::recovery::BundledRunFile> {
         match &self.evidence {
             Evidence::Bundled(proof) => Some(&proof.2),
+            #[cfg(not(target_os = "linux"))]
+            Evidence::Native(_) => None,
+            #[cfg(target_os = "linux")]
             Evidence::Native(_) | Evidence::Routed(_) | Evidence::Managed { .. } => None,
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn ordinary(
         &self,
     ) -> Option<(
@@ -187,6 +190,9 @@ impl StabilityWindow {
     )> {
         match &self.evidence {
             Evidence::Bundled(proof) => Some((proof.0.verified(), &proof.1)),
+            #[cfg(not(target_os = "linux"))]
+            Evidence::Native(_) => None,
+            #[cfg(target_os = "linux")]
             Evidence::Native(_) | Evidence::Routed(_) | Evidence::Managed { .. } => None,
         }
     }
@@ -265,7 +271,7 @@ impl StabilityWindow {
         if observed.sleeping {
             return;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if let Evidence::Bundled(proof) = &mut self.evidence {
             proof.0.reset_network(observed.revision);
         }
@@ -341,7 +347,7 @@ impl StabilityWindow {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
         store.update(&current, |j| {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             if self.ordinary().is_some() {
                 return j.promote_ordinary(&self.window, self.change.target);
             }

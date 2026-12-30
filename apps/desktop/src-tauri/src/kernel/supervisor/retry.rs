@@ -351,7 +351,7 @@ impl RetryRequest {
         }
         match &source.access {
             // An ordinary fallback cannot authorize an extension restart.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             RecoveryAccess::Bundled(_) => Err(Failure::Frozen),
             RecoveryAccess::Native(expected) => {
                 let plan = self.prepare(store, root, key, active)?;
@@ -553,7 +553,7 @@ fn same_intent(current: &RecoveryAccess, old: &RecoveryAccess) -> bool {
             RecoveryAccess::Managed { binding: a, .. },
             RecoveryAccess::Managed { binding: b, .. },
         ) => managed_matches(a, b),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         _ => false,
     }
 }
@@ -654,7 +654,7 @@ pub(crate) struct Standby {
 }
 
 enum StandbyDelivery {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Bundled(
         Box<super::bundled::Standby>,
         std::sync::Arc<super::bundled::Access>,
@@ -704,7 +704,7 @@ impl FallbackCheck<'_> {
             return Err(ErrorKind::InvalidData.into());
         }
         let delivery = match &policy.access {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             RecoveryAccess::Bundled(access) => {
                 let standby = access.bind(store, self.key, old)?;
                 StandbyDelivery::Bundled(Box::new(standby), std::sync::Arc::clone(access))
@@ -750,7 +750,7 @@ impl FallbackCheck<'_> {
 }
 
 impl Standby {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn release_bundled_file(&self) {
         if let StandbyDelivery::Bundled(plan, _) = &self.delivery {
             // A changed draft is not ours. It will block a future activation,
@@ -759,7 +759,7 @@ impl Standby {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn bundled(
         plan: Box<super::bundled::Standby>,
         access: std::sync::Arc<super::bundled::Access>,
@@ -788,7 +788,7 @@ impl Standby {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
         let (files, sockets) = match &self.delivery {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             StandbyDelivery::Bundled(plan, access) => {
                 (access.authorize)(&plan.binding)?;
                 return plan.admit(retiring);
@@ -821,7 +821,7 @@ impl Standby {
             return Err(Failure::Frozen);
         }
         match prepared.map(|p| p.delivery) {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Some(StandbyDelivery::Bundled(plan, access)) => {
                 let allowed = |binding: &super::bundled::Binding| {
                     check()?;
@@ -848,15 +848,13 @@ impl Standby {
                 Ok(None)
             }
             delivery => {
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
                 let _ = check;
                 let material = match delivery {
                     Some(StandbyDelivery::Native(plan)) => Some(plan),
                     None => None,
-                    #[cfg(target_os = "linux")]
-                    Some(StandbyDelivery::Managed(..) | StandbyDelivery::Bundled(..)) => {
-                        return Err(Failure::Frozen)
-                    }
+                    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                    Some(_) => return Err(Failure::Frozen),
                 };
                 let mut host = slot.transfer::<NativeRun>(native);
                 let live =

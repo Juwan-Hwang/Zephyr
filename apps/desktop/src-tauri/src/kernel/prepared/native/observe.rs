@@ -150,7 +150,7 @@ fn finish(
     if !window.evidence_current() {
         return Ok(Action::Recheck);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let effective = if matches!(decision, Health::Stable)
         && window
             .trial_file()
@@ -160,7 +160,7 @@ fn finish(
     } else {
         decision
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let effective = decision;
     match effective {
         Health::Pending => return Ok(Action::Recheck),
@@ -182,14 +182,14 @@ fn finish(
                     drop(slot);
                 }
                 let result = window.promote(&mut store);
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 if result.is_ok() && access.is_some() && !stopping() {
                     if let Some(old) = standby.as_ref() {
                         old.release_bundled_file();
                     }
                 }
                 if result.is_ok() && access.is_none() && !stopping() {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                     if let Some(file) = window.trial_file() {
                         app.state::<super::startup::Startup>()
                             .published(file.publish_after_promotion())
@@ -233,7 +233,7 @@ fn finish(
                     Some(change.target),
                 )
             };
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             let captured = match window.ordinary() {
                 Some((proof, _)) => NativeOwner::capture_ordinary(
                     &state.0,
@@ -245,7 +245,7 @@ fn finish(
                 ),
                 None => extension(),
             };
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             let captured = extension();
             let mut host = captured.map_err(|_owner| Failure::Stale)?;
             let claim = match lifecycle.with_config(|| {
@@ -278,7 +278,7 @@ fn finish(
 
 pub(crate) fn authorize_extension(app: &AppHandle, access: &RecoveryAccess) -> Result<(), Failure> {
     match access {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         RecoveryAccess::Bundled(_) => return Err(Failure::Stale),
         RecoveryAccess::Native(binding) => authorize(app, binding),
         #[cfg(target_os = "linux")]
@@ -297,7 +297,7 @@ pub(crate) fn authorize_extension(app: &AppHandle, access: &RecoveryAccess) -> R
 fn current(state: &CoreState, window: &StabilityWindow) -> Result<Option<RecoveryAccess>, Failure> {
     let change = window.change();
     let slot = state.0.lock().map_err(|_lock| Failure::Frozen)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     if let Some((proof, _)) = window.ordinary() {
         return proof.owns_slot(&slot).then_some(None).ok_or(Failure::Stale);
     }

@@ -65,7 +65,7 @@ pub enum Mode {
 /// build lease or the delivery bytes across a delay.
 #[derive(Clone)]
 pub(crate) enum RecoveryAccess {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Bundled(Arc<crate::kernel::supervisor::bundled::Access>),
     Native(NativeBinding),
     #[cfg(target_os = "linux")]
@@ -237,7 +237,7 @@ impl ForegroundRun for ManagedRun {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl ForegroundRun for crate::kernel::supervisor::bundled::Restored {
     type Binding = crate::kernel::supervisor::bundled::Binding;
     type Access = ();
@@ -424,7 +424,7 @@ pub(crate) struct SessionOwner<'a, R: ForegroundRun> {
     slot: &'a std::sync::Mutex<CoreData>,
     revision: u64,
     active: Option<(ProcessOwner, Snapshot)>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     bundled: Option<(
         &'a crate::kernel::supervisor::bundled::Verified,
         Snapshot,
@@ -479,7 +479,7 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
             slot,
             revision,
             active,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             bundled: None,
             stopping,
             allowed,
@@ -490,7 +490,7 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
 
     /// Ordinary primaries have no extension session. Only the verified
     /// foreground process and the journal's exact displaced image may retire.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub fn capture_bundled(
         slot: &'a std::sync::Mutex<CoreData>,
         previous: &'a crate::kernel::supervisor::bundled::Verified,
@@ -501,7 +501,7 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
         Self::capture_ordinary(slot, previous, snapshot, None, stopping, allowed)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn capture_ordinary(
         slot: &'a std::sync::Mutex<CoreData>,
         previous: &'a crate::kernel::supervisor::bundled::Verified,
@@ -534,7 +534,7 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
 
     #[must_use]
     pub fn snapshot(&self) -> Option<Snapshot> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if let Some((_, snapshot, _)) = self.bundled {
             return Some(snapshot);
         }
@@ -554,7 +554,7 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
             slot: self.slot,
             revision: self.revision,
             active: self.active,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             bundled: self.bundled,
             stopping: self.stopping,
             allowed,
@@ -658,7 +658,7 @@ impl<R: ForegroundRun> SessionHost<R::Binding, R> for SessionOwner<'_, R> {
             return Err(changed());
         }
         self.committed = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if let Some((previous, snapshot, observing)) = self.bundled {
             let owned = match observing {
                 Some(operation) => {
