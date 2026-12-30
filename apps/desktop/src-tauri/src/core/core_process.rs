@@ -8,6 +8,8 @@ use crate::kernel::prepared::native::startup;
 use crate::kernel::start_intent::STARTS;
 use crate::kernel::state::ProfileSource;
 pub use crate::kernel::supervisor::ensure_executable;
+#[cfg(any(windows, test))]
+use crate::kernel::supervisor::ChildStop;
 use crate::kernel::supervisor::{output, ManagedChild, ProcessOwner, Supervisor};
 
 use super::secure_io::write_file_secure;
@@ -2368,6 +2370,8 @@ fn store_child_in_core_state(
         lock.applied = Some(applied);
     }
     lock.set_process(Some(child));
+    #[cfg(windows)]
+    super::tun_manager::set_tun_mode(false);
     drop(lock);
     Ok(())
 }
@@ -4543,6 +4547,14 @@ fn restart_profile_and_args(
 /// Called from both `stop_core_inner` and the exited-process branch of
 /// `get_core_uptime` to keep the reset logic in one place.
 pub(crate) fn clear_stopped_core_state(lock: &mut CoreData) {
+    if lock.extension_session().is_some() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        super::tun_manager::set_tun_mode(false);
+        super::tun_manager::clear_live_tun_override();
+    }
     lock.set_started_at(None);
     lock.set_process(None);
     lock.set_last_port(None);
@@ -4550,6 +4562,68 @@ pub(crate) fn clear_stopped_core_state(lock: &mut CoreData) {
     lock.set_speed_test_listener(None);
     lock.set_speed_test_group_owned(None);
     lock.set_confirmed_runtime_config(None);
+}
+
+#[cfg(any(windows, test))]
+pub(super) struct BundledStop {
+    revision: u64,
+    child: Option<ChildStop>,
+}
+
+#[cfg(any(windows, test))]
+pub(super) struct StoppedBundled(BundledStop);
+
+#[cfg(any(windows, test))]
+impl BundledStop {
+    pub(super) fn capture(core: &CoreData) -> Option<Self> {
+        core.extension_session().is_none().then(|| Self {
+            revision: core.instance_revision(),
+            child: core.process().map(ManagedChild::stop_request),
+        })
+    }
+
+    pub(super) fn execute(self) -> std::io::Result<StoppedBundled> {
+        self.terminate_with(ChildStop::execute)
+    }
+
+    fn terminate_with(
+        self,
+        terminate: impl FnOnce(&ChildStop) -> std::io::Result<()>,
+    ) -> std::io::Result<StoppedBundled> {
+        if let Some(child) = &self.child {
+            terminate(child)?;
+        }
+        Ok(StoppedBundled(self))
+    }
+}
+
+#[cfg(any(windows, test))]
+impl StoppedBundled {
+    pub(super) fn finish(self, core: &mut CoreData) -> Result<(), String> {
+        if core.extension_session().is_some() {
+            return Err(CORE_START_SUPERSEDED.to_owned());
+        }
+        let BundledStop { revision, child } = self.0;
+        // A simultaneous uptime read can reap the same exit first.
+        if child.is_some()
+            && revision.checked_add(1) == Some(core.instance_revision())
+            && core.started_at().is_none()
+            && core.process().is_none()
+            && core.run_ref().is_none()
+        {
+            return Ok(());
+        }
+        let same_child = match (&child, core.process()) {
+            (Some(request), Some(current)) => request.owns(current),
+            (None, None) => true,
+            _ => false,
+        };
+        if revision != core.instance_revision() || !same_child {
+            return Err(CORE_START_SUPERSEDED.to_owned());
+        }
+        clear_stopped_core_state(core);
+        Ok(())
+    }
 }
 
 pub(super) fn terminate_child_process(child: ManagedChild) -> Result<(), String> {
@@ -4569,8 +4643,14 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
     } else {
         Ok(())
     };
+    #[cfg(windows)]
+    let stop;
     let extension = {
         let lock = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
+        #[cfg(windows)]
+        {
+            stop = BundledStop::capture(&lock);
+        }
         lock.extension_session()
             .map(super::session::ExtensionSession::stop_request)
     };
@@ -4629,7 +4709,21 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
     #[cfg(not(target_os = "macos"))]
     let still_running_root = false;
 
-    // Take the child process
+    #[cfg(windows)]
+    {
+        let stopped = stop
+            .ok_or(CORE_START_SUPERSEDED)?
+            .execute()
+            .map_err(|err| format!("Failed to stop kernel: {err}"))?;
+        let _cleanup = RUN_CONFIG_CLEANUP_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
+        stopped.finish(&mut core)?;
+        drop(core);
+        cleanup_run_config(app);
+    }
+    #[cfg(not(windows))]
     let child = {
         let mut lock = state
             .0
@@ -4646,14 +4740,21 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
         child
     };
 
+    #[cfg(not(windows))]
     if let Some(child_process) = child {
         terminate_child_process(child_process)?;
     }
 
     if !still_running_root {
         // The core a live TUN override could describe is gone.
-        super::tun_manager::clear_live_tun_override();
-        cleanup_run_config(app);
+        #[cfg(not(windows))]
+        {
+            super::tun_manager::clear_live_tun_override();
+            let _cleanup = RUN_CONFIG_CLEANUP_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cleanup_run_config(app);
+        }
         // The state the tray's TUN item displays changes with the stop:
         // while the core ran it answered the live state, now it answers
         // the saved preference, and the two differ exactly when an
@@ -4687,10 +4788,8 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
 // Stop and prepared-build rollback must not recreate each other's retired file.
 pub(crate) static RUN_CONFIG_CLEANUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Caller owns RUN_CONFIG_CLEANUP_LOCK, but not the foreground mutex.
 fn cleanup_run_config(app: &AppHandle) {
-    let _cleanup = RUN_CONFIG_CLEANUP_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Ok(paths) = resolve_app_paths(app) {
         let run_config_path = paths.core_dir.join("run_config.yaml");
         if run_config_path.exists() {
@@ -5008,6 +5107,84 @@ mod tests {
         }
         clear_stopped_core_state(&mut core);
         assert!(replacement_allowed(&core).is_ok());
+    }
+
+    #[cfg(unix)]
+    fn running_device(core: &mut CoreData) -> std::process::ChildStdin {
+        use zephyr_kernel::control::{Fact, RuntimeFacts};
+        let (child, input) = crate::kernel::supervisor::waiting_child();
+        if core.started_at().is_none() {
+            core.set_started_at(Some(std::time::Instant::now()));
+        }
+        core.set_process(Some(child));
+        core.set_confirmed_runtime_config(Some("tun: {enable: true}".to_owned()));
+        core.set_runtime_facts(RuntimeFacts {
+            tun_enabled: Fact::Observed(true),
+            ..RuntimeFacts::UNKNOWN
+        });
+        input
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_stop_keeps_the_device_and_handle_until_confirmed_retry() {
+        let mut core = CoreData::new();
+        let _input = running_device(&mut core);
+        let run = core.run_ref().unwrap();
+        let stop = BundledStop::capture(&core).unwrap();
+        assert!(stop
+            .terminate_with(|_| Err(std::io::ErrorKind::TimedOut.into()))
+            .is_err());
+        assert_eq!(core.run_ref(), Some(run));
+        assert!(core.process().unwrap().try_wait().unwrap().is_none());
+        assert!(replacement_allowed(&core).is_err());
+
+        let stopped = BundledStop::capture(&core).unwrap().execute().unwrap();
+        assert!(core.process().unwrap().try_wait().unwrap().is_some());
+        stopped.finish(&mut core).unwrap();
+        assert!(core.process().is_none());
+        assert!(core.run_ref().is_none());
+        assert!(replacement_allowed(&core).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn natural_exit_reaped_by_uptime_can_finish_only_while_still_idle() {
+        let mut core = CoreData::new();
+        let input = running_device(&mut core);
+        let stop = BundledStop::capture(&core).unwrap();
+        let late = BundledStop::capture(&core).unwrap();
+        drop(input);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while core.process().unwrap().try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        clear_stopped_core_state(&mut core);
+        let idle = core.instance_revision();
+        stop.execute().unwrap().finish(&mut core).unwrap();
+        assert_eq!(core.instance_revision(), idle);
+        assert!(replacement_allowed(&core).is_ok());
+        let _input = running_device(&mut core);
+        let run = core.run_ref().unwrap();
+        assert!(late.execute().unwrap().finish(&mut core).is_err());
+        assert_eq!(core.run_ref(), Some(run));
+        assert_eq!(core.runtime_facts().tun_enabled.confirmed(), Some(true));
+        assert!(core.process().unwrap().try_wait().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_revision_cannot_substitute_a_different_child_at_stop() {
+        let mut core = CoreData::new();
+        let _input = running_device(&mut core);
+        let stop = BundledStop::capture(&core).unwrap();
+        let revision = core.instance_revision();
+        let _next_input = running_device(&mut core);
+        assert_eq!(core.instance_revision(), revision);
+        assert!(stop.execute().unwrap().finish(&mut core).is_err());
+        assert!(core.process().unwrap().try_wait().unwrap().is_none());
+        assert_eq!(core.runtime_facts().tun_enabled.confirmed(), Some(true));
     }
 
     #[test]

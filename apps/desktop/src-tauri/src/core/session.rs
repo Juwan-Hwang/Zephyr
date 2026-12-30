@@ -726,6 +726,16 @@ impl<R: ForegroundRun> SessionHost<R::Binding, R> for SessionOwner<'_, R> {
                 return Err(changed());
             }
             let revision = self.revision.checked_add(1).ok_or_else(changed)?;
+            #[cfg(windows)]
+            {
+                let stop = super::core_process::BundledStop::capture(&state).ok_or_else(changed)?;
+                drop(state);
+                self.uncertain = true;
+                let stopped = stop.execute()?;
+                state = self.slot.lock().map_err(|_poison| changed())?;
+                stopped.finish(&mut state).map_err(|_| changed())?;
+            }
+            #[cfg(not(windows))]
             let child = state.take_process().ok_or_else(changed)?;
             let retired = std::mem::replace(
                 &mut *state,
@@ -737,11 +747,10 @@ impl<R: ForegroundRun> SessionHost<R::Binding, R> for SessionOwner<'_, R> {
             drop(state);
             drop(retired);
             self.revision = revision;
-            self.uncertain = true;
-            child.terminate()?;
-            #[cfg(windows)]
-            if previous.hosted() {
-                super::tun_manager::set_tun_mode(false);
+            #[cfg(not(windows))]
+            {
+                self.uncertain = true;
+                child.terminate()?;
             }
             self.uncertain = false;
             self.bundled = None;

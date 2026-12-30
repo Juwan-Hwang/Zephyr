@@ -16,17 +16,11 @@ pub(super) fn desktop(app: &AppHandle) -> Result<(), Issue> {
     if tun_manager::is_tun_toggling() || !crate::sys_proxy::ownership_absent(app) {
         return Err(Issue::Unconfirmed);
     }
+    // Windows authorizes the current device in Foreground::read, not from
+    // the UI flag. Rollback can run after the previous handle has exited.
+    #[cfg(not(windows))]
     if tun_manager::is_tun_mode() {
-        #[cfg(not(windows))]
         return Err(Issue::Unconfirmed);
-        #[cfg(windows)]
-        {
-            let state = app.state::<super::CoreState>();
-            let core = state.0.try_lock().map_err(|_lock| Issue::Busy)?;
-            if !matches!(Foreground::read(&core)?, Foreground::BundledTun) {
-                return Err(Issue::Unconfirmed);
-            }
-        }
     }
     zephyr_kernel_install::check_native_privileges().map_err(|_error| Issue::Privilege)
 }
@@ -345,6 +339,12 @@ mod tests {
             ..zephyr_kernel::control::RuntimeFacts::UNKNOWN
         });
         assert!(matches!(Foreground::read(&core), Err(Issue::Unconfirmed)));
+        crate::core_manager::core::core_process::clear_stopped_core_state(&mut core);
+        assert!(matches!(Foreground::read(&core), Ok(Foreground::Idle)));
+        core.set_started_at(Some(std::time::Instant::now()));
+        assert!(matches!(Foreground::read(&core), Ok(Foreground::Ordinary)));
+        let local = Foreground::bundled(false, Some(false)).unwrap();
+        assert!(local.permits_crossing(KernelKind::SingBox, true));
     }
 
     #[tokio::test]

@@ -487,6 +487,22 @@ impl Drop for Process {
 
 pub struct ManagedChild(Arc<Mutex<Process>>);
 
+/// A stop may block on the service pipe. Keep the published child in its
+/// slot and give the worker only the ability to stop that exact process.
+#[cfg(any(windows, test))]
+pub(crate) struct ChildStop(Arc<Mutex<Process>>);
+
+#[cfg(any(windows, test))]
+impl ChildStop {
+    pub(crate) fn owns(&self, child: &ManagedChild) -> bool {
+        Arc::ptr_eq(&self.0, &child.0)
+    }
+
+    pub(crate) fn execute(&self) -> std::io::Result<()> {
+        lock(&self.0).stop(true)
+    }
+}
+
 impl From<Child> for ManagedChild {
     fn from(child: Child) -> Self {
         #[cfg(target_os = "linux")]
@@ -1045,6 +1061,10 @@ impl ManagedChild {
     pub fn try_wait(&self) -> std::io::Result<Option<ExitStatus>> {
         lock(&self.0).try_wait()
     }
+    #[cfg(any(windows, test))]
+    pub(crate) fn stop_request(&self) -> ChildStop {
+        ChildStop(Arc::clone(&self.0))
+    }
     pub fn terminate(self) -> std::io::Result<()> {
         let result = lock(&self.0).stop(true);
         drop(self);
@@ -1478,13 +1498,16 @@ pub(crate) fn check_cache_idle(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(all(test, unix))]
+pub(crate) use tests::waiting_child;
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::process::{ChildStdin, Stdio};
 
     // Release the child by closing its input. No timing dependency on the
     // scheduler, or on the number of concurrent tests in the workspace.
-    pub(super) fn waiting_child() -> (ManagedChild, ChildStdin) {
+    pub(crate) fn waiting_child() -> (ManagedChild, ChildStdin) {
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", "read line || exit 42"])
