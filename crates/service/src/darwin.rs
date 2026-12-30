@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+mod authorize;
 mod endpoint;
 #[cfg(target_os = "macos")]
 pub use endpoint::run;

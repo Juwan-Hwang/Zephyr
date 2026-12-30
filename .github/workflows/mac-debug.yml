@@ -131,6 +131,9 @@ jobs:
       - name: Download pinned kernel and geodata
         run: python scripts/kernel_manifest.py bundle macos-latest arm64
 
+      - name: Pin the macOS TUN host
+        run: bash scripts/bundle-darwin-host.sh aarch64-apple-darwin
+
       - name: Build Zephyr (app bundle only)
         run: pnpm --filter @zephyr/desktop tauri build --target aarch64-apple-darwin --bundles app
 

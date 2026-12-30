@@ -146,6 +146,12 @@ jobs:
         run: python scripts/kernel_manifest.py bundle "$PLATFORM" "$ARCH"
         shell: bash
 
+      - name: Pin the macOS TUN host for both desktop variants
+        if: matrix.platform == 'macos-latest'
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: bash scripts/bundle-darwin-host.sh "$RUST_TARGET"
+
       - name: Create artifacts directory
         run: mkdir -p dist-artifacts
         shell: bash
@@ -231,7 +237,9 @@ jobs:
 
       - name: Remove bundled files for lite version
         run: |
-          rm -rf apps/desktop/src-tauri/bundled/*
+          for file in apps/desktop/src-tauri/bundled/*; do
+            if [[ "${file##*/}" != zephyr-service.bin ]]; then rm -rf "$file"; fi
+          done
         shell: bash
 
       - name: Build Tauri app (Lite)
