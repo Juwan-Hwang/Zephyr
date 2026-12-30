@@ -532,20 +532,11 @@ fn default_copy_env_format() -> String {
 impl Settings {
     /// Extract global preferences for runtime config injection.
     ///
-    /// Windows: a saved TUN preference applies only to an elevated process.
-    /// Without administrator rights the core cannot create the adapter, so a
-    /// normal launch after an elevated session (autostart, Start menu) would
-    /// otherwise try TUN again and fail; it starts without TUN instead, keeps
-    /// the preference, and the switch requires a separate service grant.
+    /// Windows device access is granted only by a prepared handoff. Neither
+    /// a profile nor a saved preference can authorize an ordinary launch.
     pub fn to_global_prefs(&self) -> crate::core_manager::core::core_process::GlobalPreferences {
         #[cfg(target_os = "windows")]
-        // Off, not unset, when unelevated: an unset preference would let the
-        // profile's own `tun.enable: true` through to a core that can't start it.
-        let tun_enabled = if crate::elevation::is_elevated() {
-            self.tun_enabled
-        } else {
-            Some(false)
-        };
+        let tun_enabled = Some(false);
         #[cfg(not(target_os = "windows"))]
         let tun_enabled = self.tun_enabled;
         crate::core_manager::core::core_process::GlobalPreferences {

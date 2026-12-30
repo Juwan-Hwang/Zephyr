@@ -32,42 +32,6 @@ fn rollback_input(delivery: &BundledDelivery, instance: u64) -> io::Result<(Star
 }
 
 impl Hosted {
-    pub(crate) fn bundled(
-        identity: &zephyr_kernel::BuildIdentity,
-        config: &[u8],
-        instance: NonZeroU64,
-        app: &std::path::Path,
-    ) -> io::Result<Self> {
-        if identity.kind != KernelKind::Mihomo || !identity.kind.permits_private_tun(config) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        // Only the desktop creates the private slot. Do not hold the journal
-        // writer over pipe I/O or acquire the retiring child's lease here.
-        drop(zephyr_kernel_install::recovery::Store::acquire(
-            &app.join("kernels"),
-        )?);
-        Self::reserve(Supervisor::prepare_service_managed(
-            identity, config, instance, app,
-        )?)
-    }
-
-    pub(crate) fn start_bundled(self, instance: NonZeroU64) -> io::Result<ManagedChild> {
-        let prepared = self
-            .pipe
-            .into_inner()
-            .map_err(|_lock| io::ErrorKind::Interrupted)?;
-        if prepared.request.kernel != KernelKind::Mihomo
-            || prepared.request.instance != instance
-            || prepared.request.startup != zephyr_service::protocol::Startup::Delivered
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let supervisor = Supervisor::installed()?;
-        let child = prepared.start()?;
-        supervisor.track(&child);
-        Ok(child)
-    }
-
     pub(super) fn rollback(
         delivery: &BundledDelivery,
         root: &std::path::Path,

@@ -1255,6 +1255,8 @@ async fn update_core_inner(
     let app_for_stop = app.clone();
     let stop_res = tokio::task::spawn_blocking(move || {
         let stop_state = app_for_stop.state::<CoreState>();
+        #[cfg(windows)]
+        core_manager::core::core_process::require_local_replacement(&app_for_stop, &stop_state)?;
         core_manager::stop_core_inner(&app_for_stop, &stop_state)
     })
     .await

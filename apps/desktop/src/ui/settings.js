@@ -3650,7 +3650,15 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             const configPath = currentProfile(geoSettings, 'config.yaml');
             const customArgs = geoSettings.custom_args || [];
             abortLatencyTests();
-            const coreResult = await restartCore(configPath, customArgs);
+            let coreResult;
+            try {
+                coreResult = await restartCore(configPath, customArgs);
+            } catch (err) {
+                if (!toError(err).message.startsWith('TUN_SERVICE_ACTIVE:')) throw err;
+                ring.setSuccess();
+                showNotification(t2.notifGeoUpdateDeferred, 'warning');
+                return;
+            }
             // The profile the core loaded (it may fall back to another one):
             // say so and save it, then recover it.
             await keepFallbackProfile(coreResult, configPath);

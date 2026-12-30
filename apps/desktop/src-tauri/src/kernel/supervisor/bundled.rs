@@ -1559,7 +1559,14 @@ impl Standby {
         };
         let started_at = std::time::Instant::now();
         supervisor.track(&child);
-        supervisor.register(&child, owner, Kernel::default(), None);
+        #[cfg(windows)]
+        let output = self
+            .binding
+            .elevated
+            .then(|| super::output::Capture::service(None));
+        #[cfg(not(windows))]
+        let output = None;
+        supervisor.register(&child, owner, Kernel::default(), output);
         let runtime = tokio::runtime::Handle::current();
         let capture = Capture {
             peer: child.primary_peer(owner.run),

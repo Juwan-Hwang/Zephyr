@@ -2637,39 +2637,40 @@ async fn is_prism_confirmed_and_rule_files_unchanged(
         )
 }
 
+/// Ordinary starts and the binary updater cannot transfer a service device.
+/// Check the handle even when the controller has not reported its facts yet.
 #[cfg(any(windows, test))]
-fn service_instance(current: u64, retiring: bool) -> Result<std::num::NonZeroU64, &'static str> {
-    current
-        .checked_add(1 + u64::from(retiring))
-        .and_then(std::num::NonZeroU64::new)
-        .ok_or("Kernel instance revision exhausted")
+fn replacement_allowed(core: &CoreData) -> Result<(), String> {
+    if core.extension_session().is_some() {
+        return Err("Extension kernel requires a prepared handoff".to_owned());
+    }
+    let local = match core.process() {
+        None => true,
+        Some(child) => child.is_local().ok_or(CORE_START_SUPERSEDED)?,
+    };
+    if !local || core.runtime_facts().tun_enabled.confirmed() == Some(true) {
+        return Err(
+            "TUN_SERVICE_ACTIVE: Keep the current connection. Retry after turning off TUN."
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
-#[test]
-fn service_instance_reserves_exactly_retirement_and_publication() -> Result<(), &'static str> {
-    let mut core = CoreData::new();
-    let first = service_instance(core.instance_revision(), false)?;
-    core.set_started_at(Some(std::time::Instant::now()));
-    assert_eq!(first.get(), core.instance_revision());
-    let replacement = service_instance(core.instance_revision(), true)?;
-    core.set_started_at(None);
-    assert_eq!(
-        service_instance(core.instance_revision(), false),
-        Ok(replacement)
-    );
-    core.set_started_at(Some(std::time::Instant::now()));
-    assert_eq!(replacement.get(), core.instance_revision());
-    assert!(service_instance(u64::MAX - 1, true).is_err());
-    assert!(service_instance(u64::MAX, false).is_err());
-    Ok(())
+#[cfg(windows)]
+pub(crate) fn require_local_replacement(app: &AppHandle, state: &CoreState) -> Result<(), String> {
+    startup::require_ordinary(app)?;
+    zephyr_kernel_install::check_native_privileges().map_err(|_| {
+        "Start Zephyr without administrator rights and authorize TUN separately.".to_owned()
+    })?;
+    let core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
+    replacement_allowed(&core)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct StartBasis {
     network: u64,
     instance: u64,
-    #[cfg(windows)]
-    retiring: bool,
     run: Option<crate::kernel::state::RunRef>,
     tun_patch: Option<crate::kernel::state::TunPatch>,
     live: bool,
@@ -2683,8 +2684,6 @@ impl StartBasis {
             network: crate::kernel::supervisor::network::awake_revision()
                 .ok_or(CORE_START_SUPERSEDED)?,
             instance: core.instance_revision(),
-            #[cfg(windows)]
-            retiring: core.started_at().is_some(),
             run: core.run_ref(),
             tun_patch: core.applied().and_then(|config| config.tun_patch),
             live: core.started_at().is_some() || core.process().is_some(),
@@ -3108,6 +3107,8 @@ async fn start_core_locked(
             ..CoreStartResult::published(&state)
         });
     }
+    #[cfg(windows)]
+    require_local_replacement(&app, &state)?;
     // The ordinary restart stops its own child below, once the replacement
     // executable and profile have been resolved. A privileged start keeps the
     // previous child running until the user has authorized the replacement.
@@ -3217,6 +3218,11 @@ async fn start_core_locked(
                 std::borrow::Cow::Borrowed(_) => prepared_config,
                 std::borrow::Cow::Owned(derived) => derived,
             };
+            #[cfg(windows)]
+            crate::kernel::reload::require_closed_device(
+                &serde_yaml::from_str(&config_to_write)
+                    .map_err(|_parse| "Cannot verify startup device settings")?,
+            )?;
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             if restart.as_ref().is_some_and(|expected| {
                 !expected.bind(
@@ -3268,37 +3274,6 @@ async fn start_core_locked(
                     message.to_owned()
                 })?;
             }
-            #[cfg(windows)]
-            let service = if !crate::elevation::is_process_elevated()
-                && zephyr_core::config::tun::extract_tun_enabled_from_yaml(&config_to_write)
-            {
-                if !custom.is_empty() || !active() {
-                    return Err("Privileged TUN requires a current managed launch".to_owned());
-                }
-                let launch = zephyr_kernel_install::recovery::BundledLaunch::verify(
-                    &worker_paths.core_dir,
-                    &exe,
-                    &custom,
-                    &active,
-                )
-                .map_err(|_error| "Kernel build could not be verified for privileged TUN")?;
-                // Clearing a published start advances the instance before
-                // publication advances it again. Check the actual slot at spawn.
-                let instance = service_instance(basis.instance, basis.retiring)?;
-                Some(
-                    crate::kernel::supervisor::privileged::Hosted::bundled(
-                        launch.identity(),
-                        config_to_write.as_bytes(),
-                        instance,
-                        &worker_paths.app_data_dir,
-                    )
-                    .map_err(|_io| "Windows TUN service could not authorize this configuration")?,
-                )
-            } else {
-                None
-            };
-            #[cfg(not(windows))]
-            let service: Option<()> = None;
             Ok((
                 bridge,
                 profile,
@@ -3308,7 +3283,6 @@ async fn start_core_locked(
                 speed_test_listener,
                 projected,
                 resolved_secret,
-                service,
             ))
         }
     })
@@ -3328,10 +3302,7 @@ async fn start_core_locked(
         mut speed_test_listener,
         projected,
         resolved_secret,
-        service,
     ) = checked.map_err(|_join| "Kernel check task failed")??;
-    #[cfg(not(windows))]
-    let _ = service;
     #[cfg(not(target_os = "linux"))]
     let _ = bridge;
     let active_config_name = profile
@@ -3383,20 +3354,6 @@ async fn start_core_locked(
     .map_err(|e| format!("Start guard task failed: {e}"))??;
     // Once concurrent writers have drained, reject a changed source or
     // preference before retiring either an ordinary or a privileged primary.
-    #[cfg(windows)]
-    let confirmed_service = if let Some(reservation) = service {
-        Some(
-            tokio::task::spawn_blocking(move || {
-                reservation.confirm(None)?;
-                Ok::<_, std::io::Error>(reservation)
-            })
-            .await
-            .map_err(|_join| "TUN service confirmation interrupted")?
-            .map_err(|_io| "Windows TUN service authorization expired")?,
-        )
-    } else {
-        None
-    };
     if user_stopped() || user_stopped_since(startup_stop_epoch) {
         return Err(CORE_STOPPED_BEFORE_START.to_owned());
     }
@@ -3445,11 +3402,9 @@ async fn start_core_locked(
     // In macOS TUN mode, the running mihomo is root-owned and cannot be killed by
     // ordinary child cleanup, and holds the port until restart_core_as_root runs.
     // Skipping unprivileged kill avoids a 7-second dead delay on TUN restart.
-    let tun_enabled = zephyr_core::config::tun::extract_tun_enabled_from_yaml(&config_to_write);
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = tun_enabled;
     #[cfg(target_os = "macos")]
     let tun_active = {
+        let tun_enabled = zephyr_core::config::tun::extract_tun_enabled_from_yaml(&config_to_write);
         if !tun_enabled {
             // Prefer the recorded root-core executable (survives binary
             // replacement/removal), falling back to the current managed path.
@@ -3524,6 +3479,8 @@ async fn start_core_locked(
         let app_clone = app.clone();
         tokio::task::spawn_blocking(move || {
             let state = app_clone.state::<CoreState>();
+            #[cfg(windows)]
+            require_local_replacement(&app_clone, &state)?;
             stop_core_inner(&app_clone, &state)
         })
         .await
@@ -4166,36 +4123,6 @@ async fn start_core_locked(
 
     // Capture both descriptors before launch. Only classified events reach the file.
     let mut attempted_log = None;
-    #[cfg(target_os = "windows")]
-    let spawn_result = if let Some(hosted) = confirmed_service {
-        let instance = {
-            let core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
-            service_instance(core.instance_revision(), false)?
-        };
-        let app_data_dir = paths.app_data_dir.clone();
-        tokio::task::spawn_blocking(move || {
-            hosted.start_bundled(instance).map(|child| {
-                let (file, path) = open_core_log_for_start(&app_data_dir, "service").unzip();
-                (child, path, output::Capture::service(file))
-            })
-        })
-        .await
-        .map_err(|error| format!("TUN service start task failed: {error}"))?
-        .map_err(|error| format!("Windows TUN service rejected the start: {error}"))
-    } else if tun_enabled && !crate::elevation::is_process_elevated() {
-        Err("Privileged TUN authorization is missing".to_owned())
-    } else {
-        spawn_with_cache_retry(
-            &exe_path,
-            &safe_custom_args,
-            &paths.core_dir,
-            &paths.app_data_dir,
-            &mut attempted_log,
-            pool.as_ref(),
-        )
-        .await
-    };
-    #[cfg(not(target_os = "windows"))]
     let spawn_result = spawn_with_cache_retry(
         &exe_path,
         &safe_custom_args,
@@ -5054,6 +4981,33 @@ mod tests {
         core.set_confirmed_runtime_config(Some("mode: rule".to_owned()));
         assert!(retry.input(&core).is_err());
         assert!(retry.run.bundled(&core).is_none());
+    }
+
+    #[test]
+    fn force_or_profile_replacement_preserves_the_service_run() {
+        use zephyr_kernel::control::{Fact, RuntimeFacts};
+        let mut core = CoreData::new();
+        assert!(replacement_allowed(&core).is_ok());
+        core.set_started_at(Some(std::time::Instant::now()));
+        core.set_last_port(Some(9090));
+        core.set_last_config_path(Some("live.yaml".to_owned()));
+        core.set_confirmed_runtime_config(Some("tun: {enable: true}".to_owned()));
+        let live = core.run_ref().unwrap();
+        core.set_runtime_facts(RuntimeFacts {
+            tun_enabled: Fact::Observed(true),
+            ..RuntimeFacts::UNKNOWN
+        });
+        for (force, profile) in [(true, "live.yaml"), (false, "new.yaml")] {
+            assert!(force || !runs_requested_config(core.last_config_path(), profile, false));
+            assert!(replacement_allowed(&core)
+                .unwrap_err()
+                .starts_with("TUN_SERVICE_ACTIVE:"));
+            assert_eq!(core.run_ref(), Some(live));
+            assert_eq!(core.last_port(), Some(9090));
+            assert_eq!(core.runtime_facts().tun_enabled, Fact::Observed(true));
+        }
+        clear_stopped_core_state(&mut core);
+        assert!(replacement_allowed(&core).is_ok());
     }
 
     #[test]

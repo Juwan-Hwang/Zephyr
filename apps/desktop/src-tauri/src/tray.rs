@@ -577,21 +577,14 @@ impl TrayTun {
 
 /// The saved TUN preference as far as this process can apply it.
 ///
-/// Windows: an unelevated process starts the core without TUN whatever
-/// the preference says (see `Settings::to_global_prefs`), so it reports
-/// TUN off without a confirmed service device. A saved preference alone
-/// never authorizes starting the service.
+/// Windows never reports a saved preference as a confirmed service device.
 fn applicable_tun_preference(app: &AppHandle) -> Option<bool> {
-    #[cfg(target_os = "windows")]
-    if !crate::elevation::is_elevated() {
-        return Some(false);
-    }
     let settings_state = app.state::<crate::SettingsState>();
     let guard = settings_state
         .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.tun_enabled
+    guard.to_global_prefs().tun_enabled
 }
 
 fn tray_tun_shown_enabled(app: &AppHandle) -> Option<bool> {

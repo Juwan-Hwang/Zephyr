@@ -348,6 +348,18 @@ struct Process {
 }
 
 impl Process {
+    #[cfg(any(windows, test))]
+    const fn local(&self) -> bool {
+        #[cfg(windows)]
+        {
+            matches!(self.child, ProcessHandle::Local(_))
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
     fn bundled_current(&mut self, run: RunRef) -> bool {
         !self.requested
             && self.checked.is_none()
@@ -993,16 +1005,17 @@ impl ManagedChild {
             .is_ok_and(|mut process| process.bundled_current(run))
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn is_local(&self) -> Option<bool> {
+        self.0.try_lock().ok().map(|process| process.local())
+    }
+
     /// A service launch authorizes only its sealed delivery, never a file PUT.
     #[cfg(any(windows, test))]
     pub(crate) fn local_writer(&self, run: RunRef) -> bool {
-        self.0.try_lock().is_ok_and(|mut process| {
-            #[cfg(windows)]
-            if !matches!(process.child, ProcessHandle::Local(_)) {
-                return false;
-            }
-            process.bundled_current(run)
-        })
+        self.0
+            .try_lock()
+            .is_ok_and(|mut process| process.local() && process.bundled_current(run))
     }
 
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -1591,6 +1604,7 @@ mod tests {
         let (child, _input) = waiting_child();
         let owner = ProcessOwner::primary(8);
         let peer = child.primary_peer(owner.run);
+        assert_eq!(child.is_local(), Some(true));
         assert!(!peer.current());
         assert!(!child.local_writer(owner.run));
         assert_eq!(child.primary_registered(owner.run), Some(false));
@@ -1600,6 +1614,7 @@ mod tests {
         assert_eq!(child.primary_registered(owner.run), Some(true));
         {
             let _busy = lock(&child.0);
+            assert_eq!(child.is_local(), None);
             assert_eq!(child.primary_registered(owner.run), None);
             assert!(!child.local_writer(owner.run));
         }
