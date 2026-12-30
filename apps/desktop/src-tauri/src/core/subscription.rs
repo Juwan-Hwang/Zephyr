@@ -2439,15 +2439,19 @@ pub(crate) async fn download_sub_inner(
     url: String,
     name: String,
     user_agent: Option<String>,
-    overwrite: bool,
+    #[cfg(target_os = "linux")] scheduled: Option<crate::kernel::prepared::refresh::ScheduledSave>,
 ) -> Result<DownloadSubResult, String> {
     download_sub_inner_with_budget(
         app,
         url,
         name,
-        user_agent,
-        overwrite,
-        false,
+        DownloadSubOptions {
+            user_agent,
+            overwrite: true,
+            new_allow_private_network: false,
+            #[cfg(target_os = "linux")]
+            scheduled,
+        },
         Duration::from_millis(14000),
     )
     .await
@@ -2505,13 +2509,11 @@ impl Drop for PendingSubscriptionSave {
     }
 }
 
-pub(crate) async fn download_sub_inner_with_budget(
+async fn download_sub_inner_with_budget(
     app: &AppHandle,
     url: String,
     name: String,
-    user_agent: Option<String>,
-    overwrite: bool,
-    new_allow_private_network: bool,
+    options: DownloadSubOptions,
     budget: Duration,
 ) -> Result<DownloadSubResult, String> {
     crate::kernel::prepared::native::startup::require_network(app)?;
@@ -2534,11 +2536,7 @@ pub(crate) async fn download_sub_inner_with_budget(
         app,
         url,
         name,
-        DownloadSubOptions {
-            user_agent,
-            overwrite,
-            new_allow_private_network,
-        },
+        options,
         total_deadline,
         std::sync::Arc::clone(&admission),
     );
@@ -3574,6 +3572,8 @@ struct DownloadSubOptions {
     user_agent: Option<String>,
     overwrite: bool,
     new_allow_private_network: bool,
+    #[cfg(target_os = "linux")]
+    scheduled: Option<crate::kernel::prepared::refresh::ScheduledSave>,
 }
 
 /// A single answer. All agents use the same destination checks, private
@@ -4101,6 +4101,16 @@ async fn download_sub_inner_raw(
 ) -> Result<DownloadSubResult, String> {
     let overwrite = options.overwrite;
     let new_allow_private_network = options.new_allow_private_network;
+    #[cfg(target_os = "linux")]
+    let (scheduled, plan_options) = (
+        options.scheduled,
+        DownloadSubOptions {
+            scheduled: None,
+            ..options
+        },
+    );
+    #[cfg(not(target_os = "linux"))]
+    let plan_options = options;
     let trimmed = url.trim();
     if trimmed.len() != url.len() {
         url = trimmed.to_owned();
@@ -4110,7 +4120,7 @@ async fn download_sub_inner_raw(
     let mut clean_name = profile_name(&safe_name);
     let host = app.clone();
     let (plan, allow_private_network) =
-        tokio::task::spawn_blocking(move || answers::plan(&host, &safe_name, options))
+        tokio::task::spawn_blocking(move || answers::plan(&host, &safe_name, plan_options))
             .await
             .map_err(|_error| "Cannot load subscription preferences")??;
     let answers::Subscription {
@@ -4193,6 +4203,12 @@ async fn download_sub_inner_raw(
         // Taken before the settings lock, matching every other profile writer.
         let transform_guard = crate::lock_profile_transform();
 
+        #[cfg(target_os = "linux")]
+        let revision = <sha2::Sha256 as sha2::Digest>::digest(final_content.as_bytes()).into();
+        #[cfg(target_os = "linux")]
+        let mut saving = scheduled.map(|grant| grant.prepare(&save_app, &paths.profiles_dir, &clean_name, revision))
+            .transpose().map_err(|_stale| "Scheduled profile changed before save")?;
+
         // Write new config to temp file (encrypt if setting is enabled)
         let encrypt = {
             let settings_state = save_app.state::<crate::SettingsState>();
@@ -4261,7 +4277,13 @@ async fn download_sub_inner_raw(
                 let _ = std::fs::remove_file(&temp_path);
                 return Err(error);
             }
-            let backup_path = if target_path.exists() {
+            let exists = target_path.exists();
+            #[cfg(target_os = "linux")]
+            if saving.is_some() && (!exists || stored_name != clean_name) {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err("Scheduled profile changed before replacement".to_owned());
+            }
+            let backup_path = if exists {
                 if !overwrite {
                     // Still taken after picking a free suffix: refuse to clobber it.
                     let _ = std::fs::remove_file(&temp_path);
@@ -4270,7 +4292,14 @@ async fn download_sub_inner_raw(
                     ));
                 }
                 let bp = paths.profiles_dir.join(format!(".sub-{unique_id}.bak"));
-                std::fs::rename(&target_path, &bp).map_err(|e| {
+                #[cfg(not(target_os = "linux"))]
+                let backup = std::fs::rename(&target_path, &bp);
+                #[cfg(target_os = "linux")]
+                let backup = match saving.as_mut() {
+                    Some(save) => save.backup(&paths.profiles_dir, &clean_name, &bp),
+                    None => std::fs::rename(&target_path, &bp),
+                };
+                backup.map_err(|e| {
                     let _ = std::fs::remove_file(&temp_path);
                     format!("Failed to backup existing config (update aborted): {e}")
                 })?;
@@ -4440,7 +4469,7 @@ async fn download_sub_inner_raw(
                 super::crypto::retire_metadata_backup(&paths);
                 Ok(())
             })();
-            match metadata_commit {
+            let result = match metadata_commit {
                 Ok(()) => {
                     // The swap can change the stored spelling on a
                     // case-insensitive volume (`Work.yaml` overwritten as
@@ -4468,7 +4497,13 @@ async fn download_sub_inner_raw(
                         &e,
                     ))
                 }
+            };
+            #[cfg(target_os = "linux")]
+            if let Some(save) = &mut saving {
+                // A failed sync leaves the write-ahead record valid for either outcome.
+                let _ = save.finish(&paths.profiles_dir, &clean_name);
             }
+            result
         };
 
         // The file swap and its rollback are both complete, so nothing left in this
@@ -4492,7 +4527,7 @@ async fn download_sub_inner_raw(
 
         Ok(DownloadSubResult {
             #[cfg(target_os = "linux")]
-            revision: <sha2::Sha256 as sha2::Digest>::digest(final_content.as_bytes()).into(),
+            revision,
             graft,
             message: format!("Config saved as {clean_name}"),
             name: clean_name,
@@ -4628,11 +4663,13 @@ pub async fn download_sub(
         &app,
         resolved_url,
         name.clone(),
-        user_agent,
-        overwrite.unwrap_or(false),
-        // Only a new subscription takes it from the caller; an update always
-        // reads the saved record.
-        allow_private_network.unwrap_or(false),
+        DownloadSubOptions {
+            user_agent,
+            overwrite: overwrite.unwrap_or(false),
+            new_allow_private_network: allow_private_network.unwrap_or(false),
+            #[cfg(target_os = "linux")]
+            scheduled: None,
+        },
         Duration::from_millis(25000),
     )
     .await;
@@ -4683,9 +4720,13 @@ pub async fn download_sub_batch(
             &app,
             resolved_url,
             name.clone(),
-            user_agent.clone(),
-            true,
-            false,
+            DownloadSubOptions {
+                user_agent: user_agent.clone(),
+                overwrite: true,
+                new_allow_private_network: false,
+                #[cfg(target_os = "linux")]
+                scheduled: None,
+            },
             Duration::from_millis(25000),
         )
         .await;

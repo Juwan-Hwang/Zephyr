@@ -334,13 +334,30 @@ fn reconcile(
         .ok_or(Failure::Stale)?;
     let active = || !stopping();
     let fallback = request.cold_fallback();
+    #[cfg(target_os = "linux")]
+    let pending = request
+        .image()
+        .map(|image| lease.scheduled_source(&key, image.id))
+        .transpose()
+        .map_err(|_io| Failure::Frozen)?
+        .flatten();
+    #[cfg(target_os = "linux")]
+    let mut requeue = None;
     let plan = request.prepare_cold(
         lease,
         &home,
         &key,
         #[cfg(target_os = "linux")]
         |binding| {
-            let access = || super::super::cold::access(app, binding, &active);
+            let mut access = || {
+                let Some(saved) = &pending else {
+                    return super::super::cold::access(app, binding, &active);
+                };
+                let (access, changed) =
+                    super::super::refresh::resume(app, binding, saved, &active)?;
+                requeue = changed.then(|| binding.clone());
+                Ok(access)
+            };
             let Some(expected) = &interrupted else {
                 return access();
             };
@@ -372,6 +389,10 @@ fn reconcile(
     // blocking readiness proof. Release the writer before the start guard.
     drop(writer);
     drop(lifecycle);
+    #[cfg(target_os = "linux")]
+    if let Some(binding) = requeue {
+        super::super::refresh::requeue(app, &binding);
+    }
     Ok(Status::Extension)
 }
 

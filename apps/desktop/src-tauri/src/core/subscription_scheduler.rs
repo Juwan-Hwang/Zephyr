@@ -549,12 +549,30 @@ async fn check_and_update_subscriptions(
         }
 
         #[cfg(target_os = "linux")]
-        let refresh = crate::kernel::prepared::refresh::Target::capture(app, &name).await;
+        let Ok(refresh) = crate::kernel::prepared::refresh::Target::capture(app, &name).await
+        else {
+            emit_warn!(
+                Subscription,
+                SUB_UPDATE_FAILED,
+                "Active subscription authorization changed"
+            );
+            continue;
+        };
         let before = read_profile_yaml_blocking(paths.profiles_dir.join(&name)).await;
 
         // The download owns its deadline and refuses a late save. Once the
         // transaction is admitted, observe its commit/rollback before proceeding.
-        let result = download_sub_inner(app, url, name.clone(), per_sub_ua, true).await;
+        let result = download_sub_inner(
+            app,
+            url,
+            name.clone(),
+            per_sub_ua,
+            #[cfg(target_os = "linux")]
+            refresh
+                .as_ref()
+                .map(crate::kernel::prepared::refresh::Target::save),
+        )
+        .await;
 
         match result {
             Ok(saved) => {

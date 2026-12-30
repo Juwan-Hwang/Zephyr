@@ -7,6 +7,8 @@ use crate::{
     core_manager::core::session::{ManagedAccess, Mode},
     kernel::supervisor::{idle::RefreshHandle, ProcessOwner},
 };
+use sha2::{Digest as _, Sha256};
+use std::{io, path::Path};
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -19,8 +21,129 @@ use zephyr_kernel::reload::{
     idle::{Decision, Refresh},
     ReloadCause,
 };
+use zephyr_kernel_install::recovery::{ScheduledSource, Store};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
+
+fn stamp(binding: &Binding) -> io::Result<[u8; 32]> {
+    Ok(Sha256::digest(serde_json::to_vec(binding)?).into())
+}
+
+pub(crate) struct ScheduledSave {
+    owner: ProcessOwner,
+    binding: Binding,
+    access: ManagedAccess,
+}
+
+pub(crate) struct Saving {
+    store: Store,
+    key: [u8; 32],
+    owner: zephyr_kernel::recovery::Run,
+    binding: [u8; 32],
+    original: [u8; 32],
+    previous: [u8; 32],
+    next: [u8; 32],
+}
+
+impl ScheduledSave {
+    pub(crate) fn prepare(
+        self,
+        app: &AppHandle,
+        home: &Path,
+        name: &str,
+        next: [u8; 32],
+    ) -> io::Result<Saving> {
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        if name != self.binding.profile
+            || !Target::read(app).is_some_and(|live| {
+                live.owner == self.owner
+                    && Arc::ptr_eq(&live.access.authorize, &self.access.authorize)
+            })
+        {
+            return Err(denied());
+        }
+        let (text, _) = cold::read_profile(home, name, &|| true)?;
+        (self.access.authorize)(&self.binding)?;
+        let root = super::install::root(app).map_err(|_paths| denied())?;
+        Ok(Saving {
+            store: Store::existing(&root)?.ok_or_else(denied)?,
+            key: crate::core_manager::core::crypto::kernel_snapshot_key().ok_or_else(denied)?,
+            owner: self.owner.run.durable().map_err(|_session| denied())?,
+            binding: stamp(&self.binding)?,
+            original: self.binding.source_revision,
+            previous: Sha256::digest(text.as_bytes()).into(),
+            next,
+        })
+    }
+}
+
+impl Saving {
+    pub(crate) fn backup(&mut self, home: &Path, name: &str, backup: &Path) -> io::Result<()> {
+        let bytes =
+            zephyr_kernel_install::read_provider_file(home, name, 32 * 1024 * 1024, &|| true)?;
+        let file = zephyr_kernel_install::ProviderFile::verify(
+            home,
+            name,
+            Sha256::digest(&bytes).into(),
+            &|| true,
+        )?;
+        let text = crate::core_manager::core::crypto::decode_profile(
+            String::from_utf8(bytes.clone()).map_err(io::Error::other)?,
+        )
+        .map_err(io::Error::other)?;
+        if <[u8; 32]>::from(Sha256::digest(text.as_bytes())) != self.previous {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.store.schedule_source(
+            &self.key,
+            self.owner,
+            self.binding,
+            self.original,
+            self.previous,
+            self.next,
+        )?;
+        zephyr_kernel_install::write_new_private_file(backup, &bytes)?;
+        zephyr_kernel_install::ProviderFile::confirm_batch(&[file], home)
+    }
+
+    pub(crate) fn finish(&mut self, home: &Path, name: &str) -> io::Result<()> {
+        std::fs::File::open(home)?.sync_all()?;
+        let (text, _) = cold::read_profile(home, name, &|| true)?;
+        let actual = Sha256::digest(text.as_bytes()).into();
+        self.store.schedule_source(
+            &self.key,
+            self.owner,
+            self.binding,
+            self.original,
+            actual,
+            actual,
+        )
+    }
+}
+
+pub(super) fn resume(
+    app: &AppHandle,
+    binding: &Binding,
+    pending: &ScheduledSource,
+    active: &dyn Fn() -> bool,
+) -> io::Result<(ManagedAccess, bool)> {
+    let paths = crate::core_manager::resolve_app_paths(app).map_err(io::Error::other)?;
+    let (text, _) = cold::read_profile(&paths.profiles_dir, &binding.profile, active)?;
+    let disk = Sha256::digest(text.as_bytes()).into();
+    if !pending.permits(stamp(binding)?, disk) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok((
+        cold::after_save(app, binding, disk)?,
+        disk != binding.source_revision,
+    ))
+}
+
+pub(super) fn requeue(app: &AppHandle, binding: &Binding) {
+    if let Some(target) = Target::read(app).filter(|target| target.binding == *binding) {
+        target.submit(app, ReloadCause::SubscriptionUpdate);
+    }
+}
 
 #[derive(Clone, serde::Serialize)]
 struct Notice {
@@ -121,6 +244,13 @@ pub(crate) struct Target {
 }
 
 impl Target {
+    pub(crate) fn save(&self) -> ScheduledSave {
+        ScheduledSave {
+            owner: self.owner,
+            binding: self.binding.clone(),
+            access: self.access.clone(),
+        }
+    }
     fn ruleset(&self, app: &AppHandle) -> Option<Arc<zephyr_kernel::managed::AuditedConfig>> {
         let slot = app.try_state::<CoreState>()?;
         let state = slot.0.lock().ok()?;
@@ -158,17 +288,16 @@ impl Target {
         })
     }
 
-    pub(crate) async fn capture(app: &AppHandle, name: &str) -> Option<Self> {
-        let target = Self::read(app)?;
-        if name != target.binding.profile {
-            return None;
-        }
+    pub(crate) async fn capture(app: &AppHandle, name: &str) -> io::Result<Option<Self>> {
+        let Some(target) = Self::read(app).filter(|target| target.binding.profile == name) else {
+            return Ok(None);
+        };
         tokio::task::spawn_blocking(move || {
-            (target.access.authorize)(&target.binding).ok()?;
-            Some(target)
+            (target.access.authorize)(&target.binding)?;
+            Ok(Some(target))
         })
         .await
-        .ok()?
+        .map_err(io::Error::other)?
     }
 
     pub(crate) async fn saved(

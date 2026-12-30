@@ -299,7 +299,7 @@ impl RetryRequest {
     }
 
     /// Never substitute the interrupted target for a missing fallback.
-    fn image(&self) -> Option<Snapshot> {
+    pub(crate) fn image(&self) -> Option<Snapshot> {
         match self.purpose {
             Purpose::Restart(..) => Some(self.previous),
             Purpose::Restore { .. } => self.expected.active()?.fallback,

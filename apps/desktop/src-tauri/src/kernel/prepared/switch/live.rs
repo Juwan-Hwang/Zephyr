@@ -921,7 +921,8 @@ mod bundled_cases {
         fs::write(&target, source)?;
         let replace = Mutex::new(Some(rules.clone()));
         assert!(host.manage(profile::ActivationBarrier(Box::new(move || {
-            if let Some(path) = replace.lock().unwrap().take() {
+            let replacement = replace.lock().unwrap().take();
+            if let Some(path) = replacement {
                 fs::write(path, "payload:\n  - 'other.invalid'\n")?;
             }
             Ok(())

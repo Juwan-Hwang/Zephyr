@@ -122,9 +122,12 @@ async fn download(host: &tauri::AppHandle, text: &str) -> TestResult {
         stream.write_all(response.as_bytes()).await
     };
     let update = async {
-        let result = trigger_auto_update(host.clone(), host.state::<Arc<SchedulerState>>())
-            .await
-            .map_err(io::Error::other)?;
+        let result = Box::pin(trigger_auto_update(
+            host.clone(),
+            host.state::<Arc<SchedulerState>>(),
+        ))
+        .await
+        .map_err(io::Error::other)?;
         if result != 1 {
             return Err(io::Error::other("scheduler did not save the subscription"));
         }
@@ -144,6 +147,33 @@ async fn pending(host: &tauri::AppHandle, expected: &ExpectedRun) -> io::Result<
         .ok_or_else(|| io::Error::other("missing scheduled refresh"))
 }
 
+async fn defer(host: &tauri::AppHandle, expected: &ExpectedRun, first: &RefreshStatus) {
+    let request = RefreshRequest::Defer(first.operation);
+    let held = refresh::control(host.clone(), expected, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(held.deferred);
+}
+
+async fn repeat_update(
+    host: &tauri::AppHandle,
+    kind: KernelKind,
+    expected: &ExpectedRun,
+) -> TestResult {
+    let profile = resolve_app_paths(host)?.profiles_dir.join("test.yaml");
+    let next = fs::read_to_string(profile)?.replace("[a, aa]", "[aa, a]");
+    download(host, &next).await?;
+    let first = pending(host, expected).await?;
+    assert!(!first.deferred);
+    if kind == KernelKind::Xray {
+        defer(host, expected, &first).await;
+    }
+    download(host, &next).await?;
+    assert_eq!(pending(host, expected).await?.operation, first.operation);
+    Ok(())
+}
+
 async fn scheduled(host: &tauri::AppHandle, kind: KernelKind, dir: &Path) -> TestResult {
     let (receivers, original) = start_source(host, kind).await?;
     let home = dir.join("kernels");
@@ -153,21 +183,7 @@ async fn scheduled(host: &tauri::AppHandle, kind: KernelKind, dir: &Path) -> Tes
     let state = host.state::<CoreState>();
     let current = || state.0.lock().unwrap().run_ref();
     let tunnel = source_stream(&receivers).await?;
-    let profile = resolve_app_paths(host)?.profiles_dir.join("test.yaml");
-    let next = fs::read_to_string(profile)?.replace("[a, aa]", "[aa, a]");
-    download(host, &next).await?;
-    let first = pending(host, &expected).await?;
-    assert!(!first.deferred);
-    if kind == KernelKind::Xray {
-        let request = RefreshRequest::Defer(first.operation);
-        let held = refresh::control(host.clone(), &expected, request)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(held.deferred);
-    }
-    download(host, &next).await?;
-    assert_eq!(pending(host, &expected).await?.operation, first.operation);
+    repeat_update(host, kind, &expected).await?;
     tokio::time::sleep(Duration::from_secs(6)).await;
     assert_eq!(current(), Some(original));
     let latest = pending(host, &expected).await?;
