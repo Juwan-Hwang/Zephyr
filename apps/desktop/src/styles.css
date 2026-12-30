@@ -221,9 +221,8 @@ html.is-mac .dz-picker-sub {
   padding-top: 6px;
   padding-bottom: 4px;
 }
-html.is-mac .dz-switch-node-btn {
-  padding-top: 4px;
-  padding-bottom: 2px;
+html.is-mac .dz-head-chip {
+  padding-top: 2px;
 }
 html.is-mac .home-current {
   padding-top: 7px;
@@ -1726,6 +1725,7 @@ button:focus-visible:not(:disabled, [disabled]),
   .btn[aria-busy="true"]::after,
   .animate-spin,
   .dz-lat-num.is-pending::before,
+  .dz-test-btn[aria-busy="true"] svg,
   .nd-pop[aria-busy="true"] .nd-head .nd-icon-btn svg,
   .dz-picker-sub[aria-busy="true"]::after,
   .node-retest-btn.is-spinning svg {
@@ -1740,6 +1740,7 @@ button:focus-visible:not(:disabled, [disabled]),
   .btn[aria-busy="true"]::after,
   .animate-spin,
   .dz-lat-num.is-pending::before,
+  .dz-test-btn[aria-busy="true"] svg,
   .nd-pop[aria-busy="true"] .nd-head .nd-icon-btn svg,
   .node-retest-btn.is-spinning svg,
   .dz-picker-sub[aria-busy="true"]::after,
@@ -2061,7 +2062,19 @@ html.dark #fullscreen-editor-output {
 .dz-grid-main { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr); gap: 16px; flex-shrink: 0; min-width: 0; }
 .dz-grid-main > .glass-card { min-width: 0; overflow: hidden; }
 .dz-card-pad { padding: 20px; }
-.dz-card-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.dz-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 24px; margin-bottom: 12px; }
+/* Every card head has the same height (its control's), so titles in a row line up. */
+.dz-card-head > .dz-card-title { min-width: 0; }
+/* The one control a card head carries: sort, switch node, all logs. */
+.dz-head-chip {
+  display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; height: 24px; padding: 0 10px;
+  border-radius: var(--zephyr-radius-full); border: 1px solid var(--zephyr-border-subtle); background: var(--zephyr-bg-muted);
+  color: var(--zephyr-text-secondary); font-size: 11px; font-weight: 600; line-height: 1; white-space: nowrap; cursor: pointer;
+  transition: color var(--motion-base) var(--motion-ease-out), background-color var(--motion-base) var(--motion-ease-out), border-color var(--motion-base) var(--motion-ease-out);
+}
+.dz-head-chip:hover, .dz-head-chip.open { color: var(--color-accent); border-color: color-mix(in srgb, var(--color-accent) 25%, transparent); background: color-mix(in srgb, var(--color-accent) 10%, transparent); }
+.dz-head-chip:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
+.dz-head-chip svg { width: 10px; height: 10px; flex: none; }
 .dz-card-title { display: flex; align-items: center; gap: 8px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: var(--zephyr-text-muted); }
 .dz-card-title .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--color-accent); animation: dz-pulse 2s ease-in-out infinite; }
 .dz-legend { display: flex; align-items: center; gap: 14px; }
@@ -2085,24 +2098,41 @@ html.dark #fullscreen-editor-output {
 .dz-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 
 /* Current node card */
-.dz-node-name-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.dz-node-name { font-size: 15px; font-weight: 600; color: var(--zephyr-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.dz-node-latency { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
-.dz-latency-num { font-size: 28px; font-weight: 200; color: var(--zephyr-text-primary); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
-.dz-latency-num small { font-size: 11px; color: var(--zephyr-text-muted); font-weight: 600; margin-inline-start: 2px; }
+/* Current node card: who (name, protocol, exit address), how fast (the
+   reading and its test), then what else (unlock check, faster nodes). The
+   faster nodes sit on the card's floor, so a taller card opens the gap above
+   them instead of leaving a blank band under everything. */
+.dz-node-card { display: flex; flex-direction: column; }
+.dz-node-name-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; min-height: 22px; }
+.dz-node-name { min-width: 0; font-size: 16px; line-height: 22px; font-weight: 600; letter-spacing: -0.01em; color: var(--zephyr-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dz-node-type { flex: none; }
+.dz-node-latency { display: flex; align-items: center; gap: 10px; min-height: 34px; margin-top: 12px; }
+.dz-latency-num { display: inline-flex; align-items: baseline; font-size: 32px; line-height: 34px; font-weight: 300; color: var(--zephyr-text-primary); font-variant-numeric: tabular-nums; letter-spacing: -0.03em; }
+.dz-latency-num small { font-size: 12px; line-height: 1; color: var(--zephyr-text-muted); font-weight: 500; letter-spacing: 0; margin-inline-start: 3px; }
+.dz-node-latency > .latency-badge { padding: 0 8px; height: 20px; display: inline-flex; align-items: center; border-radius: var(--zephyr-radius-full); font-size: 11px; line-height: 1; font-weight: 600; letter-spacing: .02em; }
+.dz-node-latency > .latency-badge[hidden] { display: none; }
 /* Latency read-out states (see renderLatency): no dash while a first measurement runs */
 [data-lat-state]:not([data-lat-state="value"]) .dz-lat-unit { display: none; }
 .latency-badge[hidden] { display: none; }
 .dz-lat-num.is-pending::before { content: ''; display: inline-block; width: .5em; height: .5em; border: 2px solid currentColor; border-inline-end-color: transparent; border-radius: 50%; opacity: .35; vertical-align: middle; animation: spin var(--spin-duration) linear infinite; }
 .dz-lat-num.is-text { font-size: 15px; font-weight: 600; letter-spacing: 0; color: var(--zephyr-color-danger); }
 .dz-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
-.dz-test-btn { margin-inline-start: auto; padding: 5px 12px; }
+/* Latency test: a round icon button; its label stays for screen readers. */
+.dz-test-btn {
+  margin-inline-start: auto; flex: none; display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0;
+  border-radius: 50%; border: 1px solid var(--zephyr-border-subtle); background: var(--zephyr-bg-muted); color: var(--zephyr-text-secondary); cursor: pointer;
+  transition: color var(--motion-base) var(--motion-ease-out), background-color var(--motion-base) var(--motion-ease-out), border-color var(--motion-base) var(--motion-ease-out);
+}
+.dz-test-btn:hover:not(:disabled), .dz-test-btn[aria-busy="true"] { color: var(--color-accent); border-color: color-mix(in srgb, var(--color-accent) 25%, transparent); background: color-mix(in srgb, var(--color-accent) 10%, transparent); }
+.dz-test-btn:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
+.dz-test-btn:disabled { cursor: default; }
+.dz-test-btn svg { width: 14px; height: 14px; }
+.dz-test-btn[aria-busy="true"] svg { animation: spin var(--spin-duration) linear infinite; }
+.dz-test-btn > span { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 
 /* Node card */
 .dz-node-wrap { position: relative; }
-.dz-switch-node-btn { display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: var(--zephyr-radius-full); border: 1px solid var(--zephyr-border-subtle); background: var(--zephyr-bg-muted); color: var(--zephyr-text-secondary); font-size: 11px; font-weight: 600; cursor: pointer; transition: color var(--motion-base) var(--motion-ease-out), background-color var(--motion-base) var(--motion-ease-out), border-color var(--motion-base) var(--motion-ease-out), box-shadow var(--motion-base) var(--motion-ease-out); white-space: nowrap; }
-.dz-switch-node-btn:hover, .dz-switch-node-btn.open { color: var(--color-accent); border-color: color-mix(in srgb, var(--color-accent) 25%, transparent); background: color-mix(in srgb, var(--color-accent) 10%, transparent); }
-.dz-switch-node-btn svg { width: 10px; height: 10px; transition: transform var(--motion-base) var(--motion-ease-out); }
+.dz-switch-node-btn svg { transition: transform var(--motion-base) var(--motion-ease-out); }
 .dz-switch-node-btn.open svg { transform: rotate(180deg); }
 
 /* Node picker panel */
@@ -2132,9 +2162,6 @@ html:not(.dark) .dz-node-picker { background: rgba(255,255,255,.97); }
 .dz-picker-sub-count { opacity: .55; font-weight: 500; margin-inline-start: 2px; }
 
 /* Connection sort button */
-.dz-sort-btn { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--zephyr-text-tertiary); font-weight: 600; background: none; border: none; cursor: pointer; padding: 3px 8px; border-radius: 6px; transition: color var(--motion-base) var(--motion-ease-out), background-color var(--motion-base) var(--motion-ease-out), border-color var(--motion-base) var(--motion-ease-out), box-shadow var(--motion-base) var(--motion-ease-out); white-space: nowrap; }
-.dz-sort-btn:hover { color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 8%, transparent); }
-.dz-sort-btn svg { width: 10px; height: 10px; }
 
 /* Connection chain colors */
 .dz-chain-direct { color: var(--zephyr-color-success); }
@@ -2146,7 +2173,7 @@ html:not(.dark) .dz-node-picker { background: rgba(255,255,255,.97); }
 @media (prefers-reduced-motion: reduce) {
     .dz-live-dot, .dz-card-title .dot, .dz-progress-fill::after { animation: none !important; }
     .dz-node-picker { animation: none; }
-    .dz-kpi, .dz-quick-row, .dz-switch-node-btn, .dz-picker-sub, .dz-mode-slider { transition: none !important; }
+    .dz-kpi, .dz-quick-row, .dz-head-chip, .dz-test-btn, .dz-alt, .dz-picker-sub, .dz-mode-slider { transition: none !important; }
 }
 
 /* Quick controls card */
@@ -2187,7 +2214,7 @@ html:not(.dark) #mode-slider { background: #fff; }
 .dz-sub-used { display: flex; align-items: baseline; gap: 6px; margin-top: 2px; }
 .dz-sub-used b { font-size: 26px; font-weight: 200; color: var(--zephyr-text-primary); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
 .dz-sub-used span { font-size: 11px; color: var(--zephyr-text-muted); font-weight: 500; font-variant-numeric: tabular-nums; }
-.dz-progress { height: 6px; border-radius: 3px; background: var(--zephyr-bg-muted); overflow: hidden; margin-top: 14px; }
+.dz-progress { flex-shrink: 0; height: 6px; border-radius: 3px; background: var(--zephyr-bg-muted); overflow: hidden; margin-top: 14px; }
 .dz-progress-fill { height: 100%; width: 0%; border-radius: 3px; background: linear-gradient(90deg, var(--color-accent), color-mix(in srgb, var(--color-accent) 65%, white)); position: relative; overflow: hidden; }
 .dz-progress-fill::after { content: ''; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--color-accent) 35%, transparent), transparent); animation: dz-shimmer 2.6s ease-in-out infinite; }
 @keyframes dz-shimmer { 0% { transform: translateX(calc(var(--rtl-sign, 1) * -100%)); } 60%,100% { transform: translateX(calc(var(--rtl-sign, 1) * 100%)); } }
@@ -2260,9 +2287,9 @@ html:not(.dark) #mode-slider { background: #fff; }
 }
 
 /* CJK floor for console labels that can carry Chinese/Japanese/Korean text */
-:lang(zh) :is(.dz-kpi-label, .dz-kpi-foot, .dz-card-title, .dz-legend-item, .dz-chart-meta span, .dz-switch-node-btn, .dz-sort-btn, .dz-mode-seg button, .dz-conn-chain, .dz-header .dz-sub, .dz-sub-row, .dz-mini-btn, .dz-sub-used span),
-:lang(ja) :is(.dz-kpi-label, .dz-kpi-foot, .dz-card-title, .dz-legend-item, .dz-chart-meta span, .dz-switch-node-btn, .dz-sort-btn, .dz-mode-seg button, .dz-conn-chain, .dz-header .dz-sub, .dz-sub-row, .dz-mini-btn, .dz-sub-used span),
-:lang(ko) :is(.dz-kpi-label, .dz-kpi-foot, .dz-card-title, .dz-legend-item, .dz-chart-meta span, .dz-switch-node-btn, .dz-sort-btn, .dz-mode-seg button, .dz-conn-chain, .dz-header .dz-sub, .dz-sub-row, .dz-mini-btn, .dz-sub-used span) {
+:lang(zh) :is(.dz-kpi-label, .dz-kpi-foot, .dz-card-title, .dz-legend-item, .dz-chart-meta span, .dz-head-chip, .dz-mode-seg button, .dz-conn-chain, .dz-header .dz-sub, .dz-sub-row, .dz-mini-btn, .dz-sub-used span, .dz-node-alts > p),
+:lang(ja) :is(.dz-kpi-label, .dz-kpi-foot, .dz-card-title, .dz-legend-item, .dz-chart-meta span, .dz-head-chip, .dz-mode-seg button, .dz-conn-chain, .dz-header .dz-sub, .dz-sub-row, .dz-mini-btn, .dz-sub-used span, .dz-node-alts > p),
+:lang(ko) :is(.dz-kpi-label, .dz-kpi-foot, .dz-card-title, .dz-legend-item, .dz-chart-meta span, .dz-head-chip, .dz-mode-seg button, .dz-conn-chain, .dz-header .dz-sub, .dz-sub-row, .dz-mini-btn, .dz-sub-used span, .dz-node-alts > p) {
   font-size: 12px;
   letter-spacing: normal;
 }
@@ -2293,15 +2320,36 @@ html:not(.dark) #mode-slider { background: #fff; }
 .dz-kpi-link .dz-kpi-label { display: inline-flex; align-items: center; gap: 4px; }
 .dz-kpi-arrow { width: 14px; height: 14px; color: var(--text-tertiary); flex: 0 0 14px; }
 [dir="rtl"] .dz-kpi-arrow { transform: scaleX(-1); }
-.dz-node-ip { margin-top: 4px; }
+.dz-node-ip { margin-top: 2px; }
 .dz-node-ip[hidden] { display: none; }
-.dz-node-alts { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--zephyr-border-subtle); }
+/* Faster nodes: a hairline, a caption, then a grid of tiles (two across in
+   the side column, more when the card is wide). margin-top: auto keeps them on
+   the card's floor; the hairline is drawn inside so 10px always stay above it. */
+.dz-node-alts { margin-top: auto; padding-top: 10px; flex: none; }
+.dz-node-alts::before { content: ''; display: block; height: 1px; margin-bottom: 8px; background: var(--zephyr-border-subtle); }
 .dz-node-alts[hidden] { display: none; }
-.dz-node-alts > p { font-size: 12px; font-weight: 500; color: var(--text-secondary); margin: 0 0 6px; }
-.dz-alt { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; margin-inline: -8px; width: calc(100% + 16px); border-radius: 10px; text-align: start; }
+.dz-node-alts > p { font-size: 11px; line-height: 16px; font-weight: 600; letter-spacing: .02em; color: var(--zephyr-text-tertiary); margin: 0 0 6px; }
+/* Too little room for everything: the caption goes first (the tiles say what they are). */
+.dz-node-alts.is-tight > p { display: none; }
+#dz-node-alts-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(116px, 1fr)); gap: 4px 6px; }
+/* 116px: under that a tile holds too little of a name to tell nodes apart, so a
+   narrow card lists fewer nodes, one across, with their names whole. */
+.dz-alt {
+  display: flex; align-items: center; gap: 5px; min-width: 0; height: 28px; padding: 0 7px; border-radius: 8px; text-align: start; cursor: pointer;
+  background: color-mix(in srgb, var(--zephyr-text-primary) 4%, transparent); border: 1px solid transparent;
+  transition: background-color var(--motion-base) var(--motion-ease-out), border-color var(--motion-base) var(--motion-ease-out);
+}
 .dz-alt[hidden] { display: none; }
-.dz-alt:hover { background: var(--zephyr-bg-muted); }
+.dz-alt:hover { background: color-mix(in srgb, var(--color-accent) 10%, transparent); border-color: color-mix(in srgb, var(--color-accent) 22%, transparent); }
 .dz-alt:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: -2px; }
+.dz-alt .home-alt-name { font-size: 12px; font-weight: 500; }
+.dz-alt .home-alt-ms { font-size: 11px; font-weight: 600; letter-spacing: -0.01em; }
+.dz-alt .home-alt-ms small { margin-inline-start: 1px; font-size: 9px; font-weight: 500; color: var(--zephyr-text-tertiary); }
+.dz-alt .home-alt-ms[data-q="fast"] { color: var(--zephyr-color-success); }
+.dz-alt .home-alt-ms[data-q="medium"] { color: var(--zephyr-color-warning); }
+.dz-alt .home-alt-ms[data-q="slow"] { color: var(--zephyr-color-danger); }
+html:not(.dark) .dz-alt .home-alt-ms[data-q="fast"] { color: color-mix(in srgb, var(--zephyr-color-success) 62%, #000); }
+html:not(.dark) .dz-alt .home-alt-ms[data-q="medium"] { color: color-mix(in srgb, var(--zephyr-color-warning) 62%, #000); }
 .dz-profile { margin-bottom: 8px; align-self: flex-start; }
 .dz-profile .proxy-sort-menu { top: auto; bottom: calc(100% + 6px); }
 @media (min-width: 1081px) {
@@ -4142,9 +4190,16 @@ html.dark [data-outcome="denied"] { --ink: #f87171; }
    button (2px over each edge) and tall descenders stay whole; this row starts
    4px below so that button's hover fill never meets it. */
 .dz-node-ip.home-node-sub { overflow-x: clip; overflow-y: visible; }
-.dz-node-unlock { position: relative; margin-top: 4px; margin-inline: -6px; display: flex; align-items: center; gap: 2px; min-width: 0; }
+.dz-node-unlock { position: relative; margin-top: 8px; margin-inline: -6px; display: flex; align-items: center; gap: 2px; min-width: 0; }
 .dz-node-unlock[hidden] { display: none; }
-.dz-node-unlock:not([hidden]) ~ .dz-node-latency { margin-top: 10px; }
+/* Short of room, the service count gives way before the row's own label;
+   in a narrow card it is left out rather than cut to a lone dot. */
+.dz-node-unlock { container: dz-unlock / inline-size; }
+.dz-node-unlock .ul-entry-text b { flex: 0 1 auto; }
+.dz-node-unlock .ul-entry-text small { flex: 0 100 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@container dz-unlock (max-width: 299px) {
+  .ul-entry-text small { display: none; }
+}
 .ul-entry-main {
   position: relative; flex: 1; min-width: 0; height: 26px; display: flex; align-items: center; gap: 6px; padding: 0 6px;
   border-radius: 8px; background: transparent; color: var(--text-secondary); font-size: 12px; line-height: 16px; text-align: start; cursor: pointer;

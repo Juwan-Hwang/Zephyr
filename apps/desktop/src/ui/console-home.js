@@ -1383,8 +1383,8 @@ function paintNodeIdentity(nodeName, leafName, node) {
 /** @type {[string, Record<string, any>, Record<string, {server?: string, port?: number|string}>] | null} */
 let _lastNodeArgs = null;
 
-/** Most lower-latency nodes the node card lists; ones that do not fit are hidden. */
-const CONSOLE_ALTS = 3;
+/** Most lower-latency nodes the node card lists (a 2 × 2 grid); ones that do not fit are hidden. */
+const CONSOLE_ALTS = 4;
 
 /**
  * List the selected group's fastest other nodes under the node card.
@@ -1432,7 +1432,12 @@ function renderNodeAlts(proxies, leaf) {
         n.textContent = label;
         const ms = document.createElement('span');
         ms.className = 'home-alt-ms';
-        ms.textContent = `${alt.delay} ms`;
+        // The same bands as the card's own latency badge.
+        ms.dataset.q = latBadge(alt.delay)[0].replace('latency-badge--', '');
+        // The unit is set smaller so the tile's room goes to the node's name.
+        const unit = document.createElement('small');
+        unit.textContent = 'ms';
+        ms.append(String(alt.delay), unit);
         btn.append(n, ms);
         list.append(btn);
         if (focusedNode !== null && alt.name === focusedNode) btn.focus({ preventScroll: true });
@@ -1441,26 +1446,32 @@ function renderNodeAlts(proxies, leaf) {
     if (focusedNode !== null && !alts.some((alt) => alt.name === focusedNode)) $('dz-node-picker-btn')?.focus({ preventScroll: true });
 }
 
-/** Hide trailing lower-latency rows that would overflow the node card (never half a row). */
+/**
+ * Fit the lower-latency choices into the node card. Only wide windows give the
+ * card a fixed height; there, when everything does not fit, the heading folds
+ * away first, then trailing choices go one at a time (a grid line only frees
+ * space once it is empty), and with none left the block hides.
+ */
 function fitNodeAlts() {
     const wrapper = $('dz-node-alts');
     const card = wrapper?.closest('.glass-card');
     const rows = /** @type {HTMLElement[]} */ (Array.from(document.querySelectorAll('#dz-node-alts-list .dz-alt')));
-    if (wrapper) wrapper.hidden = rows.length === 0;
+    if (!wrapper) return;
+    wrapper.hidden = rows.length === 0;
+    wrapper.classList.remove('is-tight');
     rows.forEach((r) => { r.hidden = false; });
-    if (!card || !document.documentElement.classList.contains('dz-wide')) return;
-    let overflow = card.scrollHeight - card.clientHeight - 1;
-    const bottoms = rows.map((r) => r.offsetTop + r.offsetHeight);
-    let firstHidden = rows.length;
-    for (let i = rows.length - 1; i >= 0 && overflow > 0; i--) {
-        overflow -= i > 0 ? bottoms[i] - bottoms[i - 1] : rows[i].offsetHeight;
-        firstHidden = i;
+    if (!card || rows.length === 0 || !document.documentElement.classList.contains('dz-wide')) return;
+    const overflows = () => card.scrollHeight - card.clientHeight > 1;
+    if (!overflows()) return;
+    // Noted before any tile hides: a hidden tile drops its focus to the page.
+    const focused = rows.find((row) => row.contains(document.activeElement));
+    wrapper.classList.add('is-tight');
+    let shown = rows.length;
+    while (shown > 0 && overflows()) rows[--shown].hidden = true;
+    if (focused?.hidden) {
+        (shown > 0 ? rows[shown - 1] : $('dz-node-picker-btn'))?.focus({ preventScroll: true });
     }
-    if (rows.slice(firstHidden).some((row) => row.contains(document.activeElement))) {
-        (firstHidden > 0 ? rows[firstHidden - 1] : $('dz-node-picker-btn'))?.focus({ preventScroll: true });
-    }
-    rows.forEach((r, i) => { r.hidden = i >= firstHidden; });
-    if (wrapper) wrapper.hidden = firstHidden === 0;
+    wrapper.hidden = shown === 0;
 }
 
 /** Bumped by every renderNodeIp: an older lookup must not draw over a newer one. */
@@ -1682,6 +1693,12 @@ function placeSubCard() {
     const nodeCard = $('dz-node-alts')?.closest('.glass-card');
     const ro = nodeCard && typeof ResizeObserver === 'function' ? new ResizeObserver(() => requestAnimationFrame(fitNodeAlts)) : null;
     if (ro && nodeCard) ro.observe(nodeCard);
+    // The card keeps its size when a line inside it shows or hides (the exit
+    // address, the unlock check's entry): those lines are watched themselves.
+    for (const id of ['dz-node-ip', 'dz-node-unlock']) {
+        const line = $(id);
+        if (ro && line) ro.observe(line);
+    }
     return () => {
         window.removeEventListener('resize', place);
         scaleObserver.disconnect();
@@ -2489,30 +2506,28 @@ const TEMPLATE = `
 
         <div class="dz-side">
             <div class="dz-node-wrap">
-                <div class="glass-card dz-card-pad">
-                    <div class="dz-card-head" style="margin-bottom:10px;">
+                <div class="glass-card dz-card-pad dz-node-card">
+                    <div class="dz-card-head">
                         <div class="dz-card-title"><span class="dot"></span><span data-i18n="consoleCurrentNode">Current Node</span></div>
-                        <div style="display:flex;align-items:center;gap:8px;">
-                            <span class="type-badge" id="dz-node-type">—</span>
-                            <button class="dz-switch-node-btn" id="dz-node-picker-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="dz-picker-list">
-                                <span data-i18n="consoleSwitch">Switch</span>
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-                            </button>
-                        </div>
+                        <button class="dz-switch-node-btn dz-head-chip" id="dz-node-picker-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="dz-picker-list">
+                            <span data-i18n="consoleSwitch">Switch</span>
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                        </button>
                     </div>
                     <div class="dz-node-name-row">
                         <span class="dz-node-name" id="dz-node-name">—</span>
+                        <span class="type-badge dz-node-type" id="dz-node-type">—</span>
                     </div>
                     <div class="dz-node-ip home-node-sub" id="dz-node-ip" hidden></div>
-                    <div class="dz-node-unlock" id="dz-node-unlock" hidden></div>
                     <div class="dz-node-latency">
                         <span class="dz-latency-num" data-lat-state="pending"><span id="dz-node-lat" class="dz-lat-num is-pending"></span><small class="dz-lat-unit">ms</small></span>
                         <span class="latency-badge" id="dz-node-lat-badge" hidden></span>
-                        <button class="btn-ghost dz-test-btn" id="dz-test-btn" style="font-size:11px;">
-                            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="width:12px;height:12px;"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+                        <button class="dz-test-btn" id="dz-test-btn" data-i18n-title="consoleTestLatency" title="Test">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
                             <span data-i18n="consoleTestLatency">Test</span>
                         </button>
                     </div>
+                    <div class="dz-node-unlock" id="dz-node-unlock" hidden></div>
                     <div class="dz-node-alts" id="dz-node-alts" role="group" aria-labelledby="dz-node-alts-label" hidden>
                         <p id="dz-node-alts-label" data-i18n="homeLowerLatency">Lower latency</p>
                         <div id="dz-node-alts-list"></div>
@@ -2532,7 +2547,7 @@ const TEMPLATE = `
         <div class="glass-card dz-card-pad" style="display:flex;flex-direction:column;min-height:0;">
             <div class="dz-card-head">
                 <div class="dz-card-title"><span class="dot"></span><span data-i18n="consoleActiveConn">Active Connections</span></div>
-                <button class="dz-sort-btn" id="dz-sort-btn">
+                <button class="dz-sort-btn dz-head-chip" id="dz-sort-btn">
                     <span id="dz-sort-label" data-i18n="consoleSortBySpeed">Sort by Speed</span>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m7 15 5 5 5-5M7 9l5-5 5 5"/></svg>
                 </button>
@@ -2565,7 +2580,7 @@ const TEMPLATE = `
         <div class="glass-card dz-card-pad" style="display:flex;flex-direction:column;min-height:0;">
             <div class="dz-card-head">
                 <div class="dz-card-title"><span class="dot"></span><span data-i18n="consoleRecentEvents">Recent Events</span></div>
-                <button class="dz-mini-btn" id="dz-all-logs-btn" style="flex:0 0 auto;padding:4px 10px;" data-i18n="consoleAllLogs">All Logs</button>
+                <button class="dz-head-chip" id="dz-all-logs-btn" data-i18n="consoleAllLogs">All Logs</button>
             </div>
             <div class="dz-log-list custom-scrollbar" id="dz-log-list"></div>
         </div>
