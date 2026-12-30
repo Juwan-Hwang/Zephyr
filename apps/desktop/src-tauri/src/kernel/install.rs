@@ -237,6 +237,18 @@ impl Installations {
         root: &std::path::Path,
         probed: ProbedBuild,
     ) -> Result<ProbeEvidence, Failure> {
+        // Publishing owns this worker until completion. Persist update pins
+        // off the state lock and before reporting the build as installed.
+        let identity = probed.build.identity();
+        let pin = pinned_plan(worker.kind).map_err(|_plan| Failure::Store)?;
+        if identity.archive_sha256 != pin.expected_sha256.as_str() {
+            let key =
+                crate::core_manager::core::crypto::kernel_snapshot_key().ok_or(Failure::Store)?;
+            probed
+                .build
+                .remember_update(&key)
+                .map_err(|_io| Failure::Store)?;
+        }
         let mut state = self.0.lock().map_err(|_poison| Failure::Store)?;
         if !state.jobs.active(worker)
             || state.jobs.progress(worker.kind) != Some(&Progress::Publishing)

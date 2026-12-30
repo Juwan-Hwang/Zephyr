@@ -1,8 +1,8 @@
 //! Local inventory has no execution authority. Only the installer can derive
 //! member hashes from an archive matched against official metadata.
-use super::{Installations, State};
+use super::{BuildReceipt, Installations, State, UpdateInstall};
 use serde::Serialize;
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 use zephyr_kernel::KernelKind;
 use zephyr_kernel_install::{recover_updates, UpdateSlot};
 
@@ -53,14 +53,63 @@ impl Installations {
         };
         scan.get_or_try_init(|| async {
             let root = directory.to_path_buf();
-            tokio::task::spawn_blocking(move || recover_updates(&root, kind))
-                .await
-                .map_err(|_join| "KERNEL_STORE_UNAVAILABLE")?
-                .map_err(|_error| "KERNEL_STORE_UNAVAILABLE")
+            let (slots, receipts) = tokio::task::spawn_blocking(move || {
+                let slots = recover_updates(&root, kind)?;
+                let receipts = restore(&root, kind, &slots);
+                Ok::<_, std::io::Error>((slots, receipts))
+            })
+            .await
+            .map_err(|_join| "KERNEL_STORE_UNAVAILABLE")?
+            .map_err(|_error| "KERNEL_STORE_UNAVAILABLE")?;
+            let mut state = self.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
+            if state
+                .inventory
+                .get(&kind)
+                .is_some_and(|cell| Arc::ptr_eq(cell, &scan))
+            {
+                for (tag, receipt) in receipts {
+                    state
+                        .updates
+                        .entry(kind)
+                        .or_default()
+                        .entry(tag)
+                        .or_insert(UpdateInstall {
+                            receipt,
+                            // Only inspect_extension's full file check can establish presence.
+                            last_present: false,
+                        });
+                }
+            }
+            drop(state);
+            Ok::<_, &'static str>(slots)
         })
         .await?;
         Ok(())
     }
+}
+
+fn restore(root: &Path, kind: KernelKind, slots: &[UpdateSlot]) -> BTreeMap<String, BuildReceipt> {
+    let mut restored = BTreeMap::new();
+    if !root.join(".receipts").is_dir() || !slots.iter().any(|slot| !slot.retired()) {
+        return restored;
+    }
+    let Some(key) = crate::core_manager::core::crypto::kernel_snapshot_key() else {
+        return restored;
+    };
+    // The inventory is ordered by tag. A republished tag cannot name an
+    // unambiguous update, even if both archives once verified successfully.
+    for group in slots.chunk_by(|a, b| a.tag() == b.tag()) {
+        let mut active = group.iter().filter(|slot| !slot.retired());
+        let (Some(slot), None) = (active.next(), active.next()) else {
+            continue;
+        };
+        if let Ok(receipt) =
+            BuildReceipt::restore_update(root, &key, kind, slot.tag(), slot.archive_sha256())
+        {
+            restored.insert(slot.tag().to_owned(), receipt);
+        }
+    }
+    restored
 }
 
 /// Re-scan after taking the removal slot. Never turn an IPC string into a
