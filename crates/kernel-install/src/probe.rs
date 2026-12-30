@@ -349,6 +349,11 @@ pub(crate) fn isolated_check(
     active: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     command.stderr(config);
+    check_status(command, active)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn check_status(command: &mut Command, active: &dyn Fn() -> bool) -> io::Result<()> {
     if !collect_output(command, PROBE_TIMEOUT, active)?
         .status
         .success()

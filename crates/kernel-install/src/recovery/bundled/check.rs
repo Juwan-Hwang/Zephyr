@@ -1,6 +1,5 @@
-//! Linux rollback checks use the pinned static executable, an empty root
-//! and a private network namespace. No mutable state from the live home is
-//! mounted. Never retry without isolation when user namespaces are disabled.
+//! Check both rollback documents without network or access to live home state.
+//! Never retry outside the platform sandbox.
 #[cfg(target_os = "linux")]
 use super::anonymous::Startup;
 #[cfg(not(target_os = "linux"))]
@@ -39,7 +38,12 @@ pub struct BundledCheck {
     copies: BTreeMap<String, Vec<u8>>,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod darwin;
+#[cfg(target_os = "macos")]
+use darwin::isolated;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn isolated(
     _launch: &BundledLaunch,
     _work: &Path,
@@ -48,6 +52,19 @@ fn isolated(
 ) -> io::Result<()> {
     // A private staging directory alone cannot deny network access.
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_args(launch: &BundledLaunch, config: &str) -> io::Result<Vec<std::ffi::OsString>> {
+    let mut spec = Kernel::default()
+        .launch(launch.paths(), LaunchMode::Check, &[])
+        .map_err(|_args| invalid())?;
+    let last = spec.args.last_mut().ok_or_else(invalid)?;
+    if last != super::name(&launch.paths().rendered)? {
+        return Err(invalid());
+    }
+    *last = config.into();
+    Ok(spec.args)
 }
 
 #[cfg(target_os = "linux")]
@@ -64,14 +81,6 @@ fn isolated(
     if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o6022 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let mut spec = Kernel::default()
-        .launch(launch.paths(), LaunchMode::Check, &[])
-        .map_err(|_args| invalid())?;
-    let last = spec.args.last_mut().ok_or_else(invalid)?;
-    if last != super::name(&launch.paths().rendered)? {
-        return Err(invalid());
-    }
-    *last = CONFIG.into();
     let config = Startup::new(bytes)?.reader()?;
     // Bind the checked handle via the inherited descriptor. Keep all
     // profile text, dependency names and credentials off the command line.
@@ -107,7 +116,7 @@ fn isolated(
             "--",
             "/kernel",
         ])
-        .args(spec.args);
+        .args(check_args(launch, CONFIG)?);
     launch.confirm()?;
     crate::probe::isolated_check(&mut child, config, active)
 }
