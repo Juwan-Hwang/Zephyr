@@ -146,8 +146,16 @@ struct Prepared<P> {
     ticket: NonZeroU64,
     live: Arc<()>,
     fallback: Option<NonZeroU64>,
+    state: Preparation,
     created: Instant,
     launch: Box<dyn FnOnce() -> Result<P, ErrorCode> + Send>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Preparation {
+    Initial,
+    Confirmed,
+    Restaged,
 }
 
 const PREPARED_TTL: Duration = Duration::from_secs(300);
@@ -161,9 +169,12 @@ fn covers(created: Instant, budget: Duration) -> bool {
 }
 
 impl<P> Prepared<P> {
+    fn admitted(&self, slot: &Slot<P>) -> bool {
+        Arc::ptr_eq(&slot.admission, &self.admission) || slot.rollback == Some(self.ticket)
+    }
+
     fn current(&self, slot: &Slot<P>) -> bool {
-        self.created.elapsed() < PREPARED_TTL
-            && (Arc::ptr_eq(&slot.admission, &self.admission) || slot.rollback == Some(self.ticket))
+        self.created.elapsed() < PREPARED_TTL && self.admitted(slot)
     }
 
     fn confirm(
@@ -182,13 +193,17 @@ impl<P> Prepared<P> {
             .retain(|_, standby| standby.available(Duration::ZERO));
         if let Some(ticket) = fallback {
             // A standby cannot pass the exception on to another generation.
-            if !Arc::ptr_eq(&slot.admission, &self.admission) {
+            if self.state == Preparation::Restaged || !Arc::ptr_eq(&slot.admission, &self.admission)
+            {
                 return Err(ErrorCode::Occupied);
             }
             slot.check_pair(ticket, start.instance, HANDOFF_BUDGET)?;
             slot.confirmed.remove(&self.ticket);
             self.fallback = fallback;
-        } else if Arc::ptr_eq(&slot.admission, &self.admission) {
+        } else if self.state != Preparation::Restaged
+            && Arc::ptr_eq(&slot.admission, &self.admission)
+        {
+            self.state = Preparation::Confirmed;
             slot.confirmed.insert(
                 self.ticket,
                 Standby {
@@ -282,6 +297,98 @@ impl<P: Process> Session<P> {
             .unwrap_or_else(|code| Response::Error { code })
     }
 
+    fn prepare<F>(
+        &mut self,
+        start: StartCore,
+        replacement: Option<NonZeroU64>,
+        prepare: impl FnOnce(&StartCore) -> Result<F, ErrorCode>,
+    ) -> Result<Response, ErrorCode>
+    where
+        F: FnOnce() -> Result<P, ErrorCode> + Send + 'static,
+    {
+        let admission = if let Some(ticket) = replacement {
+            let prior = self.prepared.as_ref().ok_or(ErrorCode::InvalidRequest)?;
+            if prior.ticket != ticket
+                || prior.request != start
+                || prior.fallback.is_some()
+                || prior.state != Preparation::Confirmed
+                || covers(prior.created, HANDOFF_BUDGET)
+            {
+                return Err(ErrorCode::InvalidRequest);
+            }
+            // Accept the paired standby or the original reservation for a
+            // local target. Neither can cross another slot transition.
+            let mut slot = self.account.lock()?;
+            if !prior.admitted(&slot) {
+                return Err(ErrorCode::Occupied);
+            }
+            slot.confirmed.remove(&ticket);
+            Arc::clone(&slot.admission)
+        } else {
+            // A second attempt revokes the old snapshot even if denied.
+            self.prepared = None;
+            if self.last.is_some_and(|last| start.instance <= last) {
+                return Err(ErrorCode::InvalidRequest);
+            }
+            self.last = Some(start.instance);
+            let mut slot = self.account.lock()?;
+            slot.reap()?;
+            // Cancellation closes this pipe. It must not own the predecessor.
+            if slot
+                .active
+                .as_ref()
+                .is_some_and(|core| Arc::ptr_eq(&core.connection, &self.connection))
+            {
+                return Err(ErrorCode::Occupied);
+            }
+            Arc::clone(&slot.admission)
+        };
+        self.prepared = None;
+        let created = Instant::now();
+        let launch = prepare(&start)?;
+        let remaining = PREPARED_TTL
+            .checked_sub(created.elapsed())
+            .ok_or(ErrorCode::Occupied)?;
+        let consume = expiring(launch, remaining)?;
+        let mut current = self.account.lock()?;
+        if !Arc::ptr_eq(&admission, &current.admission) {
+            return Err(ErrorCode::Occupied);
+        }
+        let (ticket, state, reply) = if let Some(ticket) = replacement {
+            if !covers(created, HANDOFF_BUDGET) {
+                return Err(ErrorCode::Occupied);
+            }
+            (
+                ticket,
+                Preparation::Restaged,
+                Response::Confirmed {
+                    start: start.clone(),
+                    ticket,
+                },
+            )
+        } else {
+            let ticket = current.next;
+            current.next = ticket.checked_add(1).ok_or(ErrorCode::Internal)?;
+            (
+                ticket,
+                Preparation::Initial,
+                Response::Prepared(start.clone()),
+            )
+        };
+        drop(current);
+        self.prepared = Some(Prepared {
+            request: start,
+            admission,
+            ticket,
+            live: Arc::new(()),
+            fallback: None,
+            state,
+            created,
+            launch: Box::new(move || consume()?()),
+        });
+        Ok(reply)
+    }
+
     fn dispatch<F>(
         &mut self,
         request: Request,
@@ -292,53 +399,14 @@ impl<P: Process> Session<P> {
     {
         match request {
             Request::Hello { .. } => Err(ErrorCode::ProtocolMismatch),
-            Request::PrepareCore(start) => {
-                // A second attempt revokes the old snapshot even if denied.
-                self.prepared = None;
-                if self.last.is_some_and(|last| start.instance <= last) {
-                    return Err(ErrorCode::InvalidRequest);
-                }
-                self.last = Some(start.instance);
-                let mut slot = self.account.lock()?;
-                slot.reap()?;
-                // Cancellation closes this pipe. It must not own the predecessor.
-                if slot
-                    .active
-                    .as_ref()
-                    .is_some_and(|core| Arc::ptr_eq(&core.connection, &self.connection))
-                {
-                    return Err(ErrorCode::Occupied);
-                }
-                let admission = Arc::clone(&slot.admission);
-                drop(slot);
-                let created = Instant::now();
-                let launch = prepare(&start)?;
-                let remaining = PREPARED_TTL
-                    .checked_sub(created.elapsed())
-                    .ok_or(ErrorCode::Occupied)?;
-                let consume = expiring(launch, remaining)?;
-                let mut current = self.account.lock()?;
-                if !Arc::ptr_eq(&current.admission, &admission) {
-                    return Err(ErrorCode::Occupied);
-                }
-                let ticket = current.next;
-                current.next = ticket.checked_add(1).ok_or(ErrorCode::Internal)?;
-                drop(current);
-                self.prepared = Some(Prepared {
-                    request: start.clone(),
-                    admission,
-                    ticket,
-                    live: Arc::new(()),
-                    fallback: None,
-                    created,
-                    launch: Box::new(move || consume()?()),
-                });
-                Ok(Response::Prepared(start))
-            }
+            Request::PrepareCore(start) => self.prepare(start, None, prepare),
             Request::ConfirmCore { start, fallback } => {
                 let ready = self.prepared.as_mut().ok_or(ErrorCode::InvalidRequest)?;
                 let mut slot = self.account.lock()?;
                 ready.confirm(&mut slot, start, fallback)
+            }
+            Request::ReprepareRollback { start, ticket } => {
+                self.prepare(start, Some(ticket), prepare)
             }
             Request::StartCore(start) => {
                 let mut current = self.account.lock()?;

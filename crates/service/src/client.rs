@@ -135,6 +135,7 @@ const fn step_name(request: &Request) -> &'static str {
         Request::Hello { .. } => "hello",
         Request::PrepareCore(_) => "prepare_core",
         Request::ConfirmCore { .. } => "confirm_core",
+        Request::ReprepareRollback { .. } => "reprepare_rollback",
         Request::StartCore(_) => "start_core",
         Request::StopCore { .. } => "stop_core",
         Request::Status { .. } => "status",

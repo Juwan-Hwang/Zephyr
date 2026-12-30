@@ -16,8 +16,8 @@ use std::num::NonZeroU64;
 use zephyr_kernel::KernelKind;
 
 /// Bumped whenever a request or response changes shape or meaning.
-// v7 confirms a handoff budget and reserves a retirement revision before rollback.
-pub const PROTOCOL_VERSION: u32 = 7;
+// v8 permits one fresh authorization of a timed-out standby on its original pipe.
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The first revision retires the failed target, the second publishes the
 /// fallback. Use the same reservation even if the target fails before publish.
@@ -55,6 +55,11 @@ pub enum Request {
     ConfirmCore {
         start: StartCore,
         fallback: Option<NonZeroU64>,
+    },
+    /// Restage only the same confirmed fallback after a long observation.
+    ReprepareRollback {
+        start: StartCore,
+        ticket: NonZeroU64,
     },
     /// Consume the exact preparation on this pipe, only in an empty slot.
     StartCore(StartCore),
@@ -312,6 +317,10 @@ mod tests {
                 start: start.clone(),
                 fallback: Some(NonZeroU64::MAX),
             },
+            Request::ReprepareRollback {
+                start: start.clone(),
+                ticket: NonZeroU64::MAX,
+            },
             Request::StartCore(start),
             Request::StopCore {
                 instance: NonZeroU64::MIN,
@@ -355,7 +364,7 @@ mod tests {
     fn responses_round_trip() {
         for response in [
             Response::Hello {
-                protocol: 7,
+                protocol: PROTOCOL_VERSION,
                 version: "0.1.0".to_owned(),
             },
             Response::Prepared(StartCore {
@@ -408,7 +417,7 @@ mod tests {
             protocol: PROTOCOL_VERSION,
         })
         .unwrap_or_default();
-        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":7}\n");
+        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":8}\n");
         let line = encode(&Response::Error {
             code: ErrorCode::ProtocolMismatch,
         })

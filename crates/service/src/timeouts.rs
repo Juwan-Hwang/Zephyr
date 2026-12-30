@@ -28,7 +28,9 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(20);
 #[must_use]
 pub const fn request_timeout(request: &Request) -> Duration {
     match request {
-        Request::PrepareCore(_) | Request::StartCore(_) => START_TIMEOUT,
+        Request::PrepareCore(_) | Request::ReprepareRollback { .. } | Request::StartCore(_) => {
+            START_TIMEOUT
+        }
         Request::StopCore { .. } => STOP_TIMEOUT,
         Request::Hello { .. } | Request::ConfirmCore { .. } | Request::Status { .. } => {
             REQUEST_TIMEOUT
@@ -107,6 +109,13 @@ mod tests {
         };
         assert_eq!(
             request_timeout(&Request::PrepareCore(start.clone())),
+            START_TIMEOUT
+        );
+        assert_eq!(
+            request_timeout(&Request::ReprepareRollback {
+                start: start.clone(),
+                ticket: std::num::NonZeroU64::MIN,
+            }),
             START_TIMEOUT
         );
         assert_eq!(

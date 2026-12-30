@@ -85,6 +85,10 @@ fn hello_is_required_exactly_once_and_old_versions_close() {
             start: start(FIRST),
             fallback: None,
         },
+        Request::ReprepareRollback {
+            start: start(FIRST),
+            ticket: FIRST,
+        },
         Request::StartCore(start(FIRST)),
         Request::Status {},
         Request::StopCore { instance: FIRST },
@@ -444,6 +448,138 @@ fn successor() -> Result<StartCore, ErrorCode> {
     let mut standby = start(FIRST.checked_add(2).ok_or(ErrorCode::Internal)?);
     standby.kernel = KernelKind::Mihomo;
     Ok(standby)
+}
+
+#[test]
+fn delayed_rollback_rechecks_the_same_pipe_and_bytes_once_before_stop() -> Result<(), ErrorCode> {
+    let fallback = successor()?;
+    for paired in [true, false] {
+        let account = Arc::default();
+        let mut backup = open(&account);
+        let mut target = open(&account);
+        let original = Arc::default();
+        let restored = Arc::default();
+        let live = Arc::default();
+        stage(&mut backup, &fallback, &original);
+        let ticket = confirm(&mut backup, &fallback, None)?;
+        if paired {
+            stage(&mut target, &start(FIRST), &live);
+            confirm(&mut target, &start(FIRST), Some(ticket))?;
+            assert!(matches!(
+                send(&mut target, Request::StartCore(start(FIRST)), &live),
+                Response::Started { .. }
+            ));
+        }
+        let renew = |request: &StartCore, id| Request::ReprepareRollback {
+            start: request.clone(),
+            ticket: id,
+        };
+        let denied = Response::Error {
+            code: ErrorCode::InvalidRequest,
+        };
+        assert_eq!(
+            send(&mut backup, renew(&fallback, ticket), &restored),
+            denied
+        );
+        backup.prepared.as_mut().ok_or(ErrorCode::Internal)?.created -= PREPARED_TTL;
+        assert_eq!(
+            confirm(&mut backup, &fallback, None),
+            Err(ErrorCode::Occupied)
+        );
+        let mut changed = fallback.clone();
+        changed.delivery = [8; 32];
+        assert_eq!(
+            send(&mut backup, renew(&changed, ticket), &restored),
+            denied
+        );
+        assert_eq!(
+            send(&mut backup, renew(&fallback, SECOND), &restored),
+            denied
+        );
+        assert_eq!(
+            send(&mut open(&account), renew(&fallback, ticket), &restored),
+            denied
+        );
+        assert_eq!(
+            send(&mut backup, renew(&fallback, ticket), &restored),
+            Response::Confirmed {
+                start: fallback.clone(),
+                ticket
+            }
+        );
+        assert_eq!(confirm(&mut backup, &fallback, None)?, ticket);
+        assert_eq!(live.running()?, paired);
+        assert!(!original.running()? && !restored.running()?);
+        if paired {
+            drop(target);
+            assert!(matches!(
+                send(&mut backup, Request::StartCore(fallback.clone()), &original),
+                Response::Started { .. }
+            ));
+            assert!(restored.running()? && !original.running()?);
+        } else {
+            backup.prepared.as_mut().ok_or(ErrorCode::Internal)?.created -= PREPARED_TTL;
+            assert_eq!(
+                send(&mut backup, renew(&fallback, ticket), &restored),
+                denied
+            );
+            assert_eq!(
+                confirm(&mut backup, &fallback, None),
+                Err(ErrorCode::Occupied)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_restage_keeps_target_and_cannot_cross_a_stop_or_another_start() -> Result<(), ErrorCode> {
+    let fallback = successor()?;
+    for reason in [ErrorCode::PolicyDenied, ErrorCode::Occupied] {
+        let account = Arc::default();
+        let mut backup = open(&account);
+        let mut target = open(&account);
+        let live = Arc::default();
+        stage(&mut backup, &fallback, &Arc::default());
+        let ticket = confirm(&mut backup, &fallback, None)?;
+        stage(&mut target, &start(FIRST), &live);
+        confirm(&mut target, &start(FIRST), Some(ticket))?;
+        assert!(matches!(
+            send(&mut target, Request::StartCore(start(FIRST)), &live),
+            Response::Started { .. }
+        ));
+        backup.prepared.as_mut().ok_or(ErrorCode::Internal)?.created -=
+            PREPARED_TTL - HANDOFF_BUDGET;
+        let request = Request::ReprepareRollback {
+            start: fallback.clone(),
+            ticket,
+        };
+        let response = backup.handle(request.clone(), |actual| {
+            assert_eq!(actual, &fallback);
+            if reason == ErrorCode::PolicyDenied {
+                return Err(reason);
+            }
+            assert!(account.stop_all()?);
+            assert!(matches!(
+                launch(&mut open(&account), SECOND, &Arc::default()),
+                Response::Started { .. }
+            ));
+            Ok(|| Err(ErrorCode::Internal))
+        });
+        assert_eq!(response, Response::Error { code: reason });
+        assert_eq!(live.running()?, reason == ErrorCode::PolicyDenied);
+        assert_eq!(
+            send(&mut backup, request, &live),
+            Response::Error {
+                code: ErrorCode::InvalidRequest
+            }
+        );
+        assert_eq!(
+            confirm(&mut backup, &fallback, None),
+            Err(ErrorCode::InvalidRequest)
+        );
+    }
+    Ok(())
 }
 
 #[test]
