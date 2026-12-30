@@ -2824,6 +2824,10 @@ struct StartInput {
 /// cancelled or failed preparation leaves its slot empty and publishes nothing.
 enum StartAdmission<'a> {
     Ordinary(&'a mut Option<tokio::sync::MutexGuard<'static, ()>>),
+    AfterStop(
+        &'a mut Option<tokio::sync::MutexGuard<'static, ()>>,
+        &'a startup::StoppedStart,
+    ),
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Wake(
         &'a mut Option<tokio::sync::MutexGuard<'static, ()>>,
@@ -2833,9 +2837,17 @@ enum StartAdmission<'a> {
 }
 
 impl StartAdmission<'_> {
+    fn confirm(&self, app: &AppHandle) -> Result<(), String> {
+        if let Self::AfterStop(_, intent) = self {
+            intent.confirm(app)
+        } else {
+            startup::require_ordinary(app)
+        }
+    }
+
     fn release_for_check(&mut self) {
         match self {
-            Self::Ordinary(slot) => drop(slot.take()),
+            Self::Ordinary(slot) | Self::AfterStop(slot, _) => drop(slot.take()),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Self::Wake(slot, _) => drop(slot.take()),
             Self::Exclusive => {}
@@ -2844,7 +2856,7 @@ impl StartAdmission<'_> {
 
     async fn reacquire(&mut self, lock: &'static tokio::sync::Mutex<()>) -> Result<(), String> {
         match self {
-            Self::Ordinary(slot) => {
+            Self::Ordinary(slot) | Self::AfterStop(slot, _) => {
                 **slot = wait_for_start_lock(lock, StartLockWait::Bounded).await;
                 if slot.is_none() {
                     return Err(CORE_ALREADY_STARTING.to_owned());
@@ -2868,7 +2880,7 @@ async fn start_core_locked(
 ) -> Result<CoreStartResult, String> {
     // The caller already owns the start guard. Never wait here for a
     // recovery worker which may need that same guard to publish.
-    startup::require_ordinary(&app)?;
+    admission.confirm(&app)?;
     let StartInput {
         authorized,
         config_path,
@@ -2876,7 +2888,21 @@ async fn start_core_locked(
         secret,
         force,
     } = input;
-    let basis = StartBasis::capture(&state)?;
+    let basis = if matches!(admission, StartAdmission::AfterStop(..)) {
+        let slot = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
+        let basis = StartBasis::snapshot(&slot)?;
+        if basis.live
+            || basis.uncertain
+            || basis.run.is_some()
+            || slot.extension_session().is_some()
+        {
+            return Err(CORE_START_SUPERSEDED.to_owned());
+        }
+        drop(slot);
+        basis
+    } else {
+        StartBasis::capture(&state)?
+    };
     if authorized
         .as_ref()
         .is_some_and(|target| basis.run != Some(target.run) || user_stopped())
@@ -3342,13 +3368,13 @@ async fn start_core_locked(
     if !intent.current() {
         return Err(CORE_START_SUPERSEDED.to_owned());
     }
-    startup::require_ordinary(&app)?;
+    admission.confirm(&app)?;
     if user_stopped() || user_stopped_since(startup_stop_epoch) {
         return Err(CORE_STOPPED_BEFORE_START.to_owned());
     }
     basis.confirm(&state)?;
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-    if let StartAdmission::Wake(_, wake) = admission {
+    if let StartAdmission::Wake(_, wake) = &admission {
         if !Box::pin(wake.still_stalled(&state)).await {
             return Err(CORE_START_SUPERSEDED.to_owned());
         }
@@ -3416,6 +3442,21 @@ async fn start_core_locked(
         .checked_pool(&paths.app_data_dir.join("kernels"), &paths.core_dir)?;
 
     basis.confirm(&state)?;
+    if let StartAdmission::AfterStop(_, stopped) = &admission {
+        if active_config_name.as_deref() != Some(config_path.as_str())
+            || app
+                .state::<crate::SettingsState>()
+                .0
+                .lock()
+                .map_err(|_lock| CORE_START_SUPERSEDED)?
+                .last_config
+                .as_deref()
+                != Some(config_path.as_str())
+        {
+            return Err(CORE_START_SUPERSEDED.to_owned());
+        }
+        stopped.admit(&app)?;
+    }
     // In macOS TUN mode, the running mihomo is root-owned and cannot be killed by
     // ordinary child cleanup, and holds the port until restart_core_as_root runs.
     // Skipping unprivileged kill avoids a 7-second dead delay on TUN restart.
@@ -4262,6 +4303,35 @@ where
         .and_then(std::convert::identity)
 }
 
+async fn start_after_stop(
+    app: AppHandle,
+    config_path: String,
+    custom_args: Vec<String>,
+    stop: u64,
+) -> Result<CoreStartResult, String> {
+    let Some(guard) = wait_for_start_lock(&CORE_START_LOCK, StartLockWait::Bounded).await else {
+        return Err(CORE_ALREADY_STARTING.to_owned());
+    };
+    let intent = startup::StoppedStart::capture(&app, stop)?;
+    let stopped = || user_stopped_since(stop);
+    let mut slot = Some(guard);
+    let result = Box::pin(start_core_locked(
+        app.clone(),
+        app.state(),
+        StartInput {
+            authorized: None,
+            config_path,
+            custom_args,
+            secret: None,
+            force: Some(true),
+        },
+        StartAdmission::AfterStop(&mut slot, &intent),
+        stopped,
+    ))
+    .await;
+    stop_if_stopped_meanwhile(app, result, stopped).await
+}
+
 /// Tauri command wrapper for `start_core_inner` with `catch_unwind` guard.
 ///
 /// If the inner function panics, the error is caught and converted to a
@@ -4270,34 +4340,43 @@ where
 pub async fn start_core(
     window: tauri::WebviewWindow,
     app: AppHandle,
-    state: State<'_, CoreState>,
     config_path: String,
     custom_args: Vec<String>,
     force: Option<bool>,
     tun_retry: Option<TunRetry>,
+    explicit_start: Option<bool>,
 ) -> Result<CoreStartResult, String> {
     if let Some(retry) = tun_retry {
-        return catch_start_panic(retry.restart(app, state)).await;
+        return catch_start_panic(retry.restart(app.clone(), app.state())).await;
     }
+    let stop = user_stop_count();
+    let main = crate::kernel::commands::main_document(
+        window.label(),
+        &window.url().map_err(|_url| "denied")?,
+    );
+    let resume = explicit_start == Some(true) && main && !startup::is_ordinary(&app);
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-    let saved = (!force.unwrap_or(false)
-        && custom_args.is_empty()
-        && crate::kernel::commands::main_document(
-            window.label(),
-            &window.url().map_err(|_url| "denied")?,
+    let saved = ((resume || !force.unwrap_or(false)) && custom_args.is_empty() && main)
+        .then(|| (app.clone(), config_path.clone(), stop));
+    let result = if resume {
+        catch_start_panic(Box::pin(start_after_stop(
+            app,
+            config_path,
+            custom_args,
+            stop,
+        )))
+        .await
+    } else {
+        catch_start_panic(start_core_inner(
+            app.clone(),
+            app.state(),
+            config_path,
+            custom_args,
+            None,
+            force,
         ))
-    .then(|| (app.clone(), config_path.clone(), user_stop_count()));
-    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-    let _ = window;
-    let result = catch_start_panic(start_core_inner(
-        app,
-        state,
-        config_path,
-        custom_args,
-        None,
-        force,
-    ))
-    .await;
+        .await
+    };
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     if matches!(&result, Err(error) if error == "KERNEL_HANDOFF_REQUIRED") {
         if let Some((app, profile, stop)) = saved {

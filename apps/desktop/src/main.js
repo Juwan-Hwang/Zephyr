@@ -376,7 +376,7 @@ function handleStartupRebuildResult(applyResult, elapsed) {
  * @returns {Promise<boolean>}
  */
 
-async function startCoreAndConfigure() {
+async function startCoreAndConfigure(explicitStart = false) {
   try {
     const tGetSettings = performance.now();
     const settings = await invoke(COMMANDS.GET_SETTINGS);
@@ -405,7 +405,7 @@ async function startCoreAndConfigure() {
     const configPath = settings.last_config || 'config.yaml';
     const customArgs = settings.custom_args || [];
     apiLogger.info('[Zephyr] calling start_core');
-    const startArgs = { configPath, customArgs };
+    const startArgs = { configPath, customArgs, ...(explicitStart && { explicitStart }) };
     let coreResult;
     try {
       coreResult = await invoke(COMMANDS.START_CORE, startArgs);
@@ -663,8 +663,11 @@ async function initApp() {
   // 5. Start core and configure endpoints
   // A failed start shows an error card with Retry instead of a native alert;
   // startup continues from here once a retry succeeds.
-  while (!(await startCoreAndConfigure())) {
+  let explicitStart = false;
+  while (!(await startCoreAndConfigure(explicitStart))) {
     await showCoreStartError(lastCoreStartError, () => releaseDisconnectRequirement(appStore.get('currentLang')));
+    // Releasing a protection requirement only resumes reconciliation.
+    explicitStart = lastCoreStartError !== PROTECTION_UNAVAILABLE;
   }
   hideCoreStartError();
 

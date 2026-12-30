@@ -21,6 +21,8 @@ use zephyr_kernel_install::StagedBuild;
 mod blackhole;
 #[cfg(target_os = "linux")]
 mod interrupted;
+#[cfg(target_os = "linux")]
+mod stopped;
 
 fn during(stage: &str) -> impl FnOnce(io::Error) -> io::Error + '_ {
     move |err| io::Error::new(err.kind(), format!("{stage}: {err}"))
@@ -435,6 +437,10 @@ fn application(dir: &Path) -> Result<tauri::App, Box<dyn std::error::Error>> {
     };
     let app = tauri::Builder::default()
         .any_thread()
+        .invoke_handler(tauri::generate_handler![
+            crate::core_manager::core::core_process::start_core,
+            crate::core_manager::core::core_process::stop_core
+        ])
         .manage(CoreState(Mutex::new(CoreData::new())))
         .manage(SettingsState(Mutex::new(settings).into()))
         .manage(Previews::default())

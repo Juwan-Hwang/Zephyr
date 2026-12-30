@@ -7,6 +7,7 @@ if [[ $EUID == 0 || $# != 1 || ! -x $1 ]]; then
 fi
 runner=$(dirname "$0")/isolated.sh
 cases=(
+    stopped::official_explicit_start_after_stop_and_reopen
     official_cold_profile_reaches_the_remembered_member_until_static_confirmation
     official_routed_switch_reverts_the_preference_and_routes_after_a_crash
     official_profile_activation_routed_preserves_both_profiles_through_undo

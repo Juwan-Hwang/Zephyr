@@ -245,6 +245,78 @@ pub(crate) fn require_ordinary(app: &AppHandle) -> Result<(), String> {
         .ok_or_else(|| BLOCKED.to_owned())
 }
 
+// A same-session Stop may leave the startup gate at Extension. Neither
+// that gate nor an empty process slot alone proves a deliberate stop.
+pub(crate) struct StoppedStart {
+    status: Status,
+    stop: u64,
+    journal: Journal,
+}
+
+impl StoppedStart {
+    pub(crate) fn capture(app: &AppHandle, stop: u64) -> Result<Self, String> {
+        let status = *app.state::<Startup>().0.borrow();
+        if !matches!(status, Status::Stopped | Status::Extension) || user_stopped_since(stop) {
+            return Err(BLOCKED.to_owned());
+        }
+        require_network(app)?;
+        let home = install::root(app).map_err(|_paths| BLOCKED)?;
+        let mut store = Store::acquire(&home).map_err(|_io| BLOCKED)?;
+        store.require_retired().map_err(|_io| BLOCKED)?;
+        // Fold the marker into a durable veto, never clear that veto here.
+        let journal = store.reconcile_stop().map_err(|_io| BLOCKED)?;
+        if journal.pending_start().is_some()
+            || !(journal.resume() == Resume::Stopped
+                || (status == Status::Stopped
+                    && journal.resume() == Resume::Normal
+                    && journal.active().is_none()))
+        {
+            return Err(BLOCKED.to_owned());
+        }
+        let intent = Self {
+            status,
+            stop,
+            journal,
+        };
+        intent.confirm(app)?;
+        Ok(intent)
+    }
+
+    pub(crate) fn confirm(&self, app: &AppHandle) -> Result<(), String> {
+        if *app.state::<Startup>().0.borrow() != self.status || user_stopped_since(self.stop) {
+            return Err(BLOCKED.to_owned());
+        }
+        require_network(app).map_err(str::to_owned)
+    }
+
+    // Only for the checked ordinary launch, after reacquiring lifecycle
+    // ownership. Managed launches consume the veto via reserve_after_stop.
+    pub(crate) fn admit(&self, app: &AppHandle) -> Result<(), String> {
+        let home = install::root(app).map_err(|_paths| BLOCKED)?;
+        let mut store = Store::acquire(&home).map_err(|_io| BLOCKED)?;
+        store.require_retired().map_err(|_io| BLOCKED)?;
+        if store.read().map_err(|_io| BLOCKED)? != self.journal
+            || store.stop_requested().map_err(|_io| BLOCKED)?
+        {
+            return Err(BLOCKED.to_owned());
+        }
+        self.confirm(app)?;
+        if self.journal.resume() == Resume::Stopped {
+            let started = store
+                .update(&self.journal, Journal::start_after_stop)
+                .map_err(|_io| BLOCKED)?;
+            if user_stopped_since(self.stop) {
+                store
+                    .update(&started, Journal::stop)
+                    .map_err(|_io| BLOCKED)?;
+                return Err(BLOCKED.to_owned());
+            }
+        }
+        ordinary(app);
+        Ok(())
+    }
+}
+
 pub(in crate::kernel::prepared) fn can_enter(app: &AppHandle) -> bool {
     app.state::<Startup>().can_enter()
 }

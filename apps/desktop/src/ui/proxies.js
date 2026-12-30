@@ -3360,7 +3360,8 @@ async function handleCoreRestart(btn, context) {
             const settings = await invoke(COMMANDS.GET_SETTINGS);
             const configPath = currentProfile(settings, 'config.yaml');
             const customArgs = settings?.custom_args || [];
-            const coreResult = await restartCore(configPath, customArgs);
+            const coreResult = await restartCore(configPath, customArgs, undefined, true);
+            if (coreResult.managed) return undefined;
             // A fallback is said and saved, as after the other restarts.
             const { keepFallbackProfile } = await import('./settings/subscriptions.js');
             await keepFallbackProfile(coreResult, configPath);

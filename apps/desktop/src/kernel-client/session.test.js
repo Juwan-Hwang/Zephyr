@@ -555,6 +555,18 @@ describe('ordinary start receipt', () => {
         expect(client.currentKernelSession()?.info.run).toEqual(ordinary(9).info.run);
     });
 
+    it('distinguishes a user restart from a forced background restart', async () => {
+        const live = ordinary(8);
+        const invoke = vi.fn().mockRejectedValueOnce('stopped').mockResolvedValueOnce(live)
+            .mockResolvedValueOnce({ run: live.info.run }).mockResolvedValueOnce(live);
+        const client = await setup(invoke);
+        const request = { configPath: 'verified.yaml', customArgs: [], force: true };
+        await expect(client.restartCore('verified.yaml')).rejects.toBe('stopped');
+        expect(invoke).toHaveBeenNthCalledWith(1, 'start_core', request);
+        await client.restartCore('verified.yaml', [], undefined, true);
+        expect(invoke).toHaveBeenNthCalledWith(3, 'start_core', { ...request, explicitStart: true });
+    });
+
     it('reports only authorized profile data after restart and retires the old controller', async () => {
         const result = ordinary(8);
         const receipt = { run: result.info.run, active_config: 'wrong.yaml', ...first };

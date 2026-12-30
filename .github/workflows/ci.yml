@@ -292,7 +292,7 @@ jobs:
         shell: bash
         run: |
           cargo llvm-cov -p Zephyr --locked --no-report --lib -j 2 | tee "$RUNNER_TEMP/switch-cases.log"
-          grep -Fx 'Verified 28 isolated desktop switches' "$RUNNER_TEMP/switch-cases.log"
+          grep -Fx 'Verified 29 isolated desktop switches' "$RUNNER_TEMP/switch-cases.log"
 
       - name: Verify wake, handoff, Xray controls and supervised federation in an isolated network
         env:

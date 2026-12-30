@@ -1837,9 +1837,10 @@ export async function attachStartedCore(receipt) {
  * @param {string}   configPath        - 配置文件路径
  * @param {string[]} [customArgs=[]]   - 传递给核心的额外命令行参数
  * @param {{run: import('./kernel-client/session.js').RunRef, stops: number}} [tunRetry] - Linux 授权前的运行代及停止计数
+ * @param {boolean} [explicitStart] - Only the user's Start/Restart action may supersede a stop.
  * @throws {Error}
  */
-export async function restartCore(configPath, customArgs = [], tunRetry) {
+export async function restartCore(configPath, customArgs = [], tunRetry, explicitStart = false) {
   // Counted when the restart begins too: a switch queued before it and sent
   // while it runs would reach the core being replaced (or the address it
   // had), and one made while it runs was made for that core.
@@ -1852,7 +1853,7 @@ export async function restartCore(configPath, customArgs = [], tunRetry) {
     try {
       receipt = await invoke(COMMANDS.START_CORE, tunRetry
         ? { configPath: '', customArgs: [], force: true, tunRetry }
-        : { configPath, customArgs, force: true });
+        : { configPath, customArgs, force: true, ...(explicitStart && { explicitStart }) });
     } catch (error) {
       // A refusal can leave the previous process untouched. A later failure
       // can leave it stopped even when the exit notification was lost. Read
