@@ -124,8 +124,7 @@ pub(super) fn host_revision(
         || selected.kind != kind
         || (kind == KernelKind::Mihomo && !settings.custom_args.is_empty())
         || selected.flavor != zephyr_kernel::Flavor::Release
-        || settings.tun_enabled == Some(true)
-        || settings.protect_during_disconnect
+        || !super::supports_unprivileged_policy(settings)
         || !pinned(settings, kind)
     {
         return None;

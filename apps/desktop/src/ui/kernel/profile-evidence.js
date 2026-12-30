@@ -110,6 +110,7 @@ export function profileEvidence() {
         add(item, config, editor) {
             if (!config.effective_kernel?.kind || config.metadata_unavailable) return;
             const row = document.createElement('details');
+            row.dataset.kernelEvidence = '';
             row.className = 'mt-2 space-y-1 break-words text-xs text-[var(--text-secondary)]';
             row.addEventListener('click', event => event.stopPropagation());
             paint(row, config, config.kernel_evidence, editor);

@@ -38,6 +38,10 @@ use zephyr_kernel_install::{
 
 const NATIVE: KernelKind = KernelKind::SingBox;
 
+fn supports_unprivileged_policy(settings: &crate::Settings) -> bool {
+    settings.tun_enabled != Some(true) && !settings.protect_during_disconnect
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Issue {

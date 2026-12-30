@@ -1,5 +1,6 @@
 //! Offline projections only. No download, probe, launch or preference write.
 use super::Target;
+use crate::core_manager::core::core_process::{project_runtime_policy, GlobalPreferences};
 use serde::Serialize;
 use serde_yaml::Value;
 use zephyr_kernel::{
@@ -132,12 +133,18 @@ fn bundled(doc: &Value, saved: Selection<'_>) -> Verdict {
     }
 }
 
-fn sing_box(text: &str, build: &BuildFeatures, saved: Selection<'_>, secret: &str) -> Verdict {
+fn sing_box(
+    text: &str,
+    build: &BuildFeatures,
+    saved: Selection<'_>,
+    secret: &str,
+    controller_port: u16,
+) -> Verdict {
     if build.advertised.is_none() {
         return Verdict::Unknown(Issue::Build);
     }
     let host = managed::Host {
-        controller_port: 19090,
+        controller_port,
         secret,
         profile_id: "static",
     };
@@ -194,14 +201,37 @@ struct Input<'a> {
     doc: Value,
     text: String,
     secret: String,
+    controller_port: u16,
     saved: Selection<'a>,
 }
 
 impl<'a> Input<'a> {
-    fn parse(source: &str, saved: Selection<'a>) -> Result<Self, Issue> {
-        let mut doc: Value = serde_yaml::from_str(source).map_err(|_yaml| Issue::Source)?;
+    fn parse(
+        source: &str,
+        saved: Selection<'a>,
+        policy: Option<&GlobalPreferences>,
+    ) -> Result<Self, Issue> {
+        let prefs = policy.ok_or(Issue::Policy)?;
+        let secret = uuid::Uuid::new_v4().simple().to_string();
+        let (mut doc, controller_port) =
+            project_runtime_policy(source, &secret, Some(prefs), None).ok_or(Issue::Source)?;
         doc.apply_merge().map_err(|_merge| Issue::Source)?;
-        let root = doc.as_mapping_mut().ok_or(Issue::Source)?;
+        let root = doc.as_mapping().ok_or(Issue::Source)?;
+        if root
+            .get("tun")
+            .and_then(|tun| tun.get("enable"))
+            .is_some_and(|enabled| enabled.as_bool() != Some(false))
+            || root
+                .get("allow-lan")
+                .is_some_and(|value| value.as_bool() != Some(false))
+            || controller_port == 0
+        {
+            return Err(Issue::Policy);
+        }
+        #[cfg(target_os = "linux")]
+        if prefs.node_federation && crate::kernel::supervisor::federation::needs_helper(&doc) {
+            return Err(Issue::Dependency);
+        }
         // Unbound external content must never produce a positive cache hit.
         if ["proxy-providers", "rule-providers", "sub-rules", "geox-url"]
             .iter()
@@ -215,18 +245,12 @@ impl<'a> Input<'a> {
         {
             return Err(Issue::Source);
         }
-        // Host fields exist only on this disposable copy. No socket is bound.
-        let secret = uuid::Uuid::new_v4().simple().to_string();
-        root.insert("external-controller".into(), "127.0.0.1:19090".into());
-        root.insert("secret".into(), secret.clone().into());
-        if !root.contains_key("mixed-port") {
-            root.insert("mixed-port".into(), 7890.into());
-        }
         let text = serde_yaml::to_string(&doc).map_err(|_yaml| Issue::Source)?;
         Ok(Self {
             doc,
             text,
             secret,
+            controller_port,
             saved,
         })
     }
@@ -234,9 +258,13 @@ impl<'a> Input<'a> {
     fn evaluate(&self, target: &Target) -> Verdict {
         let mut result = match (target.kind, &target.build) {
             (KernelKind::Mihomo, _) => bundled(&self.doc, self.saved),
-            (KernelKind::SingBox, Some(build)) => {
-                sing_box(&self.text, build, self.saved, &self.secret)
-            }
+            (KernelKind::SingBox, Some(build)) => sing_box(
+                &self.text,
+                build,
+                self.saved,
+                &self.secret,
+                self.controller_port,
+            ),
             (KernelKind::Xray, Some(build)) => xray(&self.text, build, self.saved),
             (_, None) => Verdict::Unknown(Issue::Build),
         };
@@ -252,6 +280,7 @@ pub(super) fn analyze(
     current: KernelKind,
     remembered: Option<&str>,
     targets: &[Target; 3],
+    policy: Option<&GlobalPreferences>,
 ) -> Report {
     let memory = remembered
         .map(serde_json::from_str::<Remembered>)
@@ -262,6 +291,7 @@ pub(super) fn analyze(
             saved
                 .as_ref()
                 .map(|item| (item.group.as_deref(), item.node.as_str())),
+            policy,
         ),
         Err(_) => Err(Issue::Selection),
     };
@@ -286,6 +316,30 @@ pub(super) fn analyze(
 mod tests {
     use super::*;
     use KernelKind::{Mihomo as Bundled, SingBox};
+
+    #[test]
+    fn profile_kernel_catalog_projects_ports_and_policy_without_a_diagnostic_listener() {
+        let source = "external-controller: 127.0.0.1:9931\ntun: {enable: true}\nallow-lan: true\nipv6: true\nmixed-port: 7999\nrules: ['MATCH,DIRECT']";
+        let prefs = GlobalPreferences {
+            tun_enabled: Some(false),
+            allow_lan: Some(false),
+            mixed_port: Some(0),
+            socks_port: Some(11080),
+            ipv6: Some(false),
+            ..GlobalPreferences::default()
+        };
+        let input = Input::parse(source, None, Some(&prefs)).unwrap();
+        assert_eq!(input.controller_port, 9931);
+        assert_eq!(input.doc["mixed-port"], 0);
+        assert_eq!(input.doc["socks-port"], 11080);
+        assert_eq!(input.doc["ipv6"], false);
+        assert_eq!(input.doc["tun"]["enable"], false);
+        assert!(input.doc.get("listeners").is_none());
+        assert!(matches!(
+            Input::parse(source, None, Some(&GlobalPreferences::default())),
+            Err(Issue::Policy)
+        ));
+    }
 
     #[test]
     fn profile_kernel_catalog_critical_block_never_wins_and_unknown_is_not_a_pass() {
@@ -343,7 +397,7 @@ mod tests {
     #[test]
     fn profile_kernel_catalog_rejects_loss_of_the_only_exit_without_exposing_names() {
         let targets = KernelKind::ALL.map(|kind| Target::pinned(kind, None, false));
-        let report = analyze("proxies: [{name: private, type: naive}]\nproxy-groups: [{name: Work, type: select, proxies: [private]}]\nrules: ['MATCH,Work']", Bundled, None, &targets);
+        let report = analyze("proxies: [{name: private, type: naive}]\nproxy-groups: [{name: Work, type: select, proxies: [private]}]\nrules: ['MATCH,Work']", Bundled, None, &targets, Some(&GlobalPreferences::default()));
         assert!(matches!(report.candidates[0].verdict, Verdict::Blocked(_)));
         assert_eq!(report.candidates[1].verdict, Verdict::Unknown(Issue::Build));
         let view = serde_json::to_string(&report).unwrap();

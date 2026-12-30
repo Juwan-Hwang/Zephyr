@@ -35,6 +35,7 @@ vi.mock('../cache.js', () => ({
 }));
 import { invoke } from '../../api.js';
 import { Bus, Events } from '../events.js';
+import { appStore } from '../state.js';
 import { initSubscriptionSettings } from './subscriptions.js';
 
 const profile = (/** @type {number} */ usedGb) => ({
@@ -92,6 +93,45 @@ describe('scheduled subscription update', () => {
         configs = [profile(14)];
         staleConfigs = configs;
         vi.mocked(invoke).mockClear();
+    });
+
+    it.each([false, true])('refreshes inherited evidence after a same-run default change (hidden: %s)', async hidden => {
+        const publish = (kind, flavor = 'release') => appStore.set('kernelInfo', {
+            run: { session: 'local', instance: 1, apply: 0 }, kind: 'mihomo', default: { kind, flavor },
+        });
+        const profiles = kind => ['a.yaml', 'b.yaml', 'c.yaml'].map((name, index) => ({
+            ...profile(5), name, kernel: index === 1 ? null : 'mihomo',
+            kernel_source: index === 1 ? 'default' : 'override',
+            effective_kernel: { kind: index === 1 ? kind : 'mihomo', flavor: 'release' },
+        }));
+        publish('mihomo');
+        configs = staleConfigs = profiles('mihomo');
+        const { list, page, ctl } = mount();
+        const kinds = () => Array.from(list.querySelectorAll('[data-kernel-evidence] summary'),
+            row => row.textContent.split(' · ')[0]);
+        try {
+            await settle();
+            expect(kinds()).toEqual(['mihomo', 'mihomo', 'mihomo']);
+            if (hidden) page.classList.add('hidden');
+            const reads = listReads();
+            configs = profiles('sing-box');
+            publish('sing-box');
+            expect(kinds()).toEqual([]);
+            if (hidden) {
+                await settle();
+                expect(listReads()).toBe(reads);
+                page.classList.remove('hidden');
+            }
+            await vi.waitFor(() => expect(kinds()).toEqual(['mihomo', 'sing-box', 'mihomo']));
+            publish('sing-box');
+            await settle();
+            expect(listReads()).toBe(reads + 1);
+            publish('sing-box', 'preview');
+            await vi.waitFor(() => expect(listReads()).toBe(reads + 2));
+        } finally {
+            ctl.destroy();
+            appStore.set('kernelInfo', null);
+        }
     });
 
     it('follows the committed variant report and clears it after a single request', async () => {

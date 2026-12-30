@@ -3219,6 +3219,19 @@ export function initSubscriptionSettings({
         redrawForChange(false);
     });
 
+    // An override can keep the current run unchanged across a default edit.
+    let lastDefault = appStore.get('kernelInfo')?.default;
+    const stopWatchingDefault = appStore.watchEach('kernelInfo', info => {
+        const next = info?.default;
+        if (!next?.kind || (next.kind === lastDefault?.kind && next.flavor === lastDefault?.flavor)) return;
+        lastDefault = next;
+        evidence.reset();
+        configsList?.querySelectorAll('[data-kernel-evidence]').forEach(row => row.remove());
+        invalidateSettingsCache();
+        invalidateConfigsCache();
+        redrawForChange(true);
+    });
+
     // Set module-level reference for use by showEditPanel
     moduleRenderConfigs = renderConfigs;
 
@@ -3234,6 +3247,7 @@ export function initSubscriptionSettings({
             cleanupMountedMenu();
             _configUpdatedUnsub();
             _subscriptionUpdatedUnsub();
+            stopWatchingDefault();
             _pageShownObserver?.disconnect();
             evidence.reset();
             // A card held mid-drag goes back and its floating copy goes away:

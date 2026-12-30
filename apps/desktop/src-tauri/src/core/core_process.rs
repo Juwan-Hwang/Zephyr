@@ -963,7 +963,7 @@ fn validate_custom_args(custom_args: &[String]) -> Result<Vec<String>, String> {
 /// Fields set to Some(...) override the YAML profile values;
 /// None means "use whatever the YAML profile has".
 /// `Some(0)` for port fields means "disabled"; `None` means "use YAML default".
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct GlobalPreferences {
     pub mode: Option<String>,
     pub tun_enabled: Option<bool>,
@@ -1108,6 +1108,31 @@ pub fn prepare_runtime_config_with_live_proxies(
     prefs: Option<&GlobalPreferences>,
     live_proxies: Option<&serde_json::Value>,
 ) -> Option<(String, u16, Option<ProxyEndpoint>)> {
+    let (mut yaml_val, config_port) = project_runtime_policy(content, secret, prefs, live_proxies)?;
+
+    // A diagnostic selector could generate demand without a user selection.
+    #[cfg(target_os = "linux")]
+    let paired = prefs.is_some_and(|p| p.node_federation)
+        && crate::kernel::supervisor::federation::needs_helper(&yaml_val);
+    #[cfg(not(target_os = "linux"))]
+    let paired = false;
+    if !paired {
+        crate::speed_test::inject_for_runtime(&mut yaml_val);
+    }
+
+    let proxy_endpoint = parse_proxy_endpoint(&yaml_val);
+    let result = serde_yaml::to_string(&yaml_val).ok()?;
+    Some((result, config_port, proxy_endpoint))
+}
+
+/// Project the same host policy for offline analysis and delivery, before
+/// runtime-only diagnostic listener allocation or endpoint publication.
+pub(crate) fn project_runtime_policy(
+    content: &str,
+    secret: &str,
+    prefs: Option<&GlobalPreferences>,
+    live_proxies: Option<&serde_json::Value>,
+) -> Option<(serde_yaml::Value, u16)> {
     let mut yaml_val = serde_yaml::from_str::<serde_yaml::Value>(content).ok()?;
     if !yaml_val.is_mapping() {
         return None;
@@ -1203,25 +1228,7 @@ pub fn prepare_runtime_config_with_live_proxies(
         apply_global_preferences(&mut yaml_val, p, live_proxies);
     }
 
-    // The hidden group and loopback listener the download speed test goes
-    // through (see `speed_test`).
-    // A diagnostic selector could generate demand without a user selection.
-    #[cfg(target_os = "linux")]
-    let paired = prefs.is_some_and(|p| p.node_federation)
-        && crate::kernel::supervisor::federation::needs_helper(&yaml_val);
-    #[cfg(not(target_os = "linux"))]
-    let paired = false;
-    if !paired {
-        crate::speed_test::inject_for_runtime(&mut yaml_val);
-    }
-
-    // Parse proxy_port AFTER all overrides are applied so it reflects
-    // any user-overridden values (mixed_port, socks_port, http_port).
-    let proxy_endpoint = parse_proxy_endpoint(&yaml_val);
-
-    let result = serde_yaml::to_string(&yaml_val).ok()?;
-
-    Some((result, config_port, proxy_endpoint))
+    Some((yaml_val, config_port))
 }
 
 /// The built-in minimal config, with the user's global preferences (ports, TUN, ...) applied

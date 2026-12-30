@@ -141,23 +141,7 @@ impl Snapshot {
         let bundled = get_core_exe_path(app)
             .ok()
             .and_then(|path| Stamp::read(&path));
-        let bytes = serde_json::to_vec(&(
-            &targets,
-            bundled,
-            generation,
-            settings.kernel,
-            settings.node_federation,
-            (
-                &settings.mode,
-                settings.tun_enabled,
-                settings.allow_lan,
-                settings.ipv6,
-            ),
-            (settings.mixed_port, settings.socks_port, settings.http_port),
-            settings.protect_during_disconnect,
-            settings.webrtc_leak_protection,
-        ))
-        .ok()?;
+        let bytes = serde_json::to_vec(&(&targets, bundled, generation, settings.kernel)).ok()?;
         Some(Self {
             targets,
             overlays,
@@ -189,10 +173,16 @@ impl Snapshot {
             return None;
         }
         let remembered = settings.last_proxy_selection.get(name).map(String::as_str);
+        let policy =
+            super::supports_unprivileged_policy(settings).then(|| settings.to_global_prefs());
         let input = serde_json::to_vec(&(
             self.revision,
             family,
             effective,
+            &policy,
+            settings.tun_enabled,
+            settings.protect_during_disconnect,
+            settings.node_federation,
             remembered,
             settings.primary_group_preference.get(name),
         ))
@@ -212,7 +202,13 @@ impl Snapshot {
             return None;
         }
         let source = crypto::decode_profile(String::from_utf8(bytes).ok()?).ok()?;
-        let report = analysis::analyze(&source, effective.kind, remembered, &self.targets);
+        let report = analysis::analyze(
+            &source,
+            effective.kind,
+            remembered,
+            &self.targets,
+            policy.as_ref(),
+        );
         cache.save(name, revision, report);
         Some(report)
     }
@@ -270,6 +266,57 @@ mod tests {
         let view = serde_json::to_string(&read(&snapshot, &settings, true).unwrap()).unwrap();
         assert!(view.contains("dependency"));
         assert!(!view.contains("private") && !view.contains("secret"));
+    }
+
+    #[test]
+    fn profile_kernel_catalog_recomputes_effective_policy_before_ranking() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "local.yaml";
+        let original = "mode: rule\nmixed-port: 7988\nrules: ['MATCH,DIRECT']";
+        std::fs::write(dir.path().join(name), original).unwrap();
+        let cache = Cache::default();
+        let snapshot = Snapshot {
+            targets: KernelKind::ALL.map(|kind| Target::pinned(kind, None, false)),
+            revision: [0; 32],
+            overlays: prism::overrides::OverrideMeta::default(),
+        };
+        let read = |settings: &Settings| {
+            assert!(snapshot
+                .report(&cache, dir.path(), name, None, settings, false)
+                .is_none());
+            let report = snapshot
+                .report(&cache, dir.path(), name, None, settings, true)
+                .unwrap();
+            assert!(snapshot
+                .report(&cache, dir.path(), name, None, settings, false)
+                .is_some());
+            serde_json::to_value(report).unwrap()
+        };
+        let mut settings = Settings::default();
+        let baseline = read(&settings);
+        assert_eq!(baseline["candidates"][0]["status"], "static");
+        settings.mode = Some("global".to_owned());
+        let global = read(&settings);
+        assert_eq!(global["candidates"][0]["status"], "blocked");
+        assert_eq!(global["candidates"][0]["detail"], "selection");
+        settings.mode = None;
+        for (tun, protect) in [(true, false), (false, true)] {
+            settings.tun_enabled = Some(tun);
+            settings.protect_during_disconnect = protect;
+            let guarded = read(&settings);
+            assert!(guarded["recommendation"].is_null());
+            assert!(guarded["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["status"] == "unknown" && item["detail"] == "policy"));
+        }
+        settings.protect_during_disconnect = false;
+        assert_eq!(read(&settings)["candidates"], baseline["candidates"]);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(name)).unwrap(),
+            original
+        );
     }
 
     #[test]
