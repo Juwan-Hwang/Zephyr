@@ -2951,13 +2951,6 @@ fn set_ui_scale(app: tauri::AppHandle, scale: f64) -> Result<f64, String> {
 // This is a false positive — cargo build/clippy sets OUT_DIR correctly and compiles fine.
 #[allow(rust_analyzer::proc_macro_unresolved)]
 pub fn run() {
-    // An elevated relaunch (TUN on Windows) waits here for the instance it
-    // replaces, before the single-instance plugin would hand it back to it.
-    #[cfg(target_os = "windows")]
-    {
-        elevation::wait_for_replaced_instance();
-    }
-
     #[cfg(target_os = "linux")]
     {
         let has_dri_access = std::fs::read_dir("/dev/dri")
@@ -3071,28 +3064,19 @@ pub fn run() {
     // other's profile into their cores. Quit the installed app to run dev.
     #[cfg(desktop)]
     {
-        // An elevated relaunch whose predecessor would not exit skips it: the
-        // plugin would hand this launch back to that instance.
+        // While Zephyr runs elevated the plugin can't see it from here.
         #[cfg(target_os = "windows")]
-        let single_instance = !elevation::predecessor_survived();
-        #[cfg(not(target_os = "windows"))]
-        let single_instance = true;
-        if single_instance {
-            // While Zephyr runs elevated the plugin can't see it from here.
-            #[cfg(target_os = "windows")]
-            elevation::forward_to_elevated_instance();
-            builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-                if app.try_state::<StartupPolicy>().is_none() {
-                    return;
-                }
-                // Focus the existing window, or recreate it if the webview is dead.
-                show_or_recreate_main_window(app);
-                // Forward deep link arguments from the second instance to the first.
-                for arg in args {
-                    deep_link::emit_deep_link(app, &arg);
-                }
-            }));
-        }
+        elevation::forward_to_elevated_instance();
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if app.try_state::<StartupPolicy>().is_none() {
+                return;
+            }
+            // Focus the existing window, or recreate it if the webview is dead.
+            show_or_recreate_main_window(app);
+            for arg in args {
+                deep_link::emit_deep_link(app, &arg);
+            }
+        }));
     }
 
     builder = builder
@@ -3189,15 +3173,9 @@ pub fn run() {
                     );
                 });
             }
-            // The relaunch wait ran before logging existed: log what it did now.
+            // The single-instance plugin's window exists by now.
             #[cfg(target_os = "windows")]
-            crate::elevation::log_forced_replacement();
-            // The single-instance plugin's window exists by now (unless it was
-            // left out because the replaced instance survived).
-            #[cfg(target_os = "windows")]
-            if !crate::elevation::predecessor_survived() {
-                crate::elevation::allow_forwarding_from_unelevated();
-            }
+            crate::elevation::allow_forwarding_from_unelevated();
 
             // `patch_settings` persists `encrypt_configs` before it transforms the
             // profiles, so a crash or a failed write in that batch leaves files in
@@ -3697,9 +3675,7 @@ pub fn run() {
             disable_tun_cmd,
             grant_linux_tun_permission,
             elevation::is_process_elevated,
-            elevation::can_elevate_as_self,
             deep_link::take_pending_deep_links,
-            elevation::restart_as_admin_cmd,
             core_manager::core::tun_manager::apply_windows_tcp_optimizations,
             // Network Optimization commands
             core_manager::core::network_optim::apply_network_optimizations,
@@ -3898,11 +3874,8 @@ pub fn run() {
                 // restart): the system proxy is turned off before the core
                 // goes, or it stays on toward a closed port until Zephyr runs
                 // again. Zephyr keeps owning it, so the next start turns it
-                // back on, as after the administrator relaunch. A quit or a
-                // relaunch set the exit flag before this and has already dealt
-                // with the proxy (the relaunch can leave it on on purpose):
-                // that is left as it is. The flag first: a restore still in
-                // flight must not turn the proxy back on.
+                // back on. An explicit quit already handled the proxy. Set the
+                // flag first so an in-flight restore cannot turn it back on.
                 #[cfg(target_os = "windows")]
                 {
                     webview_recovery::stop_watchdog();
@@ -3910,9 +3883,7 @@ pub fn run() {
                         .try_state::<ExplicitExitFlag>()
                         .is_some_and(|flag| flag.0.swap(true, std::sync::atomic::Ordering::SeqCst));
                     if !explicit {
-                        if let Err(e) =
-                            sys_proxy::suspend_sys_proxy(handle, sys_proxy::SuspendFor::Exit)
-                        {
+                        if let Err(e) = sys_proxy::suspend_sys_proxy(handle) {
                             emit_warn!(
                                 System,
                                 SYS_PROXY_FAILED,

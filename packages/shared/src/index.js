@@ -119,11 +119,8 @@ const tunCommands = {
     GET_TUN_SERVICE_STATUS: "get_tun_service_status",
     INSTALL_TUN_SERVICE: "install_tun_service",
     UNINSTALL_TUN_SERVICE: "uninstall_tun_service",
-    // Windows: TUN needs an elevated process, so the app relaunches itself
-    // through UAC (the counterpart of the two commands above).
+    // Desktop token only. A service-owned device has independent evidence.
     IS_PROCESS_ELEVATED: "is_process_elevated",
-    CAN_ELEVATE_AS_SELF: "can_elevate_as_self",
-    RESTART_AS_ADMIN: "restart_as_admin_cmd",
     APPLY_WINDOWS_TCP_OPTIMIZATIONS: "apply_windows_tcp_optimizations",
 };
 Object.defineProperty(tunCommands, "KILL_ALL_KERNELS_AS_ROOT", {

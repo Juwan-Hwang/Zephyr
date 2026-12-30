@@ -76,6 +76,15 @@ const TUN_RETIRED: &str = "TUN_RECORD_RETIRED: the observed core is no longer cu
 const TUN_UNKNOWN: &str = "TUN_UPDATE_UNCONFIRMED: controller did not confirm the change";
 const TUN_REFUSED: &str = "Core rejected TUN mode change";
 
+// Windows owns both directions through a checked host handoff. Neither a
+// matching RunRef nor a stopped retry authorizes an independent device write.
+fn require_inline_tun() -> Result<(), String> {
+    if cfg!(windows) {
+        return Err(TUN_RETIRED.to_owned());
+    }
+    Ok(())
+}
+
 fn read_runtime_tun(writer: &crate::kernel::control::Writer<'_>) -> Option<bool> {
     let (status, bytes) = writer
         .send(
@@ -158,6 +167,7 @@ pub(crate) async fn apply_runtime_tun(
 ) -> Result<Option<bool>, String> {
     use crate::kernel::commands;
     commands::write_bundled(app, window, run, TUN_UNKNOWN, move |host, writer| {
+        require_inline_tun()?;
         #[cfg(target_os = "linux")]
         crate::kernel::supervisor::federation::require_standalone(host)?;
         let state = host.state::<super::CoreState>();
@@ -2008,14 +2018,11 @@ pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<bool, String> {
     Ok(record_tun_disabled(&app))
 }
 
-/// Tauri command to disable TUN mode on non-macOS platforms
-/// TUN mode is handled differently on Windows/Linux and doesn't require root
+/// Legacy config-only disable. Windows uses a checked device handoff instead.
 #[tauri::command]
 #[cfg(not(target_os = "macos"))]
 #[allow(clippy::needless_pass_by_value)]
 pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<(), String> {
-    // On Windows/Linux, TUN is handled via config change, no need for root kill
-    // Just update the config
     tokio::task::spawn_blocking(move || set_tun_enabled_internal(&app, false))
         .await
         .map_err(|error| format!("TUN config task failed: {error}"))??;
@@ -2031,27 +2038,13 @@ pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<(), String> {
 /// `save_settings` / `patch_settings` use: a concurrent writer cannot land in
 /// between, and a failed write leaves memory unchanged.
 pub fn sync_tun_settings(app: &AppHandle, enable: bool) -> Result<(), String> {
-    sync_tun_settings_with_epoch(app, enable).map(|_| ())
-}
-
-/// [`sync_tun_settings`], returning the override it dropped and the
-/// live-state generation the drop produced, both read under the same lock
-/// as the drop: a reconciliation that publishes right before is the value
-/// returned (not lost to an older snapshot), and one right after cannot be
-/// mistaken for the drop.
-pub fn sync_tun_settings_with_epoch(
-    app: &AppHandle,
-    enable: bool,
-) -> Result<(Option<bool>, u64), String> {
     crate::commit_settings(app, |s| s.tun_enabled = Some(enable))?;
     // The preference a TUN flow just recorded is the state the core
     // is in (or is about to be restarted into) on the user's own
     // behalf, so a live override an override script left behind must
     // not shadow it.
-    let mut guard = lock_live_tun_override();
-    let dropped = guard.0.take();
-    guard.1 = guard.1.wrapping_add(1);
-    Ok((dropped, guard.1))
+    clear_live_tun_override();
+    Ok(())
 }
 
 /// Record TUN as off after the root core is already gone.
@@ -2164,6 +2157,7 @@ fn record_tun_in_yaml(source: &str, enable: bool) -> Result<String, String> {
 
 /// Update TUN enable setting in `run_config.yaml` (without restarting core)
 pub fn set_tun_enabled_internal(app: &AppHandle, enable: bool) -> Result<(), String> {
+    require_inline_tun()?;
     let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))
         .map_err(|error| tun_config_lock_error(&error))?;
     let stop_epoch = super::core_process::user_stop_count();
@@ -2260,6 +2254,7 @@ pub(crate) async fn record_tun_enabled(
             return Err(TUN_RETIRED.to_owned());
         }
         return commands::write_bundled(app, window, expected, UNKNOWN, move |host, writer| {
+            require_inline_tun()?;
             let actual = read_runtime_tun(writer).ok_or(UNKNOWN)?;
             let _cleanup = super::core_process::RUN_CONFIG_CLEANUP_LOCK
                 .lock()
@@ -2313,6 +2308,7 @@ pub(crate) async fn record_tun_enabled(
             }
         });
     }
+    require_inline_tun()?;
     let start = super::CORE_START_LOCK
         .try_lock()
         .map_err(|_busy| TUN_RETIRED)?;
@@ -2528,12 +2524,8 @@ pub fn init_tun_mode_from_config(app: &AppHandle) -> Result<(), String> {
     let content =
         std::fs::read_to_string(&config_file).map_err(|e| format!("Failed to read config: {e}"))?;
 
-    // Check if TUN is enabled in config. On Windows an elevated session leaves
-    // `tun: enable: true` behind, but a normal launch starts the core without
-    // TUN (see `Settings::to_global_prefs`): the flag must say so too. The
-    // other way round, the normal instance that relaunched as administrator
-    // wrote `tun: false`, and the elevated core starts with the saved
-    // preference instead: follow that preference when there is one.
+    // A previous Windows service run may leave TUN enabled on disk. An
+    // ordinary launch has no such authority (see `Settings::to_global_prefs`).
     let in_config = extract_tun_enabled_from_yaml(&content);
     #[cfg(target_os = "windows")]
     let tun_enabled = crate::elevation::is_elevated()

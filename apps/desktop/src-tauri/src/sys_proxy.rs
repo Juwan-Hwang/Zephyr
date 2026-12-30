@@ -126,7 +126,7 @@ fn check_wake_marker(
 /// `server` is the address the running core listens on, when the caller
 /// read one. The marker keeps the address of the core that set the proxy;
 /// a later core can listen elsewhere (the profile's port changed on disk
-/// before an administrator relaunch or a restart), and restoring the old
+/// before a restart), and restoring the old
 /// address would send other applications to a closed port. Without it the
 /// marker's address is used.
 ///
@@ -139,14 +139,12 @@ pub fn restore_sys_proxy(
     server: Option<String>,
     bypass: Option<String>,
 ) -> Result<(), String> {
-    // Held through the exit check and the enable, and by the relaunch's
+    // Held through the exit check and the enable, and by the session's
     // suspend: a restore that passed the check finishes before the suspend
     // turns the proxy off, so the suspend is the last change before the core
     // stops.
     let _transition = proxy_transition_lock();
-    // Shutting down (quit, or the administrator relaunch, which turns the proxy
-    // off on purpose and leaves the marker for the next instance): a guard
-    // check still in flight must not turn it back on toward a stopped core.
+    // A guard check still in flight must not turn the proxy back on during exit.
     if app
         .try_state::<crate::ExplicitExitFlag>()
         .is_some_and(|flag| flag.0.load(std::sync::atomic::Ordering::SeqCst))
@@ -169,8 +167,7 @@ fn restore_target(owned: &str, current: Option<&str>) -> String {
         .to_owned()
 }
 
-/// Serializes a restore of the system proxy with the administrator
-/// relaunch's suspend of it.
+/// Serialize proxy restoration with suspension at session end.
 fn proxy_transition_lock() -> std::sync::MutexGuard<'static, ()> {
     static TRANSITION: std::sync::Mutex<()> = std::sync::Mutex::new(());
     TRANSITION
@@ -1080,26 +1077,11 @@ fn suspend_action(marker: Option<&str>, enabled: Option<&str>, active: Option<&s
     }
 }
 
-/// Why [`suspend_sys_proxy`] runs, which decides what it does when the proxy
-/// is Zephyr's but its ownership marker cannot be written.
-#[cfg(target_os = "windows")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SuspendFor {
-    /// A relaunch into another instance, which starts right away: the proxy
-    /// stays on, toward the address that instance starts its core on.
-    Relaunch,
-    /// Windows ending the session (sign-out, shutdown, restart): Zephyr may
-    /// not run again for a long time, so the proxy goes off all the same and
-    /// the next start leaves it off.
-    Exit,
-}
-
-/// Turn the system proxy off for a restart into another instance or for the
-/// end of the session, keeping the ownership marker so the next instance
+/// Turn the system proxy off at session end, keeping the marker so the next instance
 /// restores it (the crash-recovery path). A proxy Zephyr does not own (no
 /// marker, or another server active) is left alone.
 #[cfg(target_os = "windows")]
-pub fn suspend_sys_proxy(app: &AppHandle, reason: SuspendFor) -> Result<(), String> {
+pub fn suspend_sys_proxy(app: &AppHandle) -> Result<(), String> {
     let _transition = proxy_transition_lock();
     let marker = read_ownership(app);
     let enabled = enabled_server_slot().clone();
@@ -1119,30 +1101,11 @@ pub fn suspend_sys_proxy(app: &AppHandle, reason: SuspendFor) -> Result<(), Stri
                     // An older marker would have the next instance put back
                     // an older address.
                     remove_ownership(app);
-                    match reason {
-                        // Without a marker the next instance would leave the
-                        // proxy off. Left on, it points at the same address
-                        // the next instance starts its core on, so it works
-                        // again then.
-                        SuspendFor::Relaunch => {
-                            emit_warn!(
-                                System,
-                                SYS_PROXY_FAILED,
-                                "Leaving the system proxy on for the relaunch: its ownership could not be recorded"
-                            );
-                            return Ok(());
-                        }
-                        // Left on, it would point at a stopped core until
-                        // Zephyr runs again, and no program using it could
-                        // connect. Off, the next start does not turn it back on.
-                        SuspendFor::Exit => {
-                            emit_warn!(
-                                System,
-                                SYS_PROXY_FAILED,
-                                "Turning the system proxy off on exit without recording its ownership: the next start leaves it off"
-                            );
-                        }
-                    }
+                    emit_warn!(
+                        System,
+                        SYS_PROXY_FAILED,
+                        "Turning the system proxy off on exit without recording its ownership: the next start leaves it off"
+                    );
                 }
             }
             // The marker stays as it is: removing and rewriting it could lose it.
