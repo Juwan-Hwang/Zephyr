@@ -3636,6 +3636,7 @@ pub fn run() {
             kernel::prepared::switch_kernel,
             kernel::prepared::undo_kernel_switch,
             kernel::prepared::activate_kernel_profile,
+            kernel::prepared::switch_bundled_tun,
             kernel::prepared::cancel_kernel_preflight,
             start_core,
             stop_core,

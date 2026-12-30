@@ -35,6 +35,9 @@ use zephyr_kernel_install::{
     recovery::{BundledLaunch, Store},
 };
 
+#[cfg(windows)]
+pub(super) mod device;
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Remembered {
@@ -622,11 +625,40 @@ pub(super) struct AdmissionFault {
     pub busy: std::sync::atomic::AtomicBool,
 }
 
+enum BundledRequest {
+    Profile(Arc<managed::Request>),
+    #[cfg(windows)]
+    Device {
+        generation: u64,
+    },
+}
+
+impl BundledRequest {
+    fn guard(&self, app: &AppHandle) -> Result<(), Issue> {
+        match self {
+            Self::Profile(request) => super::admission::request(app, request).map(|_| ()),
+            #[cfg(windows)]
+            Self::Device { .. } => super::admission::desktop(app),
+        }
+    }
+
+    fn confirm(&self, app: &AppHandle, edit: &providers::recovery::Binding) -> Result<(), Issue> {
+        match self {
+            Self::Profile(request) if request.host_revision == edit.host_revision => {
+                confirm(app, request)
+            }
+            Self::Profile(_) => Err(Issue::Stale),
+            #[cfg(windows)]
+            Self::Device { generation } => device::confirm(app, edit, *generation),
+        }
+    }
+}
+
 pub(super) struct BundledPlan {
     activation: providers::recovery::Binding,
     ticket: AdmissionTicket<PreparedChange, super::NativeDraft>,
     base: Base,
-    request: Arc<managed::Request>,
+    request: BundledRequest,
     profile_file: zephyr_kernel_install::ProviderFile,
     profiles_dir: std::path::PathBuf,
     candidate: Candidate<bundled::Binding, bundled::Fallback>,
@@ -740,7 +772,7 @@ impl BundledPlan {
             activation,
             ticket,
             base,
-            request,
+            request: BundledRequest::Profile(request),
             profile_file,
             profiles_dir: paths.profiles_dir,
             candidate,
@@ -748,6 +780,17 @@ impl BundledPlan {
     }
 
     pub(super) fn run(self, app: &AppHandle) -> Result<HandoffResult, HandoffError> {
+        self.run_with(app, None)
+    }
+
+    fn run_with(
+        self,
+        app: &AppHandle,
+        prior: Option<(
+            super::previous::Origin,
+            zephyr_kernel_install::recovery::SealedSnapshot,
+        )>,
+    ) -> Result<HandoffResult, HandoffError> {
         use crate::core_manager::core::core_process::user_stopped_since;
         use crate::core_manager::CoreState;
         use crate::kernel::prepared::admission::Lifecycle;
@@ -768,13 +811,18 @@ impl BundledPlan {
         // the projected preference to the committed host only after persistence.
         let pending = std::cell::Cell::new(true);
         let allowed = |binding: &bundled::Binding| {
-            super::admission::request(app, &request)
+            request
+                .guard(app)
                 .map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
-            if Some(binding.host) != request.host_revision {
+            if Some(binding.host) != self.activation.host_revision
+                || binding.elevated != self.activation.elevated
+                || binding.device_switch() != self.activation.device.is_some()
+            {
                 return Err(std::io::ErrorKind::InvalidData.into());
             }
             if pending.get() {
-                return confirm(app, &request)
+                return request
+                    .confirm(app, &self.activation)
                     .map_err(|_issue| std::io::ErrorKind::PermissionDenied.into());
             }
             confirm_published(app, &self.activation)
@@ -788,8 +836,11 @@ impl BundledPlan {
             }
             Ok(())
         };
-        let (origin, sealed) = super::previous::Origin::prepare(app, base, &home, &key)
-            .map_err(|issue| HandoffError::Admission(issue.into()))?;
+        let (origin, sealed) = match prior {
+            Some((origin, sealed)) => (origin, Some(sealed)),
+            None => super::previous::Origin::prepare(app, base, &home, &key)
+                .map_err(|issue| HandoffError::Admission(issue.into()))?,
+        };
         let state = app.state::<CoreState>();
         let mut store = Store::acquire(&home).map_err(|_disk| Failure::Frozen)?;
         let journal_before = store.read().map_err(|_disk| Failure::Frozen)?;
@@ -844,11 +895,16 @@ impl BundledPlan {
             .map_err(managed::Error::from)
             .and_then(|()| {
                 lifecycle_guard.with_config(|| {
-                    super::admission::request(app, &request)?;
+                    request.guard(app)?;
+                    if self.activation.device.is_some()
+                        && super::admission::bundled_source(app)? == self.activation.elevated
+                    {
+                        return Err(Issue::Stale.into());
+                    }
                     self.profile_file
                         .revalidate(&self.profiles_dir, &|| !stopping())
                         .map_err(|_error| Issue::Stale)?;
-                    confirm(app, &request)?;
+                    request.confirm(app, &self.activation)?;
                     let current = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
                     if origin.current(&current)? != host.snapshot() {
                         return Err(Issue::Stale.into());
@@ -900,7 +956,7 @@ impl BundledPlan {
                 self.profile_file
                     .revalidate(&self.profiles_dir, &|| !stopping())
                     .map_err(|_source| Issue::Stale)?;
-                confirm(app, &request)?;
+                request.confirm(app, &self.activation)?;
                 let write = self.activation.writes_settings();
                 if write {
                     cold::preference::commit(app, &self.activation)

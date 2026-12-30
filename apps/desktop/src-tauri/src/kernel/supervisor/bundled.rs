@@ -426,7 +426,6 @@ impl Observation {
         id: [u8; 16],
         active: &dyn Fn() -> bool,
     ) -> io::Result<(Fallback, SealedSnapshot)> {
-        let launch = &self.verified.launch;
         let saved = &self.verified.capture;
         if !active() || !self.verified.matches() {
             return Err(stale());
@@ -435,17 +434,39 @@ impl Observation {
             id,
             run: saved.peer.run.durable().map_err(|_id| stale())?,
         };
+        let binding = self.binding(snapshot, host, dependencies.clone())?;
+        if binding.elevated && self.facts.tun_enabled != Fact::Observed(true) {
+            return Err(stale());
+        }
+        let fallback = self.check(
+            root,
+            binding,
+            Arc::clone(&saved.text),
+            self.verified.device(),
+            active,
+        )?;
+        let sealed = fallback.seal(key, id)?;
+        if !active() || !self.verified.matches() {
+            return Err(stale());
+        }
+        Ok((fallback, sealed))
+    }
+
+    fn binding(
+        &self,
+        snapshot: Snapshot,
+        host: [u8; 32],
+        dependencies: BTreeMap<String, [u8; 32]>,
+    ) -> io::Result<Binding> {
+        let saved = &self.verified.capture;
         let Fact::Kernel(mode) = self.facts.mode else {
             return Err(stale());
         };
-        let pool = effective_dns(&saved.text, saved.overlay)?
-            .checked_pool(root, &launch.paths().home)
-            .map_err(io::Error::other)?;
-        let binding = Binding {
+        Ok(Binding {
             snapshot,
             host,
             elevated: self.verified.device().is_some(),
-            dependencies: dependencies.clone(),
+            dependencies,
             mode,
             port: saved.port,
             secret: saved.secret.clone(),
@@ -455,22 +476,37 @@ impl Observation {
             topology: Some(topology(&self.choices)?),
             selections: self.choices.selections(),
             activation: None,
-        };
+        })
+    }
+
+    fn check(
+        &self,
+        root: &Path,
+        binding: Binding,
+        text: Arc<AcceptedText>,
+        device: Option<&zephyr_kernel::managed::TunPlan>,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Fallback> {
+        let launch = &self.verified.launch;
+        let saved = &self.verified.capture;
+        if binding.elevated != device.is_some() || !active() || !self.verified.matches() {
+            return Err(stale());
+        }
+        let pool = effective_dns(&text, saved.overlay)?
+            .checked_pool(root, &launch.paths().home)
+            .map_err(io::Error::other)?;
         let bound = binding.encode()?;
         let source = BundledSource {
             profile: &saved.profile.name,
             context: &bound,
             original: saved.profile.original.as_bytes(),
-            base: saved.text.base(),
-            effective: saved.text.effective(),
-            delivered: saved.text.delivered().as_bytes(),
+            base: text.base(),
+            effective: text.effective(),
+            delivered: text.delivered().as_bytes(),
         };
         let speed = binding.speed.as_ref().map(Speed::proof);
-        let check = if let Some(plan) = self.verified.device() {
-            if self.facts.tun_enabled != Fact::Observed(true)
-                || !dependencies.is_empty()
-                || pool.is_some()
-            {
+        let check = if let Some(plan) = device {
+            if !binding.dependencies.is_empty() || pool.is_some() {
                 return Err(stale());
             }
             BundledCheck::prepare_hosted(
@@ -486,25 +522,72 @@ impl Observation {
                 root,
                 Arc::clone(launch),
                 &source,
-                dependencies,
+                &binding.dependencies,
                 speed.as_ref(),
                 active,
             )?
         };
-        let sealed = check.seal(&source, key, id)?;
-        if !active() || !self.verified.matches() {
+        Ok(Fallback {
+            pool,
+            binding,
+            check,
+            text,
+            network: saved.network,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn prepare_device(
+        &self,
+        root: &Path,
+        owner: ProcessOwner,
+        device: crate::kernel::providers::recovery::DeviceEdit,
+        host: [u8; 32],
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<(ProfileBinding, Fallback)> {
+        let saved = &self.verified.capture;
+        let enable = !self.verified.hosted();
+        if !active() || !self.verified.matches() || saved.overlay {
             return Err(stale());
         }
-        Ok((
-            Fallback {
-                pool,
-                binding,
-                check,
-                text: Arc::clone(&saved.text),
-                network: saved.network,
-            },
-            sealed,
-        ))
+        let text = Arc::new(device_text(&saved.text, enable)?);
+        let snapshot = Snapshot {
+            id: uuid::Uuid::new_v4().into_bytes(),
+            run: owner.run.durable().map_err(|_run| stale())?,
+        };
+        let edit = ProfileBinding {
+            profile: saved.profile.name.clone(),
+            build: Box::new(self.verified.launch.identity().clone()),
+            elevated: enable,
+            host_revision: Some(host),
+            device: Some(device),
+            scope: Sha256::digest(text.delivered().as_bytes()).into(),
+            source_revision: Sha256::digest(saved.profile.original.as_bytes()).into(),
+            intent_revision: owner.operation,
+            preference: None,
+            activation: None,
+            selection_revision: None,
+        };
+        let mut binding = self.binding(snapshot, host, BTreeMap::new())?;
+        binding.elevated = enable;
+        binding.activation = Some(Box::new(edit.clone()));
+        listeners(&text, &binding)?;
+        let plan = if enable {
+            let (plan, _) = zephyr_kernel::managed::TunPlan::from_bundled(
+                text.delivered().as_bytes(),
+                zephyr_kernel::Platform::current(),
+                binding.speed.as_ref().map(Speed::proof).as_ref(),
+            )
+            .ok_or_else(stale)?;
+            Some(plan)
+        } else {
+            None
+        };
+        let candidate = self.check(root, binding, text, plan.as_ref(), active)?;
+        if candidate.pool.is_some() || !active() || !self.verified.matches() {
+            return Err(stale());
+        }
+        Ok((edit, candidate))
     }
 }
 
@@ -657,7 +740,7 @@ pub struct Binding {
 impl Binding {
     // A profile activation has no observed topology. A recovery snapshot
     // has no activation. Only a live device switch must have both.
-    pub(super) const fn device_switch(&self) -> bool {
+    pub(crate) const fn device_switch(&self) -> bool {
         self.topology.is_some() && self.activation.is_some()
     }
 
@@ -794,6 +877,20 @@ impl Binding {
     fn encode(&self) -> io::Result<Vec<u8>> {
         serde_json::to_vec(&("zephyr/bundled-host/v2", self)).map_err(|_json| stale())
     }
+}
+
+#[cfg(any(windows, all(test, target_os = "linux")))]
+fn device_text(saved: &AcceptedText, enable: bool) -> io::Result<AcceptedText> {
+    let mut text = AcceptedText::new(device_document(saved.base(), enable)?);
+    text.profile.clone_from(&saved.profile);
+    text.speed.clone_from(&saved.speed);
+    if let Some(input) = &saved.dns_input {
+        text.dns_input = Some(device_document(input, enable)?);
+    }
+    if let Some(projection) = &saved.projection {
+        text.projection = Some(device_document(projection, enable)?);
+    }
+    Ok(text)
 }
 
 /// Only an explicit full-device request may supply missing protection
@@ -1608,6 +1705,33 @@ pub(crate) mod tests {
     use super::*;
     use std::{fs, net::TcpListener, path::PathBuf, process::Stdio, time::Duration};
     use zephyr_kernel::Platform;
+
+    #[test]
+    fn device_edit_keeps_each_accepted_layer_and_drops_the_wake_override() -> io::Result<()> {
+        let mut original = AcceptedText::new("mode: rule\n");
+        original.profile = Some(Arc::new(ProfileSource {
+            name: "test.yaml".into(),
+            original: "mode: rule\n".into(),
+        }));
+        original.wake_tun = Some(false);
+        original.dns_input = Some("mode: global\n".into());
+        original.projection = Some("mode: direct\n".into());
+        let next = device_text(&original, true)?;
+        assert!(next.profile == original.profile);
+        assert_eq!(next.wake_tun, None);
+        assert_eq!(next.base(), device_document(original.base(), true)?);
+        assert_eq!(
+            next.effective(),
+            device_document(original.effective(), true)?
+        );
+        assert_eq!(
+            next.delivered(),
+            device_document(original.delivered(), true)?
+        );
+        original.dns_input = Some(next.effective().into());
+        assert!(device_text(&original, true).is_err());
+        Ok(())
+    }
 
     #[test]
     fn device_projection_preserves_policy_and_refuses_weaker_explicit_settings() -> io::Result<()> {

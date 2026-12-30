@@ -658,6 +658,30 @@ pub(crate) async fn activate_kernel_profile(
 }
 
 #[tauri::command]
+pub(crate) async fn switch_bundled_tun(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    run: super::commands::ExpectedRun,
+    enable: bool,
+    on_started: tauri::ipc::Channel<String>,
+) -> Result<admission::HandoffResult, native::ActivationFailure> {
+    require_main(&window).map_err(|reason| native::ActivationFailure::Blocked {
+        reason: reason.into(),
+    })?;
+    #[cfg(windows)]
+    {
+        profile::device::switch(app, &run, enable, on_started).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, run, enable, on_started);
+        Err(native::ActivationFailure::Blocked {
+            reason: check::Blocked::UnsupportedTarget,
+        })
+    }
+}
+
+#[tauri::command]
 pub(crate) async fn undo_kernel_switch(
     app: AppHandle,
     window: tauri::WebviewWindow,

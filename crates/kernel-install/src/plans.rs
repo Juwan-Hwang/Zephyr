@@ -62,6 +62,14 @@ impl<T, D> Work<T, D> {
                 Stage::Ready(deadline, candidate)
             })
     }
+
+    /// A native confirmation can keep its candidate on the preparing worker.
+    /// Never expose a second, claimable copy while the dialog is open.
+    pub fn claim_inline(self) -> Result<AdmissionTicket<T, D>, PlanError> {
+        self.plans
+            .finish(&self.operation, Instant::now(), Stage::Claimed)?;
+        Ok(AdmissionTicket { guard: self })
+    }
 }
 
 impl<T, D> Drop for Work<T, D> {
@@ -547,6 +555,29 @@ impl<T, D> Plans<T, D> {
 mod tests {
     use super::*;
     const TARGET: KernelKind = KernelKind::SingBox;
+
+    #[test]
+    fn inline_confirmation_never_exposes_a_plan_or_outlives_its_owner() -> Result<(), PlanError> {
+        let plans = Arc::new(Plans::<u32>::default());
+        let ticket = plans.begin_work(TARGET, 1, 2)?.claim_inline()?;
+        assert!(matches!(plans.claim(TARGET, 2), Err(PlanError::Busy)));
+        assert!(plans.cancel(TARGET, 1)?);
+        assert_eq!(ticket.admit(), Err(PlanError::Superseded));
+        let old = plans.begin_work(TARGET, 3, 4)?.claim_inline()?;
+        let new = plans.begin_work(TARGET, 3, 4)?.claim_inline()?;
+        assert_eq!(old.admit(), Err(PlanError::Superseded));
+        new.check()?;
+        assert_eq!(
+            new.admit_at(Instant::now() + PLAN_TTL),
+            Err(PlanError::Expired)
+        );
+        plans
+            .begin_background(TARGET, 5, 6)?
+            .claim_inline()?
+            .admit()?;
+        assert!(!plans.cancel(TARGET, 5)?);
+        Ok(())
+    }
 
     #[test]
     fn background_refresh_never_evicts_a_user_operation() -> Result<(), PlanError> {

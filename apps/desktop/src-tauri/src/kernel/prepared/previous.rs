@@ -41,6 +41,14 @@ pub(super) struct Previous<'a> {
 }
 
 impl Origin {
+    #[cfg(windows)]
+    pub(super) fn bundled(&self) -> Result<&bundled::Observation, Issue> {
+        match &self.evidence {
+            Some(Evidence::Ordinary(observation, _)) => Ok(observation),
+            _ => Err(Issue::Unconfirmed),
+        }
+    }
+
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(super) fn refresh_selections(
         app: &AppHandle,

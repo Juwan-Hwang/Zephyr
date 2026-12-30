@@ -368,7 +368,7 @@ fn denied() -> io::Error {
 
 /// Verify the source before taking lifecycle locks. Keep the actual file
 /// version through the last authorization, even for encrypted profiles.
-fn source(
+pub(super) fn source(
     home: &Path,
     profile: &str,
     expected: Revision,
