@@ -65,7 +65,7 @@ pub(crate) enum Blocked {
 
 // Keep all profile-controlled strings out of the IPC error. Indices refer
 // to the indicated section, never to the flattened provider list.
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Section {
     Rule,
@@ -82,7 +82,7 @@ enum Section {
     Translation,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 pub(crate) struct AuditLocation {
     section: Section,
     pub(super) code: ImpactCode,

@@ -3,10 +3,12 @@
 //! destination nor the settings to reverse can come from the webview.
 use super::{
     admission::{HandoffError, Lifecycle},
-    cold, install, native,
+    cold,
+    diagnostics::Trace,
+    install, native,
     previous::Origin,
     providers::recovery::Binding,
-    AppHandle, Base, CoreState, Issue, Previews, RunRef, Uuid,
+    AppHandle, Base, CoreState, Issue, KernelKind, Previews, RunRef,
 };
 use crate::{
     core_manager::core::{
@@ -30,6 +32,7 @@ use zephyr_kernel::recovery::{Journal, Snapshot};
 use zephyr_kernel_install::{plans::PLAN_TTL, recovery::Store};
 
 pub(super) struct Undo {
+    trace: Trace,
     base: Base,
     current: Snapshot,
     fallback: Arc<RecoverySource>,
@@ -48,6 +51,20 @@ impl Undo {
         app: &AppHandle,
         expected: &ExpectedRun,
         ask: impl FnOnce(String) -> bool,
+    ) -> Result<Self, Issue> {
+        let trace = Trace::begin_undo(app);
+        let result = Self::confirm(app, expected, ask, trace.clone());
+        if let Err(issue) = &result {
+            trace.blocked(issue);
+        }
+        result
+    }
+
+    fn confirm(
+        app: &AppHandle,
+        expected: &ExpectedRun,
+        ask: impl FnOnce(String) -> bool,
+        trace: Trace,
     ) -> Result<Self, Issue> {
         native::eligible(app)?;
         let state = app.state::<CoreState>();
@@ -86,11 +103,16 @@ impl Undo {
             | RecoveryAccess::Native(_)
             | RecoveryAccess::Managed { .. } => None,
         };
-        let name = match &fallback.access {
-            RecoveryAccess::Bundled(_) => zephyr_kernel::KernelKind::Mihomo.id(),
-            RecoveryAccess::Native(_) => "the previous unchanged native configuration",
-            RecoveryAccess::Managed { binding, .. } => binding.build.kind.id(),
+        let (kind, name) = match &fallback.access {
+            RecoveryAccess::Bundled(_) => (KernelKind::Mihomo, KernelKind::Mihomo.id()),
+            RecoveryAccess::Native(_) => {
+                (super::NATIVE, "the previous unchanged native configuration")
+            }
+            RecoveryAccess::Managed { binding, .. } => {
+                (binding.build.kind, binding.build.kind.id())
+            }
         };
+        trace.undo_target(kind);
         let edit = if reversal
             .as_ref()
             .is_some_and(|binding| binding.activation.is_some())
@@ -110,6 +132,7 @@ impl Undo {
         }
         base.require(Base::read(app)?)?;
         Ok(Self {
+            trace,
             base,
             current,
             fallback,
@@ -220,6 +243,12 @@ impl Undo {
     }
 
     pub(super) fn run(self, app: &AppHandle) -> Result<RunRef, HandoffError> {
+        let result = self.restore(app);
+        self.trace.end_undo(&result);
+        result
+    }
+
+    fn restore(&self, app: &AppHandle) -> Result<RunRef, HandoffError> {
         let blocked = |issue: Issue| HandoffError::Admission(issue.into());
         self.check(app).map_err(blocked)?;
         let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
@@ -232,7 +261,7 @@ impl Undo {
             .destination(app, &store, &journal, &home, &key)
             .map_err(blocked)?;
         let owner = ProcessOwner {
-            operation: Uuid::new_v4().as_u64_pair().0,
+            operation: self.trace.operation(),
             ..ProcessOwner::primary(self.base.instance.checked_add(2).ok_or(Failure::Frozen)?)
         };
         let slot = app.state::<CoreState>();
@@ -254,6 +283,7 @@ impl Undo {
         let (standby, claim) = lifecycle
             .with_config(|| {
                 let standby = self.admit(app, &origin, plan)?;
+                self.trace.recovering();
                 let claim = Rollback {
                     store: &mut store,
                     expected: &journal,

@@ -13,7 +13,7 @@ const phases = new Map([
 ]);
 const hints = new Map([
     ['ready', 'kernelExtChecked'], ['stable', 'kernelApplied'], ['stopped', 'kernelStopped'],
-    ['rolled_back', 'kernelRolledBack'], ['build', 'kernelExtRepair'],
+    ['rolled_back', 'kernelRolledBack'], ['restored', 'kernelApplied'], ['build', 'kernelExtRepair'],
     ['recovery_failed', 'kernelRecoveryWarning'], ['frozen', 'kernelRecoveryWarning'],
     ['incompatible', 'kernelReviewRoutes'], ['check', 'kernelReviewRoutes'],
     ['dependency', 'kernelReviewRoutes'], ['permission', 'kernelReviewRoutes'],
@@ -26,7 +26,8 @@ function operation(item) {
     const row = document.createElement('li');
     row.className = 'border-t border-[var(--border-color)] pt-2 space-y-1 break-words';
     const title = document.createElement('strong');
-    title.textContent = [item.target ?? t('kernelUnconfirmed'), item.current ? t('kernelRunning') : ''].filter(Boolean).join(' · ');
+    title.textContent = [item.undo && t('kernelUndoSwitch'), item.target ?? t('kernelUnconfirmed'),
+        item.current && t('kernelRunning')].filter(Boolean).join(' · ');
     row.append(title);
     for (const step of item.steps) {
         const line = document.createElement('div');
@@ -42,7 +43,8 @@ function operation(item) {
     const hint = hints.get(item.steps.at(-1)?.code);
     const losses = repairMessage({ profile_loss: { ...item.counts, retain: item.counts?.retained } });
     const advice = document.createElement('p');
-    advice.textContent = [item.impact, losses, hint && t(hint)].filter(Boolean).join(' · ');
+    const location = repairMessage({ audit: item.audit });
+    advice.textContent = [item.audit?.code, location, losses, hint && t(hint)].filter(Boolean).join(' · ');
     row.append(advice);
 
     // Only a host-projected snapshot is eligible. Never stringify the local

@@ -1,7 +1,7 @@
 //! Ephemeral diagnostics. Never retain a request, a journal, or error text.
 use super::{
     admission::{HandoffError, HandoffResult},
-    check::Blocked,
+    check::{AuditLocation, Blocked},
     native::ActivationFailure,
     AppHandle, Base, Issue, KernelKind, Previews, Ready, Uuid,
 };
@@ -37,6 +37,8 @@ pub(super) enum Code {
     Observing,
     Stable,
     RolledBack,
+    #[cfg(target_os = "linux")]
+    Restored,
     Cancelled,
     Stale,
     Busy,
@@ -129,8 +131,9 @@ struct Summary<'a> {
 pub(crate) struct View {
     target: Option<KernelKind>,
     current: bool,
+    undo: bool,
     counts: Option<Counts>,
-    impact: Option<ImpactCode>,
+    audit: Option<AuditLocation>,
     steps: Vec<Step>,
     preview: String,
 }
@@ -138,9 +141,11 @@ pub(crate) struct View {
 struct Entry {
     plan: Uuid,
     change: Option<Change>,
+    undo: bool,
+    restored: Option<zephyr_kernel::recovery::Run>,
     target: Option<KernelKind>,
     counts: Option<Counts>,
-    impact: Option<ImpactCode>,
+    audit: Option<AuditLocation>,
     started: Instant,
     completed: Vec<Step>,
     pending: Option<Phase>,
@@ -151,9 +156,11 @@ impl Entry {
         Self {
             plan,
             change: None,
+            undo: false,
+            restored: None,
             target,
             counts: None,
-            impact: None,
+            audit: None,
             started: Instant::now(),
             completed: Vec::new(),
             pending: Some(Phase::Prepare),
@@ -192,6 +199,37 @@ impl Entry {
         true
     }
 
+    #[cfg(target_os = "linux")]
+    fn recovering(&mut self) {
+        if self.undo && self.pending == Some(Phase::Prepare) {
+            self.finish(Code::Ready);
+            self.pending = Some(Phase::Recover);
+            self.started = Instant::now();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn end_undo(&mut self, outcome: &Result<super::RunRef, HandoffError>) {
+        if !self.undo || self.pending.is_none() {
+            return;
+        }
+        let code = match outcome {
+            Ok(run) if self.pending == Some(Phase::Recover) => {
+                // Never associate a failed claim or the retired generation
+                // with this row. A user undo is not an observation event.
+                self.restored = run.durable().ok();
+                Code::Restored
+            }
+            Ok(_) => Code::Frozen,
+            Err(HandoffError::Admission(super::managed::Error::State(issue))) => issue.into(),
+            Err(HandoffError::Admission(super::managed::Error::Prepare(_))) => Code::Check,
+            Err(HandoffError::Transition(failure)) => {
+                Code::from(&ActivationFailure::from(HandoffError::Transition(*failure)))
+            }
+        };
+        self.finish(code);
+    }
+
     fn event(&mut self, code: Code) {
         let next = match (self.pending, code) {
             (Some(Phase::Handoff), Code::Observing) => Phase::Verify,
@@ -221,17 +259,19 @@ impl Entry {
             platform: std::env::consts::OS,
             target: self.target,
             counts: self.counts,
-            impact: self.impact,
+            impact: self.audit.map(|location| location.code),
             steps: &steps,
         })
         .map_err(|_json| Issue::Unavailable)?;
         Ok(View {
-            current: self
-                .change
-                .is_some_and(|change| Some(change.target.run) == active),
+            current: active.is_some_and(|run| {
+                self.restored == Some(run)
+                    || self.change.is_some_and(|change| change.target.run == run)
+            }),
             target: self.target,
+            undo: self.undo,
             counts: self.counts,
-            impact: self.impact,
+            audit: self.audit,
             steps,
             preview,
         })
@@ -275,6 +315,35 @@ pub(super) struct Trace {
 }
 
 impl Trace {
+    #[cfg(target_os = "linux")]
+    pub(super) fn begin_undo(app: &AppHandle) -> Self {
+        let mut entry = Entry::new(Uuid::new_v4(), None);
+        entry.undo = true;
+        let trace = Self::resume(app, entry.plan);
+        app.state::<Previews>().history.begin(entry);
+        trace
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn undo_target(&self, target: KernelKind) {
+        self.update(|entry| entry.target = Some(target));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) const fn operation(&self) -> u64 {
+        self.plan.as_u64_pair().0
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn recovering(&self) {
+        self.update(Entry::recovering);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn end_undo(&self, outcome: &Result<super::RunRef, HandoffError>) {
+        self.update(|entry| entry.end_undo(outcome));
+    }
+
     pub(super) fn begin(app: &AppHandle, plan: Uuid, target: Option<KernelKind>) -> Self {
         app.state::<Previews>()
             .history
@@ -323,7 +392,7 @@ impl Trace {
 
     pub(super) fn audit(&self, error: &Blocked) {
         if let Blocked::Audit(location) = error {
-            self.update(|entry| entry.impact = Some(location.code));
+            self.update(|entry| entry.audit = Some(*location));
         }
     }
 
@@ -457,6 +526,85 @@ mod tests {
         assert!(row.pending == Some(Phase::Verify));
         assert!(!row.view(Some(change(1).target.run))?.current);
         assert!(row.view(Some(change(2).target.run))?.current);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn undo_has_its_own_terminal_result_and_only_binds_a_successful_run() -> Result<(), Issue> {
+        use crate::kernel::supervisor::recovery::Failure;
+        let history = History::default();
+        let original = change(4);
+        let restored = super::super::RunRef::new(6, 0);
+        let active = restored.durable().map_err(|_session| Issue::Check)?;
+        history.begin(trial(original));
+        history.event(original, Code::Stable);
+        for outcome in [
+            Err(HandoffError::Transition(Failure::RecoveryFailed)),
+            Ok(restored),
+        ] {
+            let mut row = Entry::new(Uuid::new_v4(), Some(KernelKind::Mihomo));
+            row.undo = true;
+            row.recovering();
+            row.end_undo(&outcome);
+            row.end_undo(&Err(HandoffError::Transition(Failure::Frozen)));
+            history.begin(row);
+        }
+        history.event(original, Code::VerificationFailed);
+        let rows = history.0.into_inner().map_err(|_lock| Issue::Unavailable)?;
+        let views = rows
+            .iter()
+            .map(|row| row.view(Some(active)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [success, failed, previous] = views.as_slice() else {
+            return Err(Issue::Check);
+        };
+        assert!(success.current && success.undo && !failed.current && failed.undo);
+        assert!(!previous.current && !previous.undo);
+        for (view, code) in [(success, Code::Restored), (failed, Code::RecoveryFailed)] {
+            assert!(view
+                .steps
+                .iter()
+                .map(|s| (s.phase, s.code))
+                .eq([(Phase::Prepare, Code::Ready), (Phase::Recover, code),]));
+            assert!(!view.preview.contains(restored.session));
+        }
+        assert!(previous
+            .steps
+            .last()
+            .is_some_and(|s| s.code == Code::Stable));
+        Ok(())
+    }
+
+    #[test]
+    fn local_audit_coordinates_are_not_in_the_clipboard_projection() -> Result<(), Issue> {
+        use zephyr_kernel::managed::{AuditIssue, ProviderNode, RouteIssue};
+        let code = ImpactCode::ProtectionLost;
+        for issue in [
+            AuditIssue::Route(RouteIssue { source: 0, code }),
+            AuditIssue::Route(RouteIssue { source: 17, code }),
+            AuditIssue::Provider(
+                ProviderNode {
+                    provider: 2,
+                    member: 8,
+                },
+                code,
+            ),
+        ] {
+            let mut row = Entry::new(Uuid::new_v4(), Some(KernelKind::Xray));
+            row.audit = Some(issue.into());
+            row.finish(Code::Incompatible);
+            let view = row.view(None)?;
+            let local = serde_json::to_value(&view).map_err(|_json| Issue::Check)?;
+            assert_eq!(local["audit"], serde_json::json!(row.audit));
+            assert!(local["audit"]["index"].is_number());
+            let summary: serde_json::Value =
+                serde_json::from_str(&view.preview).map_err(|_json| Issue::Check)?;
+            assert_eq!(summary["impact"], "protection_lost");
+            for forbidden in ["audit", "section", "index", "member", "proxy_provider"] {
+                assert!(!view.preview.contains(forbidden));
+            }
+        }
         Ok(())
     }
 
