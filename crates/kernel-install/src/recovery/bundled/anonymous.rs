@@ -47,10 +47,6 @@ impl Trial {
         Ok(staged)
     }
 
-    pub(super) const fn file(&self) -> &File {
-        &self.file
-    }
-
     pub(super) fn confirm(&self) -> io::Result<()> {
         let meta = self.file.metadata()?;
         if meta.nlink() != 0
@@ -62,7 +58,7 @@ impl Trial {
         Ok(())
     }
 
-    pub(super) fn publish(&self, home: &File, rendered: &Path) -> io::Result<()> {
+    pub(super) fn publish(self, home: &File, rendered: &Path) -> io::Result<File> {
         self.confirm()?;
         let mut buffer = [0; 8192];
         let mut offset = 0;
@@ -80,7 +76,7 @@ impl Trial {
             fs::CWD,
             descriptor(&self.file),
             home,
-            super::super::name(rendered)?,
+            super::name(rendered)?,
             AtFlags::SYMLINK_FOLLOW,
         )?;
         let current = rendered.symlink_metadata()?;
@@ -90,7 +86,8 @@ impl Trial {
         }
         // Linking changed the inode metadata after the initial data sync.
         self.file.sync_all()?;
-        home.sync_all()
+        home.sync_all()?;
+        Ok(self.file)
     }
 }
 
@@ -182,8 +179,7 @@ mod tests {
         assert!(altered.publish(&dir, &draft).is_err());
         assert!(!draft.try_exists()?);
         let staged = Trial::new(&dir, MARKER.into())?;
-        staged.publish(&dir, &draft)?;
-        drop(staged);
+        drop(staged.publish(&dir, &draft)?);
         assert_eq!(home.path().read_dir()?.count(), 1);
         let other = Trial::new(&dir, b"other".as_slice().into())?;
         assert!(other.publish(&dir, &draft).is_err());

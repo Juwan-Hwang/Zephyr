@@ -1,7 +1,9 @@
 //! Linux rollback checks use the pinned static executable, an empty root
 //! and a private network namespace. No mutable state from the live home is
 //! mounted. Never retry without isolation when user namespaces are disabled.
-use super::{missing::Leaf, BundledLaunch, BundledReplay, BundledSource};
+use super::{
+    anonymous::Startup, missing::Leaf, BundledLaunch, BundledReplay, BundledRunFile, BundledSource,
+};
 use crate::{
     invalid, private_workspace,
     probe::{isolated_check, MAX_DEPENDENCIES, MAX_TOTAL},
@@ -11,17 +13,11 @@ use crate::{
 };
 use sha2::Digest as _;
 use std::{
-    collections::BTreeMap,
-    fs, io,
-    os::unix::fs::MetadataExt as _,
-    path::Path,
-    process::Command,
-    sync::{Arc, Mutex, MutexGuard},
+    collections::BTreeMap, fs, io, os::unix::fs::MetadataExt as _, path::Path, process::Command,
+    sync::Arc,
 };
 use zephyr_kernel::{mihomo::RollbackPorts, Kernel, LaunchMode};
 
-mod anonymous;
-use anonymous::{Startup, Trial};
 #[cfg(feature = "singbox")]
 mod comparison;
 #[cfg(feature = "singbox")]
@@ -331,114 +327,12 @@ pub struct BundledDelivery {
     startup: Arc<Startup>,
 }
 
-enum RunFileState {
-    Missing(Trial),
-    Publishing,
-    Pinned(ProviderFile),
-    Trial(Trial),
-    Retired,
-}
-
-/// The handoff owner retains this receipt even if startup fails after
-/// installing the file but before returning a live process.
-#[derive(Clone)]
-pub struct BundledRunFile {
-    launch: Arc<BundledLaunch>,
-    state: Arc<Mutex<RunFileState>>,
-}
-
-impl BundledRunFile {
-    fn state(&self) -> io::Result<MutexGuard<'_, RunFileState>> {
-        self.state.lock().map_err(|_lock| invalid())
-    }
-
-    fn confirm(&self) -> io::Result<()> {
-        let paths = self.launch.paths();
-        match &*self.state()? {
-            RunFileState::Pinned(file) => {
-                file.require_private()?;
-                ProviderFile::confirm_batch(std::slice::from_ref(file), &paths.home)
-            }
-            RunFileState::Missing(staged) | RunFileState::Trial(staged) => {
-                staged.confirm()?;
-                match paths.rendered.symlink_metadata() {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                    _ => Err(invalid()),
-                }
-            }
-            RunFileState::Publishing | RunFileState::Retired => Err(invalid()),
-        }
-    }
-
-    /// A draft appearing during observation invalidates promotion.
-    pub fn confirm_trial(&self) -> io::Result<()> {
-        self.launch.confirm()?;
-        if !matches!(*self.state()?, RunFileState::Trial(_)) {
-            return Err(invalid());
-        }
-        self.confirm()
-    }
-
-    /// The process starts from the separate controller-only file. Until the
-    /// journal releases the transition, no trial can occupy the ordinary path.
-    pub fn publish_after_promotion(&self) -> io::Result<()> {
-        let mut state = self.state()?;
-        if !matches!(*state, RunFileState::Trial(_)) {
-            return Err(invalid());
-        }
-        let RunFileState::Trial(trial) = std::mem::replace(&mut *state, RunFileState::Retired)
-        else {
-            return Err(invalid());
-        };
-        drop(state);
-        self.launch.confirm()?;
-        let paths = self.launch.paths();
-        trial.publish(&self.launch.installed.home, &paths.rendered)
-    }
-
-    /// Only after confirmed retirement, under the configuration writer.
-    pub fn retire(&self) -> io::Result<()> {
-        let mut state = self.state()?;
-        match std::mem::replace(&mut *state, RunFileState::Retired) {
-            RunFileState::Pinned(file) => {
-                self.launch.confirm()?;
-                file.retire_private(&self.launch.paths().home)
-            }
-            RunFileState::Missing(_) | RunFileState::Trial(_) => Ok(()),
-            RunFileState::Publishing | RunFileState::Retired => Err(invalid()),
-        }
-    }
-}
-
 impl BundledCheck {
-    fn pin(&self, active: &dyn Fn() -> bool) -> io::Result<ProviderFile> {
-        let paths = self.launch.paths();
-        let file = ProviderFile::verify(
-            &paths.home,
-            super::name(&paths.rendered)?,
-            sha2::Sha256::digest(&self.delivered).into(),
-            active,
-        )?;
-        file.require_private()?;
-        Ok(file)
-    }
-
     /// Before retirement, bind the current file version or prove absence.
     /// A different draft blocks the operation while the old process is live.
     pub fn bind(self, active: &dyn Fn() -> bool) -> io::Result<BundledDelivery> {
         self.confirm()?;
-        let state = match self.pin(active) {
-            Ok(file) => RunFileState::Pinned(file),
-            // Discover missing anonymous file support before retirement.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => RunFileState::Missing(
-                Trial::new(&self.launch.installed.home, Arc::clone(&self.delivered))?,
-            ),
-            Err(error) => return Err(error),
-        };
-        let file = BundledRunFile {
-            launch: Arc::clone(&self.launch),
-            state: Arc::new(Mutex::new(state)),
-        };
+        let file = BundledRunFile::bind(Arc::clone(&self.launch), &self.delivered, active)?;
         let startup = Arc::new(Startup::new(self.ports.closed())?);
         let delivery = BundledDelivery {
             check: self,
@@ -521,7 +415,7 @@ impl BundledDelivery {
     /// A new target is not an ordinary fallback. Keep its original bytes in
     /// a private transaction file even after the controller opens listeners.
     pub fn require_trial_slot(&self) -> io::Result<()> {
-        if !matches!(*self.file.state()?, RunFileState::Missing(_)) {
+        if !self.file.missing()? {
             return Err(invalid());
         }
         self.confirm()
@@ -544,41 +438,7 @@ impl BundledDelivery {
             }
         }
         self.confirm()?;
-        if !active() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let mut state = self.file.state()?;
-        if !trial && matches!(*state, RunFileState::Pinned(_)) {
-            drop(state);
-            return self.confirm();
-        }
-        if !matches!(*state, RunFileState::Missing(_)) {
-            return Err(invalid());
-        }
-        let RunFileState::Missing(staged) =
-            std::mem::replace(&mut *state, RunFileState::Publishing)
-        else {
-            return Err(invalid());
-        };
-        if trial {
-            *state = RunFileState::Trial(staged);
-            drop(state);
-        } else {
-            // Invalidate all clones while publishing. Do not run the caller's
-            // cancellation callback with the receipt locked during pinning.
-            drop(state);
-            let launch = &self.check.launch;
-            staged.publish(&launch.installed.home, &launch.paths().rendered)?;
-            let pinned = self.check.pin(active)?;
-            if !pinned.same_file(staged.file())? {
-                return Err(invalid());
-            }
-            let mut state = self.file.state()?;
-            if !matches!(*state, RunFileState::Publishing) {
-                return Err(invalid());
-            }
-            *state = RunFileState::Pinned(pinned);
-        }
+        self.file.install(&self.check.delivered, active, trial)?;
         self.confirm()
     }
 
@@ -587,10 +447,7 @@ impl BundledDelivery {
         if self.check.files.values().any(|pin| !pin.installed()) {
             return Err(invalid());
         }
-        if !matches!(
-            *self.file.state()?,
-            RunFileState::Pinned(_) | RunFileState::Trial(_)
-        ) {
+        if !self.file.installed()? {
             return Err(invalid());
         }
         self.confirm()?;

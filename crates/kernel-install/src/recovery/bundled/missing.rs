@@ -46,6 +46,63 @@ fn staging_name() -> io::Result<String> {
     Ok(format!(".restore-{}", hex::encode(id)))
 }
 
+/// The trial has no on-disk name before promotion. Unlike Linux's `O_TMPFILE`,
+/// these platforms need a short-lived exclusive file for the final rename.
+#[cfg(any(test, not(target_os = "linux")))]
+pub(super) struct Trial {
+    directory: (u64, u64),
+    bytes: std::sync::Arc<[u8]>,
+}
+
+#[cfg(any(test, not(target_os = "linux")))]
+impl Trial {
+    pub(super) fn new(home: &File, bytes: std::sync::Arc<[u8]>) -> io::Result<Self> {
+        let trial = Self {
+            directory: directory_id(home)?,
+            bytes,
+        };
+        trial.confirm()?;
+        Ok(trial)
+    }
+
+    pub(super) fn confirm(&self) -> io::Result<()> {
+        if !(1..=crate::recovery::codec::DOCUMENT).contains(&self.bytes.len()) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish(self, dir: &File, rendered: &Path) -> io::Result<File> {
+        let home = rendered.parent().ok_or_else(invalid)?;
+        let name = super::name(rendered)?;
+        let confirm = || {
+            if self.directory != directory_id(dir)?
+                || self.directory != directory_id(&parent(home, name)?)?
+            {
+                return Err(invalid());
+            }
+            Ok(())
+        };
+        confirm()?;
+        let installed = publish(
+            dir,
+            #[cfg(windows)]
+            home,
+            name,
+            &self.bytes,
+            confirm,
+        )?;
+        let digest = Sha256::digest(&self.bytes).into();
+        let current = ProviderFile::verify(home, name, digest, &|| true)?;
+        current.require_private()?;
+        if !current.same_file(&installed)? {
+            return Err(invalid());
+        }
+        confirm()?;
+        Ok(installed)
+    }
+}
+
 // Work relative to the original descriptor even if an ancestor is renamed.
 // Never remove a replacement that has taken over the staging name.
 #[cfg(unix)]
@@ -217,6 +274,36 @@ impl Leaf {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn trial_bytes_stay_in_memory_until_exclusive_publication() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let home = root.path();
+        let dir = super::super::open_root(home)?;
+        let other_dir = super::super::open_root(other.path())?;
+        let draft = home.join("run_config.yaml");
+        let redirected = other.path().join("run_config.yaml");
+        let bytes = b"secret: synthetic".as_slice();
+        let trial = || Trial::new(&dir, bytes.into());
+        assert!(Trial::new(&dir, [].as_slice().into()).is_err());
+        drop(trial()?);
+        assert!(trial()?.publish(&dir, &redirected).is_err());
+        assert!(trial()?.publish(&other_dir, &redirected).is_err());
+        assert_eq!(other.path().read_dir()?.count(), 0);
+        let first = trial()?;
+        let second = trial()?;
+        assert_eq!(home.read_dir()?.count(), 0);
+        fs::write(&draft, b"draft")?;
+        assert!(first.publish(&dir, &draft).is_err());
+        assert_eq!(fs::read(&draft)?, b"draft");
+        fs::remove_file(&draft)?;
+        drop(second.publish(&dir, &draft)?);
+        assert!(trial()?.publish(&dir, &draft).is_err());
+        assert_eq!(fs::read(&draft)?, bytes);
+        assert_eq!(home.read_dir()?.count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn late_cancellation_or_concurrent_draft_never_publishes_the_copy() -> io::Result<()> {
