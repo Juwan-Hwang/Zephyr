@@ -1,6 +1,8 @@
 //! Desktop-owned on-demand installations. Neither listing nor installing a build
 //! starts a session or takes a lifecycle lock.
 mod recovery;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) mod updates;
 
 use crate::{core_manager::resolve_app_paths, updater, SettingsState};
 use serde::Serialize;

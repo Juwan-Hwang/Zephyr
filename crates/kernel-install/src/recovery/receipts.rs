@@ -168,12 +168,24 @@ mod tests {
         plan.files.insert("libcronet.so".into(), pin);
         let build = VerifiedBuild::open_plan(home, plan)?;
         let expected = build.identity().clone();
+        let installed = build.receipt();
         build.remember_update(&key)?;
         drop(build);
         assert!(restore(&[0; 32], tag).is_err());
         assert!(restore(&key, "v1.14.12").is_err());
         assert!(restore(&key, "v1.15.0").is_err());
         let receipt = restore(&key, tag)?;
+        assert_ne!(installed.0.member, receipt.0.member);
+        assert_eq!(installed, receipt);
+        let mut resized = installed.clone();
+        resized.0.size += 1;
+        assert_ne!(resized, receipt);
+        let mut changed = installed;
+        changed
+            .0
+            .files
+            .insert("libcronet.so".into(), "0".repeat(64).try_into()?);
+        assert_ne!(changed, receipt);
         let resolve = |id| BuildReceipt::for_identity(home, &key, id);
         let pin = pinned_identity(&pinned_plan(kind)?)?;
         assert!(resolve(&pin)?.is_none());

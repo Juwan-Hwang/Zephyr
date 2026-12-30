@@ -256,8 +256,22 @@ fn pinned_identity(plan: &InstallPlan) -> io::Result<BuildIdentity> {
 
 /// Pinned or upstream-derived file pins. Only a verified build can issue a
 /// receipt. It has no public constructor or deserializer and holds no lease.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct BuildReceipt(InstallPlan);
+
+impl PartialEq for BuildReceipt {
+    fn eq(&self, other: &Self) -> bool {
+        // Both plans are host-local. Restoration reconstructs the local pins,
+        // not the upstream URL or the versioned paths inside the archive.
+        let (a, b) = (&self.0, &other.0);
+        a.kind == b.kind
+            && a.version == b.version
+            && a.expected_sha256 == b.expected_sha256
+            && a.size == b.size
+            && a.install_name == b.install_name
+            && a.files == b.files
+    }
+}
 
 impl BuildReceipt {
     /// Reacquire a lease and recheck every installed file before use.

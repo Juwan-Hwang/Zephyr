@@ -2,7 +2,11 @@
 //! member hashes from an archive matched against official metadata.
 use super::{BuildReceipt, Installations, State, UpdateInstall};
 use serde::Serialize;
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::{btree_map::Entry, BTreeMap},
+    path::Path,
+    sync::Arc,
+};
 use zephyr_kernel::KernelKind;
 use zephyr_kernel_install::{recover_updates, UpdateSlot};
 
@@ -68,16 +72,19 @@ impl Installations {
                 .is_some_and(|cell| Arc::ptr_eq(cell, &scan))
             {
                 for (tag, receipt) in receipts {
-                    state
-                        .updates
-                        .entry(kind)
-                        .or_default()
-                        .entry(tag)
-                        .or_insert(UpdateInstall {
-                            receipt,
-                            // Only inspect_extension's full file check can establish presence.
-                            last_present: false,
-                        });
+                    let Entry::Vacant(slot) = state.updates.entry(kind).or_default().entry(tag)
+                    else {
+                        continue;
+                    };
+                    // A retired archive can share this tag. Neither its cached
+                    // absence nor an in-flight read applies to this receipt.
+                    let key = (kind, Some(slot.key().clone()));
+                    slot.insert(UpdateInstall {
+                        receipt,
+                        last_present: false,
+                    });
+                    state.lookup.remove(&key);
+                    state.present.remove(&key);
                 }
             }
             drop(state);
