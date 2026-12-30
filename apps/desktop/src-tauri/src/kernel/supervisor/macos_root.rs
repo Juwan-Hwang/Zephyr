@@ -1,5 +1,5 @@
 use super::OwnedPid;
-use std::mem::{size_of, MaybeUninit};
+use std::mem::size_of;
 
 use std::path::Path;
 
@@ -8,32 +8,8 @@ pub(super) fn identity(pid: u32) -> Option<OwnedPid> {
 }
 
 pub(super) fn process_info(pid: u32) -> Option<(OwnedPid, u32)> {
-    let target = i32::try_from(pid).ok()?;
-    let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
-    let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
-    // SAFETY: proc_pidinfo receives a writable buffer sized for PROC_PIDTBSDINFO.
-    let count = unsafe {
-        libc::proc_pidinfo(
-            target,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    if count != size {
-        return None;
-    }
-    // SAFETY: the kernel reported that it filled the entire structure.
-    let data = unsafe { info.assume_init() };
-    if pid <= 1 || data.pbi_pid != pid {
-        return None;
-    }
-    let started_at = data
-        .pbi_start_tvsec
-        .checked_mul(1_000_000)?
-        .checked_add(data.pbi_start_tvusec)?;
-    (started_at > 0).then_some((OwnedPid { pid, started_at }, data.pbi_uid))
+    let (started_at, uid) = zephyr_service::darwin::peer::identity(pid)?;
+    Some((OwnedPid { pid, started_at }, uid))
 }
 
 /// Invoked after authorization with the privileges of the original app user.

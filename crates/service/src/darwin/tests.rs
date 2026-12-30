@@ -33,17 +33,22 @@ pub(crate) fn round_trip(start: &StartCore, inputs: &VerifiedInputs) -> Result<(
     std::thread::scope(|scope| {
         let server = scope.spawn(move || {
             let session = Arc::<Account<Child>>::default().connect();
-            serve(rx, session, |request, copy| {
-                assert_eq!(request, start);
-                assert!(inputs.members().eq(copy.members()));
-                assert!(inputs.delivered() == copy.delivered());
-                assert!(inputs.startup() == copy.startup());
-                let running = Arc::clone(&flag);
-                Ok(move || {
-                    running.store(true, Ordering::SeqCst);
-                    Ok(Child(running))
-                })
-            })
+            serve(
+                rx,
+                session,
+                || true,
+                |request, copy| {
+                    assert_eq!(request, start);
+                    assert!(inputs.members().eq(copy.members()));
+                    assert!(inputs.delivered() == copy.delivered());
+                    assert!(inputs.startup() == copy.startup());
+                    let running = Arc::clone(&flag);
+                    Ok(move || {
+                        running.store(true, Ordering::SeqCst);
+                        Ok(Child(running))
+                    })
+                },
+            )
         });
         exercise(tx, start, inputs, &live).map_err(|_client| ErrorCode::Internal)?;
         server
@@ -80,12 +85,30 @@ fn exercise(
 }
 
 #[test]
+fn revoked_desktop_is_disconnected_before_dispatch() -> Result<(), Box<dyn std::error::Error>> {
+    let (tx, rx) = UnixStream::pair()?;
+    let session = Arc::<Account<Child>>::default().connect();
+    let server = std::thread::spawn(move || {
+        serve(
+            rx,
+            session,
+            || false,
+            |_, _| Ok(|| Err(ErrorCode::Internal)),
+        )
+    });
+    assert!(Connection::handshake(tx).is_err());
+    server.join().map_err(|_panic| "worker")??;
+    Ok(())
+}
+
+#[test]
 fn truncated_snapshot_closes_the_session_before_staging() -> Result<(), Box<dyn std::error::Error>>
 {
     let (mut tx, rx) = UnixStream::pair()?;
     let session = Arc::<Account<Child>>::default().connect();
-    let server =
-        std::thread::spawn(move || serve(rx, session, |_, _| Ok(|| Err(ErrorCode::Internal))));
+    let server = std::thread::spawn(move || {
+        serve(rx, session, || true, |_, _| Ok(|| Err(ErrorCode::Internal)))
+    });
     tx.write_all(&protocol::encode(&Request::Hello {
         protocol: PROTOCOL_VERSION,
     })?)?;

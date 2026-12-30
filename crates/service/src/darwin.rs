@@ -13,6 +13,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub mod peer;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -69,9 +72,10 @@ const fn prepares(request: &Request) -> bool {
 
 /// Serve only a socket whose peer was authorized for this account. Consume
 /// the session so every error and EOF retires only this connection's child.
-pub fn serve<P, F>(
+fn serve<P, F>(
     stream: UnixStream,
     mut session: Session<P>,
+    authorized: impl Fn() -> bool + Send + Copy + 'static,
     mut prepare: impl FnMut(&StartCore, VerifiedInputs) -> Result<F, ErrorCode>,
 ) -> Result<(), FrameError>
 where
@@ -90,9 +94,18 @@ where
         let request = protocol::decode_request(&line)?;
         let body = prepares(&request);
         pipe.get_mut().deadline = Some(Deadline::after(request_timeout(&request)));
+        if !authorized() {
+            break;
+        }
         let response = session.handle(request, |start| {
             let inputs = VerifiedInputs::receive_snapshot(start, &mut pipe)?;
-            prepare(start, inputs)
+            let launch = prepare(start, inputs)?;
+            Ok(move || {
+                if !authorized() {
+                    return Err(ErrorCode::NotAuthorized);
+                }
+                launch()
+            })
         });
         let reply = protocol::encode(&response).map_err(|_encode| FrameError::Malformed)?;
         pipe.get_mut().write_all(&reply).map_err(FrameError::Io)?;
@@ -129,7 +142,7 @@ fn transport(error: FrameError) -> ClientError {
 
 impl Connection {
     /// The caller must authenticate the host before passing the socket.
-    pub fn handshake(stream: UnixStream) -> Result<Self, ClientError> {
+    fn handshake(stream: UnixStream) -> Result<Self, ClientError> {
         let mut connection = Self {
             pipe: Some(BufReader::new(Socket::new(stream))),
         };
