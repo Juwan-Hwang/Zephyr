@@ -10,8 +10,19 @@ use zephyr_kernel::{control::RuntimeFacts, managed::AuditedConfig};
 pub(super) struct Delivery {
     pub(super) confirmed: Option<Arc<AuditedConfig>>,
     pub(super) refresh: Option<super::idle::RefreshState>,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) tun: Option<Tunnel>,
     #[cfg(target_os = "linux")]
     pub(super) pending: Option<Arc<super::signal::Attempt>>,
+}
+
+/// Only the privileged launcher can supply a binding. The first successful
+/// sample fixes the device for subsequent stability and wake checks.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) struct Tunnel {
+    pub(super) owner: ProcessOwner,
+    pub(super) plan: zephyr_kernel::managed::TunPlan,
+    pub(super) device: Option<super::tun::Device>,
 }
 
 impl Delivery {
@@ -33,6 +44,17 @@ pub(super) fn eligible(config: &AuditedConfig) -> bool {
 }
 
 impl Process {
+    fn accepts_config(&self, config: &AuditedConfig) -> bool {
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(tun) = &self.delivery.tun {
+            return config.private_tun() == Some(&tun.plan)
+                && self.registration.as_ref().is_some_and(|reg| {
+                    reg.owner == tun.owner && reg.kind == zephyr_kernel::KernelKind::SingBox
+                });
+        }
+        eligible(config)
+    }
+
     pub(super) fn owns(&mut self, owner: ProcessOwner) -> bool {
         owner.role == ProcessRole::Primary
             && !self.requested
@@ -97,7 +119,7 @@ impl ManagedChild {
     ) -> Option<RuntimeFacts> {
         let receipt = self
             .with_process(deadline, |process| {
-                if !eligible(&config)
+                if !process.accepts_config(&config)
                     || !process.accepts(owner)
                     || process.delivery.confirmed.is_some()
                 {
@@ -148,6 +170,17 @@ impl ManagedChild {
     ) -> Option<RuntimeFacts> {
         while Instant::now() < deadline {
             if let Some(facts) = initial(self, next, start, deadline).await {
+                #[cfg(any(windows, target_os = "macos"))]
+                if let Some(plan) = next.private_tun() {
+                    if self.sample_tun(plan, deadline).await? {
+                        return Some(RuntimeFacts {
+                            tun_enabled: zephyr_kernel::control::Fact::Observed(true),
+                            ..facts
+                        });
+                    }
+                    sleep_until(deadline.min(Instant::now() + Duration::from_millis(50))).await;
+                    continue;
+                }
                 let required = next.loopback_bindings()?;
                 let identity = self
                     .with_process(deadline, |process| process.identity)
@@ -171,5 +204,46 @@ impl ManagedChild {
             sleep_until(deadline.min(Instant::now() + Duration::from_millis(50))).await;
         }
         None
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    async fn sample_tun(
+        &self,
+        plan: &zephyr_kernel::managed::TunPlan,
+        deadline: Instant,
+    ) -> Option<bool> {
+        let (owner, identity) = self
+            .with_process(deadline, |process| {
+                let tun = process.delivery.tun.as_ref()?;
+                let owner = tun.owner;
+                if &tun.plan != plan || !process.accepts(owner) {
+                    return None;
+                }
+                Some((owner, process.identity?))
+            })
+            .await?;
+        let expected = plan.clone();
+        let sampled = timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || {
+                let required = [(expected.controller, zephyr_kernel::NativeTransport::Tcp)].into();
+                let device = super::tun::observe(&expected)?;
+                super::owns_listeners(identity, &required).then_some(device)
+            }),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        self.with_process(deadline, |process| {
+            if !process.accepts(owner) || process.identity != Some(identity) {
+                return None;
+            }
+            let tun = process.delivery.tun.as_mut()?;
+            if tun.owner != owner || &tun.plan != plan {
+                return None;
+            }
+            Some(sampled.is_some_and(|device| *tun.device.get_or_insert(device) == device))
+        })
+        .await
     }
 }

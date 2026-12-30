@@ -172,6 +172,8 @@ pub mod retry;
 pub mod routed;
 #[cfg(target_os = "linux")]
 pub mod signal;
+#[cfg(any(windows, target_os = "macos", test))]
+mod tun;
 #[cfg(unix)]
 mod unix;
 #[cfg(target_os = "windows")]
