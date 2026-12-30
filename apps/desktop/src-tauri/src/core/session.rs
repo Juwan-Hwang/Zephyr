@@ -99,6 +99,16 @@ pub(crate) enum RecoveryAccess {
     },
 }
 
+impl RecoveryAccess {
+    pub(crate) const fn elevated(&self) -> bool {
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        if let Self::Managed { binding, .. } = self {
+            return binding.elevated;
+        }
+        false
+    }
+}
+
 /// One non-recursive reference to the last stable run. No process,
 /// secret, live configuration or earlier fallback travels with it.
 pub(crate) struct RecoverySource {

@@ -859,7 +859,7 @@ impl Standby {
         claim: ClaimedRollback<'_>,
         slot: SessionOwner<'_, R>,
         native: &dyn Fn(&NativeBinding) -> std::io::Result<()>,
-        check: &dyn Fn() -> std::io::Result<()>,
+        check: &dyn Fn(bool) -> std::io::Result<()>,
     ) -> Result<Option<Snapshot>, Failure> {
         if prepared.as_ref().map(|p| p.snapshot) != claim.fallback() {
             return Err(Failure::Frozen);
@@ -868,7 +868,7 @@ impl Standby {
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Some(StandbyDelivery::Bundled(plan, access)) => {
                 let allowed = |binding: &super::bundled::Binding| {
-                    check()?;
+                    check(false)?;
                     (access.authorize)(binding)
                 };
                 let mut host = slot.transfer::<super::bundled::Restored>(&allowed);
@@ -881,7 +881,7 @@ impl Standby {
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Some(StandbyDelivery::Managed(plan, access)) => {
                 let allowed = |binding: &Binding| {
-                    check()?;
+                    check(binding.elevated)?;
                     (access.authorize)(binding)
                 };
                 let mut host = slot.transfer::<ManagedRun>(&allowed);

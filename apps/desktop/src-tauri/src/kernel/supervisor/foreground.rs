@@ -187,6 +187,13 @@ impl Capture {
             .flatten()
         })?;
         let choices = config.delivered_selections(&groups).ok()?;
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(plan) = config.private_tun() {
+            let child = ManagedChild(self.peer.process.upgrade()?);
+            tokio::runtime::Handle::current()
+                .block_on(child.sample_tun(plan, deadline))?
+                .then_some(())?;
+        }
         (self.access.authorize)(&self.binding).ok()?;
         (self.live() && Instant::now() < deadline).then_some(choices)
     }

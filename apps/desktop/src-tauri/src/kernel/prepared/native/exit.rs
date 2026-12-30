@@ -1,8 +1,8 @@
 //! Exit delivery stays lossless. Each task can only act on its original dead
 //! process. The retry budget and the journal are rechecked at admission.
 use super::{
-    authorize, crypto, eligible, install, user_stopped_since, AppHandle, CoreState, Failure, Issue,
-    Lifecycle, NativeBinding, NativeOwner, Store, Supervisor,
+    admission::eligible, authorize, crypto, install, user_stopped_since, AppHandle, CoreState,
+    Failure, Issue, Lifecycle, NativeBinding, NativeOwner, Store, Supervisor,
 };
 use crate::{
     core_manager::core::{
@@ -85,7 +85,8 @@ impl ExtensionExit {
             if !network::awake_at(revision) {
                 return Err(Failure::Stale);
             }
-            eligible(&check_app).map_err(|_permission| Failure::Frozen)?;
+            eligible(&check_app, sources.current.access.elevated())
+                .map_err(|_permission| Failure::Frozen)?;
             let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
             let active = || !user_stopped_since(pending.stop_epoch);
             let plan = retry.prepare_current(
@@ -115,7 +116,8 @@ impl ExtensionExit {
             if previous != plan.previous() {
                 return Err(Failure::Stale);
             }
-            eligible(&handle).map_err(|_permission| Failure::Frozen)?;
+            eligible(&handle, sources.current.access.elevated())
+                .map_err(|_permission| Failure::Frozen)?;
             let mut store = Store::existing(&home)
                 .map_err(|issue| {
                     if issue.kind() == std::io::ErrorKind::WouldBlock {
@@ -201,7 +203,8 @@ impl Admission<'_> {
                     },
                 };
                 let allowed = |binding: &Binding| {
-                    eligible(self.app).map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
+                    eligible(self.app, binding.elevated)
+                        .map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
                     (access.authorize)(binding)
                 };
                 let mut host = SessionOwner::<ManagedRun>::capture_for(

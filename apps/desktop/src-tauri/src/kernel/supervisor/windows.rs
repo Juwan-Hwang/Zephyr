@@ -40,27 +40,8 @@ pub(super) fn owns_listeners(
     required: &super::listeners::Bindings,
 ) -> bool {
     use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
-    use windows_sys::Win32::{
-        Foundation::WAIT_TIMEOUT,
-        NetworkManagement::IpHelper::{
-            MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCP_STATE_LISTEN,
-            MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID,
-            MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
-        },
-        Networking::WinSock::{AF_INET, AF_INET6},
-        System::Threading::{
-            OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE,
-        },
-    };
-    const _: () = {
-        assert!(MIB_TCP_STATE_LISTEN == 2);
-        assert!(size_of::<MIB_TCP6ROW_OWNER_PID>() == 56);
-        assert!(size_of::<MIB_UDPROW_OWNER_PID>() == 12);
-        assert!(size_of::<MIB_UDP6ROW_OWNER_PID>() == 28);
-        assert!(std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table) == 4);
-        assert!(std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table) == 4);
-        assert!(std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table) == 4);
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
     // SAFETY: only query and wait rights; no pointers are provided.
     let raw = unsafe {
@@ -75,6 +56,33 @@ pub(super) fn owns_listeners(
     }
     // SAFETY: OpenProcess returned a new non-null process handle.
     let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    owns_listeners_handle(&process, owner, required)
+}
+
+pub(super) fn owns_listeners_handle(
+    process: &std::os::windows::io::OwnedHandle,
+    owner: super::OwnedPid,
+    required: &super::listeners::Bindings,
+) -> bool {
+    use windows_sys::Win32::{
+        Foundation::WAIT_TIMEOUT,
+        NetworkManagement::IpHelper::{
+            MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCP_STATE_LISTEN,
+            MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID,
+            MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+        },
+        Networking::WinSock::{AF_INET, AF_INET6},
+        System::Threading::WaitForSingleObject,
+    };
+    const _: () = {
+        assert!(MIB_TCP_STATE_LISTEN == 2);
+        assert!(size_of::<MIB_TCP6ROW_OWNER_PID>() == 56);
+        assert!(size_of::<MIB_UDPROW_OWNER_PID>() == 12);
+        assert!(size_of::<MIB_UDP6ROW_OWNER_PID>() == 28);
+        assert!(std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table) == 4);
+        assert!(std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table) == 4);
+        assert!(std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table) == 4);
+    };
     // SAFETY: the owned handle stays open across all four snapshots.
     let live = || unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT };
     identity_handle(process.as_raw_handle(), owner.pid) == Some(owner)

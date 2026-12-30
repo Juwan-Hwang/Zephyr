@@ -207,7 +207,7 @@ impl ManagedChild {
     }
 
     #[cfg(any(windows, target_os = "macos"))]
-    async fn sample_tun(
+    pub(super) async fn sample_tun(
         &self,
         plan: &zephyr_kernel::managed::TunPlan,
         deadline: Instant,
@@ -222,13 +222,26 @@ impl ManagedChild {
                 Some((owner, process.identity?))
             })
             .await?;
+        // The service transferred a query/wait handle. Reopening its elevated
+        // child by PID from an ordinary desktop may be denied by the OS.
+        #[cfg(windows)]
+        let handle = self
+            .with_process(deadline, |process| match &process.child {
+                super::ProcessHandle::Service(service) => service.process.try_clone().ok(),
+                super::ProcessHandle::Local(_) => None,
+            })
+            .await?;
         let expected = plan.clone();
         let sampled = timeout_at(
             deadline,
             tokio::task::spawn_blocking(move || {
                 let required = [(expected.controller, zephyr_kernel::NativeTransport::Tcp)].into();
                 let device = super::tun::observe(&expected)?;
-                super::owns_listeners(identity, &required).then_some(device)
+                #[cfg(windows)]
+                let owned = super::windows::owns_listeners_handle(&handle, identity, &required);
+                #[cfg(target_os = "macos")]
+                let owned = super::owns_listeners(identity, &required);
+                owned.then_some(device)
             }),
         )
         .await

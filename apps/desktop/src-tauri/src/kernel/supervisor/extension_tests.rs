@@ -2157,7 +2157,10 @@ async fn managed_handoff(fake_ip: bool) -> TestResult {
             claim,
             host.slot,
             &|_| panic!("wrong protocol"),
-            &|| Ok(()),
+            &|elevated| {
+                assert!(!elevated);
+                Ok(())
+            },
         )
         .map_err(|failure| std::io::Error::other(format!("restore {failure:?}")))?;
         let (restored, restored_config) = managed_restore(&state, base.id, 6);
@@ -2316,7 +2319,7 @@ async fn official_observing_managed_exit_restores_native() -> TestResult {
         }
         .claim(&mut observing, false)
         .unwrap();
-        Standby::restore(standby, claim, observing, &authorize, &|| {
+        Standby::restore(standby, claim, observing, &authorize, &|_| {
             panic!("wrong protocol")
         })
         .unwrap();
@@ -2872,7 +2875,10 @@ async fn official_bundled_native_managed_chain_restores_only_stable() -> TestRes
             claim,
             restoring,
             &|_| panic!("B was never stable"),
-            &|| Ok(()),
+            &|elevated| {
+                assert!(!elevated);
+                Ok(())
+            },
         )
         .unwrap()
         .unwrap();

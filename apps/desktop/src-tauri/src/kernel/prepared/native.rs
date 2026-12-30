@@ -5,14 +5,14 @@ pub(super) mod observe;
 pub(crate) use observe::authorize_extension;
 pub(crate) mod startup;
 use super::{
-    admission::{HandoffError, HandoffResult, Lifecycle},
+    admission::{self, HandoffError, HandoffResult, Lifecycle},
     install, managed,
     previous::{Origin, Previous},
     AppHandle, Base, Delivery, Issue, NativeDraft, PreparedChange, Previews, Uuid,
 };
 use crate::{
     core_manager::{
-        core::{core_process::user_stopped_since, crypto, session::NativeOwner, tun_manager},
+        core::{core_process::user_stopped_since, crypto, session::NativeOwner},
         CoreState,
     },
     kernel::supervisor::{
@@ -60,13 +60,7 @@ fn notice(name: &str, effects: &NativeEffects, replacing: bool) -> String {
 }
 
 pub(super) fn eligible(app: &AppHandle) -> Result<(), Issue> {
-    if tun_manager::is_tun_mode()
-        || tun_manager::is_tun_toggling()
-        || !crate::sys_proxy::ownership_absent(app)
-    {
-        return Err(Issue::Unconfirmed);
-    }
-    zephyr_kernel_install::check_native_privileges().map_err(|_error| Issue::Privilege)
+    admission::eligible(app, false)
 }
 
 pub(super) fn authorize(app: &AppHandle, binding: &NativeBinding) -> std::io::Result<()> {
@@ -306,8 +300,9 @@ pub(super) fn restore<R: crate::core_manager::core::session::ForegroundRun>(
         claim,
         host,
         &|binding| authorize(app, binding),
-        &|| {
-            eligible(app).map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
+        &|elevated| {
+            admission::eligible(app, elevated)
+                .map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
             if let Some(undo) = pending.take() {
                 undo()?;
             }

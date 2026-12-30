@@ -282,7 +282,7 @@ pub(crate) fn authorize_extension(app: &AppHandle, access: &RecoveryAccess) -> R
             access: policy,
             ..
         } => {
-            super::eligible(app).map_err(|_guard| Failure::Frozen)?;
+            super::admission::eligible(app, binding.elevated).map_err(|_guard| Failure::Frozen)?;
             (policy.authorize)(binding)
         }
     }

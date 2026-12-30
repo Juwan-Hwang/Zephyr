@@ -1,11 +1,11 @@
 //! Checked managed restarts. The policy owner supplies fresh intent and
 //! authorization. No caller can promote a read-only preview into a restart.
 use super::{
-    admission::{HandoffError, HandoffResult, Lifecycle},
+    admission::{eligible, HandoffError, HandoffResult, Lifecycle},
     cold::{preference, LaunchAccess},
     install,
     managed::{Error, Intent, Request},
-    native::{self, eligible, observe, startup},
+    native::{self, observe, startup},
     previous::{Origin, Previous},
     providers::{recovery::Binding, Decision},
     AppHandle, Base, CoreState, Delivery, Issue, NativeDraft, PreparedChange, ProviderFile, Uuid,
@@ -81,7 +81,6 @@ impl ManagedPlan {
         source_text: Option<Arc<crate::kernel::state::AcceptedText>>,
         accepted_stale: bool,
     ) -> Result<Self, Error> {
-        eligible(app)?;
         let (change, ticket) = admission.claim.split();
         let base = change.base;
         let instance = base
@@ -95,6 +94,7 @@ impl ManagedPlan {
         let key = crypto::kernel_snapshot_key().ok_or(Issue::Recovery)?;
         #[cfg(target_os = "linux")]
         if let Delivery::Reselect(plan) = change.delivery {
+            eligible(app, false)?;
             if source_text.is_some() || accepted_stale || !admission.files.is_empty() {
                 return Err(Issue::Stale.into());
             }
@@ -159,10 +159,12 @@ impl ManagedPlan {
                 intent_revision: request.sequence,
             },
         };
+        eligible(app, binding.elevated)?;
         binding.host_revision = super::cold::revision(app, &request);
         binding.preference = request.preference;
         binding.activation.clone_from(&request.activation);
         if binding.build.kind != request.target
+            || binding.elevated != request.input.launch.elevated
             || binding.profile != request.profile
             || binding.host_revision.is_none()
             || binding.host_revision != request.host_revision
@@ -335,7 +337,7 @@ impl ManagedPlan {
         let proposed = self.binding.clone();
         let authorize = Arc::clone(&access.policy.authorize);
         let allowed = |binding: &Binding| {
-            eligible(app).map_err(|_guard| io::ErrorKind::PermissionDenied)?;
+            eligible(app, binding.elevated).map_err(|_guard| io::ErrorKind::PermissionDenied)?;
             authorize(binding)
         };
         let (origin, sealed) = Origin::prepare(app, base, &home, &key)

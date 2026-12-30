@@ -308,7 +308,8 @@ fn reconcile(
     if stopping() {
         return Err(Failure::Stopped);
     }
-    eligible(app).map_err(|_permission| Failure::Frozen)?;
+    // The sealed image decides which launch policy to recheck at admission.
+    super::admission::desktop(app).map_err(|_permission| Failure::Frozen)?;
     let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let mut store = writer;
@@ -377,7 +378,7 @@ fn reconcile(
         .map_err(|_io| Failure::Frozen)?
         .ok_or(Failure::Stale)?;
     writer.require_retired().map_err(|_io| Failure::Frozen)?;
-    eligible(app).map_err(|_permission| Failure::Frozen)?;
+    super::admission::desktop(app).map_err(|_permission| Failure::Frozen)?;
     super::exit::Admission {
         app,
         lifecycle: &lifecycle,
@@ -453,7 +454,8 @@ fn reverse_activation(
     let lifecycle = tokio::runtime::Handle::current()
         .block_on(Lifecycle::acquire(app))
         .map_err(|_lock| ErrorKind::WouldBlock)?;
-    eligible(app).map_err(|_guard| ErrorKind::PermissionDenied)?;
+    super::admission::eligible(app, prior.elevated)
+        .map_err(|_guard| ErrorKind::PermissionDenied)?;
     preference::rollback_checked(app, &lifecycle, binding, || {
         projection.confirm(app, prior)?;
         if !active() || store.stop_requested()? || store.read()? != *expected {

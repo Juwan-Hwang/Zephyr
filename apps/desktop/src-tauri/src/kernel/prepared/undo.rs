@@ -66,7 +66,6 @@ impl Undo {
         ask: impl FnOnce(String) -> bool,
         trace: Trace,
     ) -> Result<Self, Issue> {
-        native::eligible(app)?;
         let state = app.state::<CoreState>();
         let core = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
         let base = Base::capture(&core)?;
@@ -80,6 +79,7 @@ impl Undo {
         let Some(RecoveryFallback::Live(fallback)) = sources.fallback else {
             return Err(Issue::Recovery);
         };
+        super::admission::eligible(app, fallback.access.elevated())?;
         let reversal = match &sources.current.access {
             RecoveryAccess::Managed { binding, .. }
                 if binding.preference.is_some() || binding.activation.is_some() =>
@@ -159,7 +159,7 @@ impl Undo {
             return Err(Issue::Recovery);
         }
         self.base.require(Base::read(app)?)?;
-        native::eligible(app)
+        super::admission::eligible(app, self.fallback.access.elevated())
     }
 
     fn destination(

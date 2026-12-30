@@ -3,10 +3,96 @@
 use super::{managed, providers, Admission, AppHandle, Delivery, Issue};
 use crate::core_manager::core::{
     subscription::{lock_mode_for_overlay, ModeLockError},
-    wait_for_start_lock, StartLockWait, CORE_START_LOCK,
+    tun_manager, wait_for_start_lock, StartLockWait, CORE_START_LOCK,
 };
 use crate::kernel::supervisor::recovery::Failure;
 use std::sync::{Arc, Mutex, TryLockError};
+use tauri::Manager as _;
+use zephyr_kernel::control::Fact;
+
+/// The desktop must remain ordinary even when a separate host owns the
+/// device. The legacy TUN flag belongs to the bundled core, never the host.
+pub(super) fn desktop(app: &AppHandle) -> Result<(), Issue> {
+    if tun_manager::is_tun_mode()
+        || tun_manager::is_tun_toggling()
+        || !crate::sys_proxy::ownership_absent(app)
+    {
+        return Err(Issue::Unconfirmed);
+    }
+    zephyr_kernel_install::check_native_privileges().map_err(|_error| Issue::Privilege)
+}
+
+#[derive(Clone, Copy)]
+enum Foreground {
+    Idle,
+    Ordinary,
+    Hosted,
+}
+
+impl Foreground {
+    fn read(core: &super::CoreData) -> Result<Self, Issue> {
+        if core.runtime_reload_unconfirmed() {
+            return Err(Issue::Unconfirmed);
+        }
+        let tun = core.runtime_facts().tun_enabled;
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        if let Some(session) = core.extension_session() {
+            if let crate::core_manager::core::session::Mode::Managed {
+                binding, audited, ..
+            } = &session.mode
+            {
+                if binding.elevated || audited.private_tun().is_some() {
+                    // A dead child still owns its slot while its exact exit is
+                    // being retried. Liveness is checked by the lifecycle owner.
+                    if !binding.elevated
+                        || providers::hosted_tun(audited).is_none()
+                        || core.kernel() != binding.build.kind
+                        || core.instance_revision() != session.owner.run.instance
+                        || session.owner.run.durable().ok() != Some(session.snapshot.run)
+                        || core.process().is_none()
+                        || tun != Fact::Observed(true)
+                    {
+                        return Err(Issue::Unconfirmed);
+                    }
+                    return Ok(Self::Hosted);
+                }
+            }
+        }
+        if tun.confirmed() == Some(true) {
+            return Err(Issue::Unconfirmed);
+        }
+        if core.run_ref().is_none() && core.process().is_none() && core.started_at().is_none() {
+            Ok(Self::Idle)
+        } else {
+            Ok(Self::Ordinary)
+        }
+    }
+
+    const fn permits(self, elevated: bool) -> bool {
+        match self {
+            Self::Idle => true,
+            Self::Ordinary => !elevated,
+            Self::Hosted => elevated,
+        }
+    }
+}
+
+/// No handoff between an ordinary launch (including raw native) and a
+/// device owner. Only an empty slot can start a new mode.
+pub(super) fn eligible(app: &AppHandle, elevated: bool) -> Result<(), Issue> {
+    desktop(app)?;
+    if elevated && !cfg!(windows) {
+        return Err(Issue::Privilege);
+    }
+    let state = app.state::<super::CoreState>();
+    let core = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
+    let foreground = Foreground::read(&core)?;
+    drop(core);
+    foreground
+        .permits(elevated)
+        .then_some(())
+        .ok_or(Issue::Unconfirmed)
+}
 
 /// Drop the mode guard before the start guard. No entry point from a Prism
 /// writer: callers acquire these before entering any synchronous file section.
@@ -129,6 +215,26 @@ fn try_publish<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_tun_and_ordinary_handoffs_cannot_displace_each_other() {
+        for (slot, ordinary, hosted) in [
+            (Foreground::Idle, true, true),
+            (Foreground::Ordinary, true, false),
+            (Foreground::Hosted, false, true),
+        ] {
+            assert_eq!(slot.permits(false), ordinary);
+            assert_eq!(slot.permits(true), hosted);
+        }
+        let mut core = super::super::CoreData::new();
+        assert!(Foreground::read(&core).unwrap().permits(true));
+        // A positive TUN fact without an authenticated delivery isn't a grant.
+        core.set_runtime_facts(zephyr_kernel::control::RuntimeFacts {
+            tun_enabled: Fact::Observed(true),
+            ..zephyr_kernel::control::RuntimeFacts::UNKNOWN
+        });
+        assert!(matches!(Foreground::read(&core), Err(Issue::Unconfirmed)));
+    }
 
     #[tokio::test]
     async fn only_contention_before_admission_may_retry_an_exit() {

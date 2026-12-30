@@ -353,7 +353,6 @@ fn prepare(
     base: Base,
     active: &dyn Fn() -> bool,
 ) -> Result<(managed::Request, Arc<AcceptedText>), Issue> {
-    native::eligible(app)?;
     let sequence = current_prism_input_generation();
     let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
     let mut predecessor = None;
@@ -434,12 +433,13 @@ fn prepare(
     } else {
         authorized(&settings, &profile, family)?
     };
+    let launch = cold::launch(&settings, target).ok_or(Issue::Privilege)?;
+    super::admission::eligible(app, launch.elevated)?;
     let selections = if refresh.is_some() {
         super::previous::Origin::refresh_selections(app, base)?
     } else {
         selections(&settings, &profile)?
     };
-    let launch = cold::launch(&settings, target).ok_or(Issue::Privilege)?;
     let prefs = settings.to_global_prefs();
     drop(settings);
     plain_profile(app, &profile)?;
@@ -771,6 +771,7 @@ impl BundledPlan {
         // the projected preference to the committed host only after persistence.
         let pending = std::cell::Cell::new(true);
         let allowed = |binding: &bundled::Binding| {
+            native::eligible(app).map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
             if Some(binding.host) != request.host_revision {
                 return Err(std::io::ErrorKind::InvalidData.into());
             }
@@ -845,6 +846,7 @@ impl BundledPlan {
             .map_err(managed::Error::from)
             .and_then(|()| {
                 lifecycle_guard.with_config(|| {
+                    native::eligible(app)?;
                     self.profile_file
                         .revalidate(&self.profiles_dir, &|| !stopping())
                         .map_err(|_error| Issue::Stale)?;
