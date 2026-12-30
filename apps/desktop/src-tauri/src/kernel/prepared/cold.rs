@@ -215,21 +215,31 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
     if !preference::valid(&settings, request, choice) {
         return None;
     }
+    let restart = || {
+        running_revision(
+            &settings,
+            &request.profile,
+            choice,
+            request.target,
+            request.selection_revision,
+        )
+    };
     let stamp = match &request.input.selections {
         super::providers::Selections::Bundled(_) => {
             switch_to(&settings, &request.profile, choice, request.target)
         }
-        super::providers::Selections::Managed(_) | super::providers::Selections::Routed(_)
+        super::providers::Selections::Managed(_)
             if request.intent == super::managed::Intent::Restart =>
         {
-            running_revision(
-                &settings,
-                &request.profile,
-                choice,
-                request.target,
-                request.selection_revision,
-            )
+            restart()
         }
+        #[cfg(target_os = "linux")]
+        super::providers::Selections::Routed(_)
+            if request.intent == super::managed::Intent::Restart =>
+        {
+            restart()
+        }
+        #[cfg(target_os = "linux")]
         super::providers::Selections::Routed(_) => return None,
         super::providers::Selections::Managed(_) | super::providers::Selections::Profile(_) => {
             host_revision(&settings, &request.profile, choice, request.target)
@@ -237,6 +247,42 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
     };
     drop(settings);
     stamp
+}
+
+pub(super) fn authorized(
+    settings: &Settings,
+    profile: &str,
+    family: Option<KernelKind>,
+) -> Result<(KernelKind, Revision), Issue> {
+    let target = settings.kernel.for_profile(family);
+    if target.flavor != zephyr_kernel::Flavor::Release
+        || settings.dns_rewrite_enabled == Some(true)
+        || !settings.custom_args.is_empty()
+    {
+        return Err(Issue::Selection);
+    }
+    let stamp = host_revision(settings, profile, family, target.kind).ok_or(Issue::Stale)?;
+    Ok((target.kind, stamp))
+}
+
+pub(super) fn confirm_published(app: &AppHandle, binding: &Binding) -> Result<(), Issue> {
+    let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
+    let choice = family(&paths, &binding.profile).map_err(|_profile| Issue::Read)?;
+    let state = app.state::<SettingsState>();
+    let settings = state.0.try_lock().map_err(|_lock| Issue::Busy)?;
+    if binding.activation.is_none() && binding.preference.is_none() {
+        return (switch_to(&settings, &binding.profile, choice, KernelKind::Mihomo)
+            .is_some_and(|stamp| Some(stamp) == binding.host_revision))
+        .then_some(())
+        .ok_or(Issue::Stale);
+    }
+    let (kind, stamp) = authorized(&settings, &binding.profile, choice)?;
+    let active = settings.last_config.as_deref() == Some(binding.profile.as_str());
+    drop(settings);
+    if !active || kind != KernelKind::Mihomo || Some(stamp) != binding.committed_host() {
+        return Err(Issue::Stale);
+    }
+    Ok(())
 }
 
 /// Never queue behind a settings writer while holding the run-config guard.

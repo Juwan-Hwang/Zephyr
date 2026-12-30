@@ -3,7 +3,7 @@
 //! Neither path accepts build paths or grants from the webview.
 use super::{
     admission::{HandoffError, HandoffResult},
-    cold,
+    cold::{self, authorized, confirm_published},
     diagnostics::Trace,
     handoff::ManagedPlan,
     managed, native, providers, AppHandle, Base, Delivery, Issue, PreparedChange, Previews, Uuid,
@@ -27,7 +27,9 @@ use crate::{
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 use tauri::Manager as _;
-use zephyr_kernel::{recovery::Snapshot, Flavor, KernelKind};
+#[cfg(test)]
+use zephyr_kernel::Flavor;
+use zephyr_kernel::{recovery::Snapshot, KernelKind};
 use zephyr_kernel_install::{
     plans::AdmissionTicket,
     recovery::{BundledLaunch, Store},
@@ -88,22 +90,6 @@ fn plain_profile(app: &AppHandle, profile: &str) -> Result<(), Issue> {
     Ok(())
 }
 
-fn authorized(
-    settings: &Settings,
-    profile: &str,
-    family: Option<KernelKind>,
-) -> Result<(KernelKind, [u8; 32]), Issue> {
-    let target = settings.kernel.for_profile(family);
-    if target.flavor != Flavor::Release
-        || settings.dns_rewrite_enabled == Some(true)
-        || !settings.custom_args.is_empty()
-    {
-        return Err(Issue::Selection);
-    }
-    let stamp = cold::host_revision(settings, profile, family, target.kind).ok_or(Issue::Stale)?;
-    Ok((target.kind, stamp))
-}
-
 // Ordinary Mihomo cold starts don't carry a managed predecessor to restore.
 fn require_dispatch(target: KernelKind, expected: Option<KernelKind>) -> Result<(), Issue> {
     match expected {
@@ -111,30 +97,6 @@ fn require_dispatch(target: KernelKind, expected: Option<KernelKind>) -> Result<
         None if target == KernelKind::Mihomo => Err(Issue::Selection),
         _ => Ok(()),
     }
-}
-
-pub(super) fn confirm_published(
-    app: &AppHandle,
-    binding: &providers::recovery::Binding,
-) -> Result<(), Issue> {
-    let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
-    let family = kernel_preference::canonical_family(&paths, &binding.profile)
-        .map_err(|_profile| Issue::Read)?;
-    let state = app.state::<SettingsState>();
-    let settings = state.0.try_lock().map_err(|_lock| Issue::Busy)?;
-    if binding.activation.is_none() && binding.preference.is_none() {
-        return (cold::switch_to(&settings, &binding.profile, family, KernelKind::Mihomo)
-            .is_some_and(|stamp| Some(stamp) == binding.host_revision))
-        .then_some(())
-        .ok_or(Issue::Stale);
-    }
-    let (kind, stamp) = authorized(&settings, &binding.profile, family)?;
-    let active = settings.last_config.as_deref() == Some(binding.profile.as_str());
-    drop(settings);
-    if !active || kind != KernelKind::Mihomo || Some(stamp) != binding.committed_host() {
-        return Err(Issue::Stale);
-    }
-    Ok(())
 }
 
 pub(super) fn confirm(app: &AppHandle, request: &managed::Request) -> Result<(), Issue> {

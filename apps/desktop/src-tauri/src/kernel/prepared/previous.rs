@@ -13,23 +13,23 @@ use std::{
 use zephyr_kernel::recovery::{Journal, Snapshot};
 use zephyr_kernel_install::recovery::SealedSnapshot;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 use crate::kernel::supervisor::{bundled, foreground};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 enum Evidence {
     Ordinary(bundled::Observation, Arc<RecoverySource>),
     Managed(Box<foreground::Capture>, super::providers::Selections),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn deadline() -> tokio::time::Instant {
     tokio::time::Instant::now() + std::time::Duration::from_secs(5)
 }
 
 pub(super) struct Origin {
     base: Base,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     evidence: Option<Evidence>,
 }
 
@@ -41,7 +41,7 @@ pub(super) struct Previous<'a> {
 }
 
 impl Origin {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(super) fn refresh_selections(
         app: &AppHandle,
         base: Base,
@@ -62,7 +62,7 @@ impl Origin {
         root: &Path,
         key: &[u8; 32],
     ) -> Result<(Self, Option<SealedSnapshot>), Issue> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if base.run.is_some() {
             use tauri::Manager as _;
             let slot = app.state::<super::CoreState>();
@@ -101,12 +101,12 @@ impl Origin {
                 ));
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         let _ = (app, root, key);
         Ok((
             Self {
                 base,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 evidence: None,
             },
             None,
@@ -116,7 +116,7 @@ impl Origin {
     /// An executable switch away from the bundled primary needs the exact
     /// selection snapshot used by the target audit. No check-only comparison
     /// or unbound vector of names can authorize that switch.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub fn require_selections(&self, request: &super::managed::Request) -> Result<(), Issue> {
         use super::providers::Selections;
         if request.intent == super::managed::Intent::Restart {
@@ -148,7 +148,7 @@ impl Origin {
         allowed: &'a dyn Fn(&R::Binding) -> io::Result<()>,
         journal: &Journal,
     ) -> Result<(SessionOwner<'a, R>, Option<Arc<RecoverySource>>), Failure> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if let Some(Evidence::Ordinary(observation, source)) = &self.evidence {
             if journal.active().is_some()
                 || journal.resume() != zephyr_kernel::recovery::Resume::Normal
@@ -179,7 +179,7 @@ impl Origin {
     /// Compare the actual control state while holding mode ownership, but
     /// before entering the synchronous configuration section.
     pub fn reconfirm(&self) -> Result<(), Issue> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if let Some(evidence) = &self.evidence {
             let confirmed = match evidence {
                 Evidence::Ordinary(observation, _) => {
@@ -198,7 +198,7 @@ impl Origin {
 
     pub fn current(&self, state: &CoreData) -> Result<Option<Snapshot>, Issue> {
         self.base.require(Base::capture(state)?)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if let Some(Evidence::Ordinary(observation, source)) = &self.evidence {
             return observation
                 .verified()
@@ -206,7 +206,7 @@ impl Origin {
                 .then_some(Some(source.snapshot))
                 .ok_or(Issue::Stale);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if let Some(Evidence::Managed(capture, _)) = &self.evidence {
             return state
                 .extension_session()

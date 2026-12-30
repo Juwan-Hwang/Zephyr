@@ -3,7 +3,7 @@
 pub mod admission;
 pub(crate) mod catalog;
 pub(crate) mod check;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 mod cold;
 #[cfg(target_os = "linux")]
 mod comparison;

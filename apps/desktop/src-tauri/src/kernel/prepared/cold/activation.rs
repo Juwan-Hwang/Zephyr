@@ -32,7 +32,6 @@ pub(in crate::kernel::prepared) fn project(
     };
     if name == edit.previous
         || target.kind != kind
-        || (kind == KernelKind::Mihomo && !cfg!(target_os = "linux"))
         || settings.last_config.as_deref() != Some(&edit.previous)
     {
         return None;
@@ -209,7 +208,7 @@ mod tests {
     use zephyr_kernel::{BuildIdentity, KernelSelection, KernelVersion, Platform};
 
     #[test]
-    fn profile_activation_projects_linux_bundled_mihomo_target() {
+    fn profile_activation_projects_bundled_mihomo_target() {
         let original = Settings {
             last_config: Some("singbox.yaml".into()),
             kernel: KernelSelection {
@@ -233,11 +232,7 @@ mod tests {
             None,
             &edit,
         );
-        if cfg!(target_os = "linux") {
-            assert!(projected.is_some());
-        } else {
-            assert!(projected.is_none());
-        }
+        assert!(projected.is_some());
 
         let mut changed_predecessor = original;
         changed_predecessor.webrtc_leak_protection = !changed_predecessor.webrtc_leak_protection;

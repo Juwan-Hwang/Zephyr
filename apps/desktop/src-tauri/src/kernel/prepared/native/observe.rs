@@ -172,9 +172,9 @@ fn finish(
                 if stopping() {
                     return Err(Issue::Stale.into());
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 if let Some((proof, binding)) = window.ordinary() {
-                    super::super::profile::confirm_published(app, binding)?;
+                    super::super::cold::confirm_published(app, binding)?;
                     let slot = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
                     if stopping() || !proof.owns_slot(&slot) {
                         return Err(Issue::Stale.into());
@@ -261,7 +261,7 @@ fn finish(
                 Err(_) => return Err(Failure::Frozen),
             };
             let restored = super::restore(app, standby.take(), claim, host, || {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 if let Some((_, binding)) = window.ordinary() {
                     super::super::cold::preference::rollback(app, lifecycle, binding)?;
                 } else if let Some(RecoveryAccess::Managed { binding, .. }) = &access {

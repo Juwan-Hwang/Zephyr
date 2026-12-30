@@ -146,7 +146,7 @@ impl Change {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn handoff(
         &self,
         paths: &AppPaths,
@@ -174,7 +174,7 @@ pub(crate) fn family(paths: &AppPaths, name: &str) -> Result<Option<KernelKind>,
 
 /// A launch binds its saved name to both the source and its metadata. A
 /// lookup alias cannot become a second name for either side of a handoff.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) fn canonical_family(
     paths: &AppPaths,
     name: &str,
@@ -320,7 +320,7 @@ fn save_override(
 /// Called only under start, mode and run-config ownership. Re-read both
 /// fields inside the write guards. Never replace a full settings snapshot
 /// captured before the target was checked or while it was starting.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) fn publish(
     app: &AppHandle,
     profile: &str,

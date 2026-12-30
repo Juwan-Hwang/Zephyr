@@ -93,7 +93,7 @@ impl ExtensionExit {
                 &path,
                 &key,
                 &sources,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 |binding| super::super::cold::access(&check_app, binding, &active),
                 &active,
             )?;

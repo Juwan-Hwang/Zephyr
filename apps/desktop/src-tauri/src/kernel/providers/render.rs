@@ -147,7 +147,7 @@ impl KeyInputs {
         let (template, choices) = match &self.input.selections {
             #[cfg(target_os = "linux")]
             super::Selections::Routed(_) => return Err(Issue::Check),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             super::Selections::Profile(saved) => {
                 let pair = saved
                     .as_ref()

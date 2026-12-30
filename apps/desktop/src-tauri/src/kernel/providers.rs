@@ -292,7 +292,7 @@ impl Store {
 #[derive(PartialEq, Eq)]
 pub enum Selections {
     /// A new profile can name a remembered path but cannot supply a receipt.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Profile(Option<(Option<String>, String)>),
     #[cfg(target_os = "linux")]
     Routed(Arc<zephyr_kernel::xray::render::StaticPaths>),

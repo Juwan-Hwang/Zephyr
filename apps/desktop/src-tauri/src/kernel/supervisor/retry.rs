@@ -109,7 +109,7 @@ struct ColdImage {
 
 enum Archived {
     Native(NativeImage),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Managed(Box<Saved>),
 }
 
@@ -121,11 +121,11 @@ impl ColdImage {
         let delivery =
             match ExtensionImage::open(store, key, snapshot.id).map_err(|_io| Failure::Frozen)? {
                 ExtensionImage::Native(image) => Archived::Native(image),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 ExtensionImage::Managed(image) => Archived::Managed(Box::new(
                     Saved::from_image(image).map_err(|_io| Failure::Frozen)?,
                 )),
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
                 ExtensionImage::Managed(_) => return Err(Failure::Frozen),
             };
         Ok(Self {
@@ -138,7 +138,7 @@ impl ColdImage {
     fn kind(&self) -> KernelKind {
         match &self.delivery {
             Archived::Native(_) => KernelKind::SingBox,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Archived::Managed(saved) => saved.binding().build.kind,
         }
     }
@@ -323,7 +323,8 @@ impl RetryRequest {
         root: &Path,
         key: &[u8; 32],
         sources: &RecoverySources,
-        #[cfg(target_os = "linux")] authorize: impl FnOnce(&Binding) -> std::io::Result<ManagedAccess>,
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        authorize: impl FnOnce(&Binding) -> std::io::Result<ManagedAccess>,
         active: &dyn Fn() -> bool,
     ) -> Result<Restart, Failure> {
         if sources.current.snapshot != self.previous {
@@ -340,7 +341,7 @@ impl RetryRequest {
                 store,
                 root,
                 key,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 authorize,
                 active,
             );
@@ -438,7 +439,8 @@ impl RetryRequest {
         store: Store,
         root: &Path,
         key: &[u8; 32],
-        #[cfg(target_os = "linux")] authorize: impl FnOnce(&Binding) -> std::io::Result<ManagedAccess>,
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        authorize: impl FnOnce(&Binding) -> std::io::Result<ManagedAccess>,
         active: &dyn Fn() -> bool,
     ) -> Result<Restart, Failure> {
         let revision = self.require(&store, active)?;
@@ -482,7 +484,7 @@ impl RetryRequest {
                     material: Some(Box::new(material)),
                 })))
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Archived::Managed(saved) => {
                 if let Some(intent) = previous {
                     if !matches!(&intent, ArchivedIntent::Managed(prior) if managed_matches(prior, saved.binding()))
@@ -560,7 +562,7 @@ fn same_intent(current: &RecoveryAccess, old: &RecoveryAccess) -> bool {
 
 enum ArchivedIntent {
     Native(NativeBinding),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Managed(Binding),
 }
 
@@ -570,11 +572,11 @@ impl ArchivedIntent {
             ExtensionImage::Native(image) => serde_json::from_slice(image.context())
                 .map(Self::Native)
                 .map_err(|_json| Failure::Frozen),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             ExtensionImage::Managed(image) => Saved::from_image(image)
                 .map(|saved| Self::Managed(saved.binding().clone()))
                 .map_err(|_image| Failure::Frozen),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             ExtensionImage::Managed(_) => Err(Failure::Frozen),
         }
     }

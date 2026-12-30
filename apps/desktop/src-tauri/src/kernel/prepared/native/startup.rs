@@ -310,15 +310,15 @@ fn reconcile(
     }
     eligible(app).map_err(|_permission| Failure::Frozen)?;
     let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let mut store = writer;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let store = writer;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     if recover_ordinary(app, &mut store, &journal, &key, &stopping)? {
         return Ok(Status::Ordinary);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let interrupted = (journal.resume() != Resume::Normal).then(|| journal.clone());
     let request = if journal.resume() == Resume::Normal {
         RetryRequest::startup(&store, journal, &key)?
@@ -347,8 +347,11 @@ fn reconcile(
         lease,
         &home,
         &key,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         |binding| {
+            #[cfg(not(target_os = "linux"))]
+            let access = || super::super::cold::access(app, binding, &active);
+            #[cfg(target_os = "linux")]
             let mut access = || {
                 let Some(saved) = &pending else {
                     return super::super::cold::access(app, binding, &active);
@@ -399,7 +402,7 @@ fn reconcile(
 /// Only the interrupted request's authenticated fallback reaches this hook.
 /// Reopen the writer after the image reader has released it, then prove the
 /// same operation still owns both files and the active profile setting.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn reverse_activation(
     app: &AppHandle,
     expected: &Journal,
@@ -465,7 +468,7 @@ fn reverse_activation(
 
 /// Only interrupted changes can restore a different profile. A stable
 /// extension must continue through its own intent and retry checks.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn recover_ordinary(
     app: &AppHandle,
     store: &mut Store,
@@ -575,7 +578,7 @@ fn recover_ordinary(
 /// Only an interrupted transition with a bundled predecessor may undo a
 /// switch. Retain the journal writer throughout, but keep decryption and
 /// profile verification outside the lifecycle and synchronous file guards.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn recover_preference(
     app: &AppHandle,
     store: &Store,
