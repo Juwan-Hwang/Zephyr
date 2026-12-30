@@ -36,7 +36,7 @@ async fn changed_endpoint(host: &tauri::AppHandle, home: &Path, kind: KernelKind
 }
 
 #[tokio::test]
-#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux sing-box"]
+#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux kernels"]
 async fn official_singbox_holds_changed_endpoint() -> TestResult {
     let (dir, app) = fixture(KernelKind::SingBox)?;
     changed_endpoint(

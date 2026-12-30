@@ -28,6 +28,76 @@ async fn official_subscription_defers_until_explicit_apply() -> TestResult {
 
 #[tokio::test]
 #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux kernels"]
+async fn official_subscription_deferral_survives_primary_restart() -> TestResult {
+    let (dir, app) = fixture(KernelKind::Xray)?;
+    let host = app.handle();
+    let (receivers, original) = start_source(host, KernelKind::Xray).await?;
+    let home = dir.path().join("kernels");
+    wait_for_stable(&home).await?;
+    assert!(host.manage(Arc::new(SchedulerState::new())));
+    let old = serde_json::from_value(serde_json::to_value(original)?)?;
+    let profile = resolve_app_paths(host)?.profiles_dir.join("test.yaml");
+    let next = fs::read_to_string(profile)?
+        .replace("'MATCH,Pick'", "'DOMAIN,two.invalid,aa','MATCH,Pick'");
+    download(host, &next).await?;
+    let first = pending(host, &old).await?;
+    defer(host, &old, &first).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let state = host.state::<CoreState>();
+    crash_extension(&state.0, original)?;
+    let replacement = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(run) = state
+                .0
+                .lock()
+                .unwrap()
+                .run_ref()
+                .filter(|run| run.instance > original.instance)
+            {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await?;
+    wait_for_stable(&home).await?;
+    let current = serde_json::from_value(serde_json::to_value(replacement)?)?;
+    let restored = pending(host, &current).await?;
+    assert_eq!(restored.operation, first.operation);
+    assert!(restored.deferred && restored.seconds >= 2);
+    download(host, &next).await?;
+    let repeated = pending(host, &current).await?;
+    assert_eq!(repeated.operation, first.operation);
+    assert!(repeated.deferred && repeated.seconds >= restored.seconds);
+    for command in [
+        RefreshRequest::Apply(first.operation),
+        RefreshRequest::Defer(first.operation),
+    ] {
+        assert!(refresh::control(host.clone(), &old, command).await.is_err());
+    }
+    delivered(receivers.mixed, b"two.invalid", &receivers.first)
+        .await
+        .map_err(io::Error::other)?;
+    refresh::control(
+        host.clone(),
+        &current,
+        RefreshRequest::Apply(first.operation),
+    )
+    .await
+    .map_err(|issue| io::Error::other(format!("apply {issue:?}")))?;
+    wait_for_stable(&home).await?;
+    assert_ne!(state.0.lock().unwrap().run_ref(), Some(replacement));
+    delivered(receivers.mixed, b"one.invalid", &receivers.first)
+        .await
+        .map_err(io::Error::other)?;
+    delivered(receivers.mixed, b"two.invalid", &receivers.second)
+        .await
+        .map_err(io::Error::other)?;
+    stop_extension(host, &home)
+}
+
+#[tokio::test]
+#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux kernels"]
 async fn official_subscription_preserves_temporary_switch() -> TestResult {
     let (dir, app) = fixture(KernelKind::SingBox)?;
     let host = app.handle();

@@ -43,6 +43,15 @@ struct Pending {
     deferred: bool,
 }
 
+/// Session intent only. Traffic observations belong to the exited process.
+pub struct RestartIntent {
+    kind: KernelKind,
+    latest: Refresh,
+    since: Instant,
+    warned: Option<Instant>,
+    deferred: bool,
+}
+
 /// Create a fresh queue when the active target changes. Compare the complete
 /// session, instance and apply identity before accepting any asynchronous input.
 pub struct IdleQueue<R> {
@@ -63,6 +72,49 @@ impl<R: Eq> IdleQueue<R> {
             pending: None,
             applying: None,
         }
+    }
+
+    /// Capture before retiring an unexpectedly exited run. An interrupted
+    /// application must be retried explicitly, not started a second time.
+    #[must_use]
+    pub fn restart_intent(&self, run: &R) -> Option<RestartIntent> {
+        if run != &self.run {
+            return None;
+        }
+        let item = self.pending.as_ref().or(self.applying.as_ref())?;
+        Some(RestartIntent {
+            kind: self.kind,
+            latest: item.latest,
+            since: item.since,
+            warned: item.warned,
+            deferred: item.deferred || self.applying.is_some(),
+        })
+    }
+
+    /// Only a fresh queue for the same authorized target may inherit intent.
+    #[must_use]
+    pub fn restore(&mut self, run: &R, intent: RestartIntent) -> Option<(u64, Decision)> {
+        if run != &self.run || self.kind != intent.kind || self.last.is_some() {
+            return None;
+        }
+        let operation = intent.latest.operation;
+        self.last = Some(operation);
+        self.pending = Some(Pending {
+            latest: intent.latest,
+            since: intent.since,
+            observed: None,
+            quiet: None,
+            warned: intent.warned,
+            deferred: intent.deferred,
+        });
+        Some((
+            operation,
+            if intent.deferred {
+                Decision::Deferred
+            } else {
+                Decision::Waiting
+            },
+        ))
     }
 
     /// Queue in intent order, independent of download completion order.
@@ -216,6 +268,71 @@ mod tests {
         operation: 2,
         cause: ReloadCause::RuleSetRefresh,
     };
+
+    #[test]
+    fn restart_keeps_the_original_deadline_but_requires_fresh_samples() -> Result<(), &'static str>
+    {
+        let now = Instant::now();
+        let mut old = IdleQueue::new(7, KernelKind::SingBox);
+        assert_eq!(old.submit(&7, FIRST, now), Decision::Waiting);
+        assert!(old.restart_intent(&8).is_none());
+        for i in 0..3 {
+            assert_eq!(
+                old.observe(&7, 1, now + Duration::from_secs(i), Some(LOW)),
+                Decision::Waiting
+            );
+        }
+        let mut new = IdleQueue::new(8, KernelKind::SingBox);
+        assert_eq!(
+            new.restore(&8, old.restart_intent(&7).ok_or("missing intent")?),
+            Some((1, Decision::Waiting))
+        );
+        let next = now + QUIET;
+        assert_eq!(new.observe(&7, 1, next, Some(LOW)), Decision::Stale);
+        assert_eq!(new.observe(&8, 1, next, Some(LOW)), Decision::Waiting);
+        assert_eq!(
+            new.observe(&8, 1, now + TIMEOUT - WARNING, None),
+            Decision::Warn
+        );
+        let mut again = IdleQueue::new(9, KernelKind::SingBox);
+        assert_eq!(
+            again.restore(&9, new.restart_intent(&8).ok_or("missing warning")?),
+            Some((1, Decision::Waiting))
+        );
+        assert!(again.warned());
+        assert_eq!(
+            again.observe(&9, 1, now + TIMEOUT, None),
+            Decision::Apply(FIRST)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restart_retains_deferral_and_never_overwrites_a_new_intent() -> Result<(), &'static str> {
+        let now = Instant::now();
+        for interrupted in [false, true] {
+            let mut old = IdleQueue::new(7, KernelKind::Xray);
+            assert_eq!(old.submit(&7, FIRST, now), Decision::Waiting);
+            if interrupted {
+                assert_eq!(old.apply_now(&7, 1), Decision::Apply(FIRST));
+            } else {
+                assert_eq!(old.defer(&7, 1), Decision::Deferred);
+            }
+            let intent = || old.restart_intent(&7).ok_or("missing deferral");
+            assert!(IdleQueue::new(8, KernelKind::SingBox)
+                .restore(&8, intent()?)
+                .is_none());
+            let mut new = IdleQueue::new(8, KernelKind::Xray);
+            assert!(new.restore(&7, intent()?).is_none());
+            assert_eq!(new.restore(&8, intent()?), Some((1, Decision::Deferred)));
+            assert_eq!(new.apply_now(&7, 1), Decision::Stale);
+            assert_eq!(new.submit(&8, NEXT, now + TIMEOUT), Decision::Deferred);
+            assert!(new.restore(&8, intent()?).is_none());
+            assert_eq!(new.pending(now + TIMEOUT), Some((NEXT, TIMEOUT, true)));
+            assert_eq!(new.apply_now(&8, 2), Decision::Apply(NEXT));
+        }
+        Ok(())
+    }
 
     #[test]
     fn both_rates_and_connections_are_required_for_the_full_window() {

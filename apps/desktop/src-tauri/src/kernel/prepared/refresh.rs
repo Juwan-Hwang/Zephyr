@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     core_manager::core::session::{ManagedAccess, Mode},
-    kernel::supervisor::{idle::RefreshHandle, ProcessOwner},
+    kernel::supervisor::{idle::RefreshHandle, recovery::managed::ManagedRun, ProcessOwner},
 };
 use sha2::{Digest as _, Sha256};
 use std::{io, path::Path};
@@ -18,7 +18,7 @@ use std::{
 };
 use tauri::Manager as _;
 use zephyr_kernel::reload::{
-    idle::{Decision, Refresh},
+    idle::{Decision, Refresh, RestartIntent},
     ReloadCause,
 };
 use zephyr_kernel_install::recovery::{ScheduledSource, Store};
@@ -142,6 +142,63 @@ pub(super) fn resume(
 pub(super) fn requeue(app: &AppHandle, binding: &Binding) {
     if let Some(target) = Target::read(app).filter(|target| target.binding == *binding) {
         target.submit(app, ReloadCause::SubscriptionUpdate);
+    }
+}
+
+pub(super) struct Interrupted {
+    snapshot: zephyr_kernel::recovery::Snapshot,
+    binding: Binding,
+    intent: RestartIntent,
+}
+
+impl Interrupted {
+    pub(super) fn capture(
+        app: &AppHandle,
+        snapshot: zephyr_kernel::recovery::Snapshot,
+        expected: &ManagedAccess,
+    ) -> Option<Self> {
+        let slot = app.state::<CoreState>();
+        let state = slot.0.lock().ok()?;
+        let session = state.extension_session()?;
+        let (Mode::Managed {
+            binding, access, ..
+        }
+        | Mode::Routed {
+            binding, access, ..
+        }) = &session.mode
+        else {
+            return None;
+        };
+        if session.snapshot != snapshot
+            || state.run_ref() != Some(session.owner.run)
+            || !Arc::ptr_eq(&access.authorize, &expected.authorize)
+        {
+            return None;
+        }
+        Some(Self {
+            snapshot,
+            binding: binding.clone(),
+            intent: state.process()?.interrupted_refresh(session.owner.run)?,
+        })
+    }
+
+    // Populate the new queue before any scheduler or UI can observe the slot.
+    pub(super) fn restore(self, live: &ManagedRun) -> Option<(u64, Decision)> {
+        if live.snapshot.id != self.snapshot.id
+            || live.snapshot.run.session != self.snapshot.run.session
+            || live.binding != self.binding
+        {
+            return None;
+        }
+        live.child
+            .refresh_handle(live.owner.run)
+            .restore(self.intent)
+    }
+}
+
+pub(super) fn restarted(app: &AppHandle, owner: ProcessOwner, operation: u64, decision: Decision) {
+    if let Some(target) = Target::read(app).filter(|target| target.owner == owner) {
+        target.schedule(app, operation, Some(decision));
     }
 }
 
@@ -324,7 +381,7 @@ impl Target {
         }) {
             return;
         }
-        if changed {
+        if changed || (revision != self.binding.source_revision && !self.handle.has_intent()) {
             self.submit(app, ReloadCause::SubscriptionUpdate);
         }
     }
@@ -332,6 +389,10 @@ impl Target {
     fn submit(self, app: &AppHandle, cause: ReloadCause) {
         let operation = NEXT.fetch_add(1, Ordering::Relaxed);
         let decision = self.handle.submit(Refresh { operation, cause });
+        self.schedule(app, operation, decision);
+    }
+
+    fn schedule(self, app: &AppHandle, operation: u64, decision: Option<Decision>) {
         notify(
             app,
             self.owner.run,

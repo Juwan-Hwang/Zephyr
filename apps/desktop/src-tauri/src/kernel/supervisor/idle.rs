@@ -8,7 +8,7 @@ use std::{
 };
 use zephyr_kernel::{
     managed::AuditedConfig,
-    reload::idle::{Decision, IdleQueue, Observation, Refresh},
+    reload::idle::{Decision, IdleQueue, Observation, Refresh, RestartIntent},
     ClashRequest, KernelKind,
 };
 
@@ -78,6 +78,19 @@ impl ManagedChild {
     pub fn refresh_handle(&self, run: RunRef) -> RefreshHandle {
         RefreshHandle(self.primary_peer(run))
     }
+
+    pub(crate) fn interrupted_refresh(&self, run: RunRef) -> Option<RestartIntent> {
+        let mut process = self.0.lock().ok()?;
+        if process.requested || process.delivery.frozen() || process.try_wait().ok()?.is_none() {
+            return None;
+        }
+        process
+            .delivery
+            .refresh
+            .as_ref()?
+            .queue
+            .restart_intent(&run)
+    }
 }
 
 impl RefreshHandle {
@@ -115,6 +128,14 @@ impl RefreshHandle {
     #[must_use]
     pub fn submit(&self, refresh: Refresh) -> Option<Decision> {
         self.with(|state, _| state.queue.submit(&self.0.run, refresh, Instant::now()))
+    }
+
+    pub(crate) fn restore(&self, intent: RestartIntent) -> Option<(u64, Decision)> {
+        self.with(|state, _| state.queue.restore(&self.0.run, intent))?
+    }
+
+    pub(crate) fn has_intent(&self) -> bool {
+        self.with(|state, _| state.queue.restart_intent(&self.0.run).is_some()) == Some(true)
     }
 
     #[must_use]

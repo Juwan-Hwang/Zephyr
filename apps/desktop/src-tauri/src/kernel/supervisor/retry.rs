@@ -875,6 +875,11 @@ pub struct PreparedRetry<B = NativeBinding, D = CheckedConfig> {
 }
 
 impl<B, D> PreparedRetry<B, D> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn restarts_current(&self) -> bool {
+        self.request.due().is_some()
+    }
+
     #[must_use]
     pub const fn previous(&self) -> Snapshot {
         self.request.previous
