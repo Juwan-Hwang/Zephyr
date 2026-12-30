@@ -225,7 +225,7 @@ impl BundledCheck {
         )
     }
 
-    /// Only for an independently observed hosted primary. No external
+    /// Only for a checked hosted primary or its exact fallback. No external
     /// files can accompany either document into the privileged host.
     #[cfg(feature = "singbox")]
     pub fn prepare_hosted(
@@ -441,6 +441,24 @@ impl BundledCheck {
     pub fn bind(self, active: &dyn Fn() -> bool) -> io::Result<BundledDelivery> {
         self.confirm()?;
         let file = BundledRunFile::bind(Arc::clone(&self.launch), &self.delivered, active)?;
+        self.delivery(file)
+    }
+
+    /// A change of TUN host can keep the same kernel. Leave the predecessor
+    /// available for rollback until the trial passes its observation window.
+    pub fn bind_switch(self, previous: &BundledDelivery) -> io::Result<BundledDelivery> {
+        self.confirm()?;
+        previous.confirm()?;
+        if self.ports.requires_host() == previous.check.ports.requires_host() {
+            return Err(invalid());
+        }
+        let file = previous
+            .file
+            .replacement(Arc::clone(&self.launch), &self.delivered)?;
+        self.delivery(file)
+    }
+
+    fn delivery(self, file: BundledRunFile) -> io::Result<BundledDelivery> {
         let local = if self.ports.requires_host() {
             None
         } else {
@@ -547,7 +565,7 @@ impl BundledDelivery {
     /// A new target is not an ordinary fallback. Keep its original bytes in
     /// a private transaction file even after the controller opens listeners.
     pub fn require_trial_slot(&self) -> io::Result<()> {
-        if !self.file.missing()? {
+        if !self.file.staged()? {
             return Err(invalid());
         }
         self.confirm()

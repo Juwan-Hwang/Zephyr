@@ -12,11 +12,18 @@ use std::{
 };
 
 enum State {
-    Missing(Trial),
+    Staged(Staged),
     Publishing,
     Pinned(ProviderFile),
-    Trial(Trial),
+    Trial(Staged),
     Retired,
+}
+
+struct Staged {
+    file: Trial,
+    // A same-kernel trial shares the fallback's pin, never a second
+    // deny-delete handle. Only promotion may retire that exact file.
+    previous: Option<BundledRunFile>,
 }
 
 /// The handoff owner retains this receipt even if startup fails after
@@ -51,14 +58,37 @@ impl BundledRunFile {
     ) -> io::Result<Self> {
         let state = match pin(&launch, delivered, active) {
             Ok(file) => State::Pinned(file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                State::Missing(Trial::new(&launch.installed.home, Arc::clone(delivered))?)
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => State::Staged(Staged {
+                file: Trial::new(&launch.installed.home, Arc::clone(delivered))?,
+                previous: None,
+            }),
             Err(error) => return Err(error),
         };
         Ok(Self {
             launch,
             state: Arc::new(Mutex::new(state)),
+        })
+    }
+
+    pub(super) fn replacement(
+        &self,
+        launch: Arc<BundledLaunch>,
+        delivered: &Arc<[u8]>,
+    ) -> io::Result<Self> {
+        if self.launch.paths() != launch.paths()
+            || self.launch.identity() != launch.identity()
+            || !matches!(*self.state()?, State::Pinned(_))
+        {
+            return Err(invalid());
+        }
+        self.confirm()?;
+        let staged = Staged {
+            file: Trial::new(&launch.installed.home, Arc::clone(delivered))?,
+            previous: Some(self.clone()),
+        };
+        Ok(Self {
+            launch,
+            state: Arc::new(Mutex::new(State::Staged(staged))),
         })
     }
 
@@ -73,8 +103,11 @@ impl BundledRunFile {
                 file.require_private()?;
                 ProviderFile::confirm_batch(std::slice::from_ref(file), &paths.home)
             }
-            State::Missing(staged) | State::Trial(staged) => {
-                staged.confirm()?;
+            State::Staged(staged) | State::Trial(staged) => {
+                staged.file.confirm()?;
+                if let Some(previous) = &staged.previous {
+                    return previous.confirm();
+                }
                 match paths.rendered.symlink_metadata() {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                     _ => Err(invalid()),
@@ -84,8 +117,8 @@ impl BundledRunFile {
         }
     }
 
-    pub(super) fn missing(&self) -> io::Result<bool> {
-        Ok(matches!(*self.state()?, State::Missing(_)))
+    pub(super) fn staged(&self) -> io::Result<bool> {
+        Ok(matches!(*self.state()?, State::Staged(_)))
     }
 
     pub(super) fn installed(&self) -> io::Result<bool> {
@@ -105,10 +138,13 @@ impl BundledRunFile {
         if !trial && matches!(*state, State::Pinned(_)) {
             return Ok(());
         }
-        if !matches!(*state, State::Missing(_)) {
+        let State::Staged(candidate) = &*state else {
+            return Err(invalid());
+        };
+        if !trial && candidate.previous.is_some() {
             return Err(invalid());
         }
-        let State::Missing(staged) = std::mem::replace(&mut *state, State::Publishing) else {
+        let State::Staged(staged) = std::mem::replace(&mut *state, State::Publishing) else {
             return Err(invalid());
         };
         if trial {
@@ -117,8 +153,9 @@ impl BundledRunFile {
         }
         // Never run the caller's cancellation callback under the receipt lock.
         drop(state);
-        let installed =
-            staged.publish(&self.launch.installed.home, &self.launch.paths().rendered)?;
+        let installed = staged
+            .file
+            .publish(&self.launch.installed.home, &self.launch.paths().rendered)?;
         let pinned = pin(&self.launch, delivered, active)?;
         if !pinned.same_file(&installed)? {
             return Err(invalid());
@@ -154,7 +191,12 @@ impl BundledRunFile {
         drop(state);
         self.launch.confirm()?;
         let paths = self.launch.paths();
+        trial.file.confirm()?;
+        if let Some(previous) = trial.previous {
+            previous.retire()?;
+        }
         trial
+            .file
             .publish(&self.launch.installed.home, &paths.rendered)
             .map(drop)
     }
@@ -167,7 +209,7 @@ impl BundledRunFile {
                 self.launch.confirm()?;
                 file.retire_private(&self.launch.paths().home)
             }
-            State::Missing(_) | State::Trial(_) => Ok(()),
+            State::Staged(_) | State::Trial(_) => Ok(()),
             State::Publishing | State::Retired => Err(invalid()),
         }
     }

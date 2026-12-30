@@ -641,8 +641,47 @@ mod tests {
         delivery.installed()?;
         assert!(delivery.controller_only(&|| true).is_err());
         assert_eq!(std::fs::read(&launch.paths().rendered)?, source.delivered);
-        delivery.run_file().retire()?;
+        let ordinary = text.replace("enable: true", "enable: false");
+        let local = || {
+            BundledCheck::prepare(
+                root,
+                Arc::clone(&launch),
+                &BundledSource {
+                    effective: &ordinary,
+                    delivered: ordinary.as_bytes(),
+                    ..sample()
+                },
+                &BTreeMap::new(),
+                None,
+                &|| true,
+            )
+        };
+        assert!(checked.bind_switch(&delivery).is_err());
+        let draft = &launch.paths().rendered;
+        let mut cancelled = local()?.bind_switch(&delivery)?;
+        assert!(cancelled.install(&|| true).is_err());
+        cancelled.install_trial(&|| true)?;
+        cancelled.run_file().retire()?;
+        delivery.hosted_input()?;
+        assert_eq!(std::fs::read(draft)?, source.delivered);
+
+        let mut trial = local()?.bind_switch(&delivery)?;
+        trial.install_trial(&|| true)?;
+        trial.run_file().confirm_trial()?;
+        delivery.hosted_input()?;
+        trial.run_file().publish_after_promotion()?;
         assert!(delivery.hosted_input().is_err());
+        assert_eq!(std::fs::read(draft)?, ordinary.as_bytes());
+
+        let prior = local()?.bind(&|| true)?;
+        let mut hosted = prepare(&plan, true)?.bind_switch(&prior)?;
+        hosted.install_trial(&|| true)?;
+        hosted.hosted_input()?;
+        std::fs::remove_file(draft)?;
+        crate::write_new_private_file(draft, ordinary.as_bytes())?;
+        assert!(hosted.run_file().confirm_trial().is_err());
+        assert!(hosted.run_file().publish_after_promotion().is_err());
+        assert_eq!(std::fs::read(draft)?, ordinary.as_bytes());
         assert_eq!(root.read_dir()?.count(), 0);
         Ok(())
     }
