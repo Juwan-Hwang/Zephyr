@@ -1651,6 +1651,43 @@ mod tests {
     }
 
     #[test]
+    fn bundled_device_switch_from_hosted_requires_the_observed_plan() -> Result<(), PathIssue> {
+        use crate::{
+            control::Mode,
+            managed::{BundledSelections, TunPlan},
+            mihomo::Choices,
+            Platform,
+        };
+        let source = format!("{SOURCE}tun: {{enable: true, strict-route: true, dns-hijack: ['udp://any:53','tcp://any:53']}}\n");
+        let bind = || {
+            let choices =
+                Choices::read(&source, BUNDLED_SAMPLE.as_bytes(), br#"{"providers":{}}"#)?;
+            BundledSelections::bind("a", &source, Mode::Global, choices.into())
+        };
+        let os = Platform::Windows;
+        let (mut plan, ports) =
+            TunPlan::from_bundled(source.as_bytes(), os, None).ok_or(PathIssue::Graph)?;
+        assert!(TunPlan::from_bundled(ports.closed(), os, None).is_none());
+        assert!(bind().and_then(|s| s.into_private_tun(None)).is_none());
+        let projected = bind()
+            .and_then(|s| s.into_hosted_tun(os, &plan, None))
+            .ok_or(PathIssue::Graph)?;
+        let (audit, pins) = bound(&projected.target_source())?
+            .finish_bundled(&projected)
+            .map_err(|_issue| PathIssue::Graph)?;
+        let target = audit.private_tun().ok_or(PathIssue::Graph)?;
+        assert_ne!(target.ipv4, plan.ipv4);
+        assert_eq!(target.controller, plan.controller);
+        assert_eq!(audit.modes().initial(), Mode::Global.as_str());
+        assert_eq!(pins.len(), 2);
+        plan.controller.set_port(9091);
+        assert!(bind()
+            .and_then(|s| s.into_hosted_tun(os, &plan, None))
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
     fn bundled_device_switch_binds_closed_ports_and_live_paths() -> Result<(), PathIssue> {
         use crate::{control::Mode, managed::BundledSelections, mihomo::Choices};
         let ordinary = format!("{SOURCE}tun: {{enable: false, strict-route: true, dns-hijack: ['any:53','tcp://any:53']}}\n");

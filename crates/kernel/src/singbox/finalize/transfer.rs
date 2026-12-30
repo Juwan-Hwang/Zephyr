@@ -60,12 +60,34 @@ impl BundledSelections {
     /// The desktop must obtain consent to close the local proxy ports. The
     /// resulting delivery still needs the full route, DNS and host audits.
     #[must_use]
-    pub fn into_private_tun(
-        mut self,
+    pub fn into_private_tun(self, speed: Option<&crate::mihomo::SpeedTest<'_>>) -> Option<Self> {
+        let ports = crate::mihomo::RollbackPorts::for_host(self.target.as_bytes(), speed)?;
+        self.device_target(&ports, speed)
+    }
+
+    /// Only for a separately observed, hosted primary. Do not infer host
+    /// authority from a tun.enable field or a saved desktop preference.
+    #[must_use]
+    pub fn into_hosted_tun(
+        self,
+        platform: crate::Platform,
+        expected: &crate::managed::TunPlan,
         speed: Option<&crate::mihomo::SpeedTest<'_>>,
     ) -> Option<Self> {
-        use crate::mihomo::{speed, RollbackPorts};
-        let ports = RollbackPorts::for_host(self.target.as_bytes(), speed)?;
+        let (plan, ports) =
+            crate::managed::TunPlan::from_bundled(self.target.as_bytes(), platform, speed)?;
+        if &plan != expected {
+            return None;
+        }
+        self.device_target(&ports, speed)
+    }
+
+    fn device_target(
+        mut self,
+        ports: &crate::mihomo::RollbackPorts,
+        speed: Option<&crate::mihomo::SpeedTest<'_>>,
+    ) -> Option<Self> {
+        use crate::mihomo::speed;
         let diagnostic = if let Some(proof) = speed {
             let source = serde_yaml::from_str(&self.target).ok()?;
             if !proof.isolated(&self.target)
@@ -81,7 +103,7 @@ impl BundledSelections {
         } else {
             None
         };
-        let text = crate::managed::project_device(&ports, diagnostic)?;
+        let text = crate::managed::project_device(ports, diagnostic)?;
         self.removed_speed = diagnostic.is_some();
         self.target = text.into();
         self.target_digest = Sha256::digest(self.target.as_bytes()).into();

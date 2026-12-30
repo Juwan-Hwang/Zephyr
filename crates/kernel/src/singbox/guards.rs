@@ -56,20 +56,7 @@ pub(super) fn prefix(source: &Yaml) -> Result<Vec<Json>, ImpactCode> {
         rules.push(json!({"inbound":["dns-in"],"action":"hijack-dns"}));
     }
     if let Some(tun) = active(source)? {
-        let mut udp = false;
-        let mut tcp = false;
-        for entry in tun
-            .get("dns-hijack")
-            .and_then(Yaml::as_sequence)
-            .ok_or(LOST)?
-        {
-            match entry.as_str() {
-                Some("any:53" | "udp://any:53") => udp = true,
-                Some("tcp://any:53") => tcp = true,
-                _ => return Err(LOST),
-            }
-        }
-        if !udp || !tcp {
+        if !crate::managed::captures_dns(tun) {
             return Err(LOST);
         }
         rules.push(json!({"inbound":["tun-in"],"port":[53],"action":"hijack-dns"}));

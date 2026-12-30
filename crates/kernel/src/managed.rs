@@ -4,7 +4,7 @@ use crate::{singbox::render::translate, BuildFeatures, KernelKind};
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc};
 
 mod tun;
-pub(crate) use tun::project_device;
+pub(crate) use tun::{captures_dns, project_device};
 pub use tun::{device_only_source, TunPlan};
 
 pub use crate::singbox::{

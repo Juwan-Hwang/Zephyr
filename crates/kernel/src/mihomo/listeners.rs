@@ -153,6 +153,11 @@ impl RollbackPorts {
     }
 
     #[must_use]
+    pub const fn requires_host(&self) -> bool {
+        self.tun
+    }
+
+    #[must_use]
     pub fn open(&self) -> crate::ClashRequest {
         let mut body: serde_json::Map<_, _> = Self::KEYS
             .into_iter()

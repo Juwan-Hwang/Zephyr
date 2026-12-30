@@ -22,6 +22,14 @@ use std::{
 };
 use zephyr_kernel::{mihomo::RollbackPorts, Kernel, LaunchMode};
 
+type Diagnostic<'a> = Option<&'a zephyr_kernel::mihomo::SpeedTest<'a>>;
+
+enum Host<'a> {
+    Ordinary(Diagnostic<'a>),
+    #[cfg(feature = "singbox")]
+    Hosted(&'a zephyr_kernel::managed::TunPlan, Diagnostic<'a>),
+}
+
 #[cfg(all(target_os = "linux", feature = "singbox"))]
 mod comparison;
 #[cfg(all(target_os = "linux", feature = "singbox"))]
@@ -206,7 +214,52 @@ impl BundledCheck {
         speed: Option<&zephyr_kernel::mihomo::SpeedTest<'_>>,
         active: &dyn Fn() -> bool,
     ) -> io::Result<Self> {
-        Self::check(root, launch, source, dependencies, speed, None, active)
+        Self::check(
+            root,
+            launch,
+            source,
+            dependencies,
+            Host::Ordinary(speed),
+            None,
+            active,
+        )
+    }
+
+    /// Only for an independently observed hosted primary. No external
+    /// files can accompany either document into the privileged host.
+    #[cfg(feature = "singbox")]
+    pub fn prepare_hosted(
+        root: &Path,
+        launch: Arc<BundledLaunch>,
+        source: &BundledSource<'_>,
+        device: &zephyr_kernel::managed::TunPlan,
+        speed: Diagnostic<'_>,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Self> {
+        Self::check(
+            root,
+            launch,
+            source,
+            &BTreeMap::new(),
+            Host::Hosted(device, speed),
+            None,
+            active,
+        )
+    }
+
+    #[cfg(feature = "singbox")]
+    pub fn replay_hosted(
+        root: &Path,
+        launch: Arc<BundledLaunch>,
+        replay: &BundledReplay<'_>,
+        device: &zephyr_kernel::managed::TunPlan,
+        speed: Diagnostic<'_>,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Self> {
+        if !replay.copies.is_empty() {
+            return Err(invalid());
+        }
+        Self::prepare_hosted(root, launch, &replay.source, device, speed, active)
     }
 
     /// Only the authenticated recovery path may supply absent local files.
@@ -225,7 +278,7 @@ impl BundledCheck {
             launch,
             &replay.source,
             dependencies,
-            speed,
+            Host::Ordinary(speed),
             Some(&replay.copies),
             active,
         )?;
@@ -238,7 +291,7 @@ impl BundledCheck {
         launch: Arc<BundledLaunch>,
         source: &BundledSource<'_>,
         dependencies: &BTreeMap<String, [u8; 32]>,
-        speed: Option<&zephyr_kernel::mihomo::SpeedTest<'_>>,
+        host: Host<'_>,
         archived: Option<&BTreeMap<String, &[u8]>>,
         active: &dyn Fn() -> bool,
     ) -> io::Result<Self> {
@@ -256,9 +309,18 @@ impl BundledCheck {
             return Err(invalid());
         }
         let report = source.verify_projection()?;
-        let ports = RollbackPorts::for_host(source.delivered, speed)
-            .filter(|plan| plan.closed().len() <= DOCUMENT)
-            .ok_or(io::ErrorKind::Unsupported)?;
+        let ports = match host {
+            Host::Ordinary(speed) => RollbackPorts::for_host(source.delivered, speed),
+            #[cfg(feature = "singbox")]
+            Host::Hosted(expected, speed) => zephyr_kernel::managed::TunPlan::from_bundled(
+                source.delivered,
+                launch.identity().platform,
+                speed,
+            )
+            .and_then(|(plan, ports)| (&plan == expected).then_some(ports)),
+        }
+        .filter(|plan| plan.closed().len() <= DOCUMENT)
+        .ok_or(io::ErrorKind::Unsupported)?;
         let required =
             zephyr_kernel::mihomo::rollback_files(source.delivered).ok_or_else(invalid)?;
         if !required.iter().eq(dependencies.keys())
@@ -370,7 +432,7 @@ impl BundledCheck {
 pub struct BundledDelivery {
     check: BundledCheck,
     file: BundledRunFile,
-    startup: Arc<Startup>,
+    local: Option<Arc<Startup>>,
 }
 
 impl BundledCheck {
@@ -379,11 +441,15 @@ impl BundledCheck {
     pub fn bind(self, active: &dyn Fn() -> bool) -> io::Result<BundledDelivery> {
         self.confirm()?;
         let file = BundledRunFile::bind(Arc::clone(&self.launch), &self.delivered, active)?;
-        let startup = Arc::new(Startup::new(self.ports.closed())?);
+        let local = if self.ports.requires_host() {
+            None
+        } else {
+            Some(Arc::new(Startup::new(self.ports.closed())?))
+        };
         let delivery = BundledDelivery {
             check: self,
             file,
-            startup,
+            local,
         };
         delivery.confirm()?;
         Ok(delivery)
@@ -403,6 +469,17 @@ impl BundledDelivery {
         &self.file
     }
 
+    /// Bind the service request to both isolated checks before retirement.
+    /// The service receives only the original and rebuilds the closed copy.
+    #[cfg(feature = "singbox")]
+    pub fn hosted_input(&self) -> io::Result<(&BundledCheck, &[u8])> {
+        if !self.check.ports.requires_host() || self.local.is_some() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.confirm()?;
+        Ok((&self.check, self.check.ports.closed()))
+    }
+
     /// The caller keeps the private startup file alive through the first
     /// authenticated readback. The accepted run file remains unchanged.
     pub fn controller_only(&self, active: &dyn Fn() -> bool) -> io::Result<ControllerOnly> {
@@ -410,7 +487,7 @@ impl BundledDelivery {
         if !active() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let startup = Arc::clone(&self.startup);
+        let startup = Arc::clone(self.local.as_ref().ok_or(io::ErrorKind::PermissionDenied)?);
         let mut command = launch.run().clone();
         let last = command.args.last_mut().ok_or_else(invalid)?;
         if *last != super::name(&launch.paths().rendered)? {
@@ -444,7 +521,9 @@ impl BundledDelivery {
 
     pub fn confirm(&self) -> io::Result<()> {
         self.check.confirm()?;
-        self.startup.confirm()?;
+        if let Some(local) = &self.local {
+            local.confirm()?;
+        }
         self.file.confirm()
     }
 

@@ -400,6 +400,8 @@ mod tests {
         delivery: &crate::recovery::BundledDelivery,
         home: &std::path::Path,
     ) -> io::Result<()> {
+        #[cfg(feature = "singbox")]
+        assert!(delivery.hosted_input().is_err());
         let parked = delivery.controller_only(&|| true)?;
         assert_eq!(
             parked.command().args.last().ok_or_else(invalid)?,
@@ -564,6 +566,84 @@ mod tests {
             assert_eq!(dir.read_dir()?.count(), 0);
         }
         assert_eq!(work.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "singbox"))]
+    #[test]
+    #[ignore = "requires the official baseline archive and unprivileged bubblewrap"]
+    fn official_isolated_check_hosted_rollback() -> io::Result<()> {
+        use crate::recovery::BundledCheck;
+        use std::sync::Arc;
+        use zephyr_kernel::{managed::TunPlan, mihomo::RollbackPorts};
+
+        let stage = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let exe = official(home.path())?;
+        let launch = Arc::new(BundledLaunch::verify(home.path(), &exe, &[], &|| true)?);
+        let text = "external-controller: 127.0.0.1:9090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nmixed-port: 7890\ntun: {enable: true, strict-route: true, dns-hijack: ['any:53', 'tcp://any:53']}\nrules: ['MATCH,DIRECT']\n";
+        let source = BundledSource {
+            effective: text,
+            delivered: text.as_bytes(),
+            ..sample()
+        };
+        let (plan, _) = TunPlan::from_bundled(source.delivered, Platform::current(), None)
+            .ok_or_else(invalid)?;
+        let root = stage.path();
+        assert!(BundledCheck::prepare(
+            root,
+            Arc::clone(&launch),
+            &source,
+            &BTreeMap::new(),
+            None,
+            &|| true
+        )
+        .is_err());
+        let prepare = |expected: &TunPlan, active| {
+            BundledCheck::prepare_hosted(
+                root,
+                Arc::clone(&launch),
+                &source,
+                expected,
+                None,
+                &|| active,
+            )
+        };
+        assert!(prepare(&plan, false).is_err());
+        let mut other = plan.clone();
+        other.controller.set_port(9091);
+        assert!(prepare(&other, true).is_err());
+        let checked = prepare(&plan, true)?;
+        checked.confirm()?;
+        let image = BundledImage(source.encode(&launch.evidence()?, &BTreeMap::new())?);
+        let replay = image.replay(&launch, source.profile, source.context)?;
+        assert!(BundledCheck::replay(
+            root,
+            Arc::clone(&launch),
+            &replay,
+            &BTreeMap::new(),
+            None,
+            &|| true
+        )
+        .is_err());
+        let reopened =
+            BundledCheck::replay_hosted(root, Arc::clone(&launch), &replay, &plan, None, &|| true)?;
+        let mut delivery = reopened.bind(&|| true)?;
+        let (input, closed) = delivery.hosted_input()?;
+        assert_eq!(input.launch().identity(), launch.identity());
+        assert_eq!(input.delivered(), checked.delivered());
+        assert_eq!(
+            RollbackPorts::private_startup(source.delivered).as_deref(),
+            Some(closed)
+        );
+        assert!(!launch.paths().rendered.exists());
+        delivery.install(&|| true)?;
+        delivery.installed()?;
+        assert!(delivery.controller_only(&|| true).is_err());
+        assert_eq!(std::fs::read(&launch.paths().rendered)?, source.delivered);
+        delivery.run_file().retire()?;
+        assert!(delivery.hosted_input().is_err());
+        assert_eq!(root.read_dir()?.count(), 0);
         Ok(())
     }
 
