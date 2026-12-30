@@ -2416,6 +2416,8 @@ async fn apply_runtime_dns_inner(
         .map_err(current_error)?;
         let selections =
             preserve_selector_choices(&mut candidate, &proxies).map_err(current_error)?;
+        #[cfg(windows)]
+        crate::kernel::reload::require_closed_device(&candidate).map_err(current_error)?;
         let payload = serde_yaml::to_string(&candidate)
             .map_err(|error| current_error(error.to_string()))?;
         crate::speed_test::validate_diagnostic_ports_with_held(

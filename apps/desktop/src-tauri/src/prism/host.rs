@@ -735,6 +735,8 @@ impl PrismHost for ZephyrPrismHost {
     }
 
     fn apply_config(&self, config: &str) -> Result<ApplyStatus, String> {
+        #[cfg(windows)]
+        crate::kernel::reload::require_ordinary_writer(&self.app, None)?;
         let _runtime_epoch = super::pipeline::RuntimeWriteEpoch::enter();
         let paths = ensure_app_storage(&self.app)?;
         let run_config_path = paths.core_dir.join("run_config.yaml");
@@ -901,6 +903,8 @@ impl PrismHost for ZephyrPrismHost {
                         crate::speed_test::inject_for_runtime(target);
                     });
                 }
+                #[cfg(windows)]
+                crate::kernel::reload::require_closed_device(target)?;
                 dns = crate::kernel::state::EffectiveDns::read(target, false);
                 match serde_yaml::to_string(&value) {
                     Ok(text) => {

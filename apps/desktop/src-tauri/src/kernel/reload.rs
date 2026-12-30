@@ -4,6 +4,65 @@ use super::supervisor::pool::PendingPool;
 use super::{control::ClashApi, preflight::CheckedConfig};
 use zephyr_kernel::{ClashRequest, Kernel, Platform, ReloadCause, ReloadPlan};
 
+#[cfg(any(windows, test))]
+fn ordinary_slot(core: &crate::core_manager::CoreData, endpoint: Option<(u16, &str)>) -> bool {
+    if core.extension_session().is_some()
+        || core.runtime_reload_unconfirmed()
+        || core.runtime_facts().tun_enabled.confirmed() == Some(true)
+    {
+        return false;
+    }
+    let Some(run) = core.run_ref() else {
+        return endpoint.is_none()
+            && core.process().is_none()
+            && core.started_at().is_none()
+            && core.last_port().is_none();
+    };
+    core.kernel() == Kernel::default().kind()
+        && core.started_at().is_some()
+        && core.instance_revision() == run.instance
+        && core.last_port().is_some_and(|port| port != 0)
+        && !core.last_secret().is_empty()
+        && endpoint.is_none_or(|(port, secret)| {
+            core.last_port() == Some(port) && core.last_secret() == secret
+        })
+        && core.process().is_some_and(|child| child.local_writer(run))
+}
+
+/// Check the parsed candidate, not the preferences that preceded a script.
+/// An ambiguous scalar must not be interpreted as disabled by the host and
+/// then as enabled by the kernel's YAML decoder.
+#[cfg(any(windows, test))]
+pub(crate) fn require_closed_device(yaml: &serde_yaml::Value) -> Result<(), String> {
+    use crate::config_manager::merged_entry;
+    if let Some(tun) = merged_entry(yaml, "tun", 0) {
+        if !tun.is_mapping()
+            || merged_entry(tun, "enable", 0).is_some_and(|flag| flag.as_bool() != Some(false))
+        {
+            return Err("TUN requires a prepared device handoff".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Called under runtime writer or lifecycle ownership. Synchronous Prism
+/// must not wait for a lifecycle lock here. A trial owns both files until
+/// publication, even when its new foreground process is already local.
+#[cfg(windows)]
+pub(crate) fn require_ordinary_writer(
+    app: &tauri::AppHandle,
+    endpoint: Option<(u16, &str)>,
+) -> Result<(), String> {
+    use tauri::Manager as _;
+    super::prepared::native::startup::require_ordinary(app)?;
+    app.state::<crate::core_manager::CoreState>()
+        .0
+        .try_lock()
+        .is_ok_and(|core| ordinary_slot(&core, endpoint))
+        .then_some(())
+        .ok_or_else(|| "Runtime write requires a confirmed local core".to_owned())
+}
+
 /// Prepare before dispatch. A failure here means nothing has been sent.
 /// Once dispatched, callers need the original transport error to distinguish
 /// a failed connection from a lost response to a possibly applied request.
@@ -26,6 +85,8 @@ impl<'a> ReloadExecutor<'a> {
     ) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         super::supervisor::federation::require_standalone(app)?;
+        #[cfg(windows)]
+        require_ordinary_writer(app, Some((port, secret)))?;
         let mut executor = Self::request(port, secret, cause, config)?;
         executor.pool = PendingPool::prepare(
             app,
@@ -198,6 +259,44 @@ impl<'a> ReloadExecutor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_reload_cannot_open_a_device_through_overrides() -> Result<(), serde_yaml::Error> {
+        for text in [
+            "tun: {enable: true}",
+            "<<: {tun: {enable: true}}",
+            "tun: {<<: [{enable: true}]}",
+            "tun: {enable: yes}",
+            "tun: {enable: 'true'}",
+            "tun: [true]",
+        ] {
+            assert!(require_closed_device(&serde_yaml::from_str(text)?).is_err());
+        }
+        for text in [
+            "mode: rule",
+            "tun: {stack: system}",
+            "tun: {<<: {enable: true}, enable: false}",
+        ] {
+            assert!(require_closed_device(&serde_yaml::from_str(text)?).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_fully_idle_slot_allows_offline_edits_and_never_dispatch() {
+        let mut core = crate::core_manager::CoreData::new();
+        assert!(ordinary_slot(&core, None));
+        assert!(!ordinary_slot(&core, Some((9090, "test"))));
+        core.set_last_port(Some(9090));
+        assert!(!ordinary_slot(&core, None));
+        core.set_last_port(None);
+        core.set_started_at(Some(std::time::Instant::now()));
+        assert!(!ordinary_slot(&core, None));
+        core.set_started_at(None);
+        core.mark_runtime_reload_unconfirmed();
+        assert!(!ordinary_slot(&core, None));
+    }
+
     #[test]
     fn reload_confirmation_requires_a_complete_http_status_line() {
         let oversized = format!(

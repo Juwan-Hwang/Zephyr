@@ -1979,13 +1979,15 @@ fn patch_settings_blocking(
     app: &tauri::AppHandle,
     patch: &serde_json::Value,
 ) -> Result<(), String> {
-    // DNS intent cannot commit behind a background overlay that sampled the
-    // old setting. Take the runtime writer lock before acquiring settings.
-    let dns_config_guard = if [
+    // Serialize DNS intent with overlays and TUN resets with device handoffs.
+    // Take the runtime writer lock before acquiring settings.
+    let runtime_config_guard = if [
         "dns_rewrite_enabled",
         "dns_nameservers",
         "dns_fallbacks",
         "webrtc_leak_protection",
+        #[cfg(windows)]
+        "tun_enabled",
     ]
     .iter()
     .any(|field| patch.get(*field).is_some())
@@ -1996,6 +1998,10 @@ fn patch_settings_blocking(
     } else {
         None
     };
+    #[cfg(windows)]
+    if patch.get("tun_enabled").is_some() {
+        kernel::reload::require_ordinary_writer(app, None)?;
+    }
     let state = app.state::<SettingsState>();
     // Poison is recoverable for the same reason as in `save_settings`.
     let mut lock_guard = state
@@ -2290,7 +2296,7 @@ fn patch_settings_blocking(
     persist_settings(app, &snapshot)?;
     *lock_guard = snapshot.clone();
     drop(lock_guard);
-    drop(dns_config_guard);
+    drop(runtime_config_guard);
     if global_prefs_changed {
         crate::prism::host::clear_combined_rebuild_confirmed();
     }

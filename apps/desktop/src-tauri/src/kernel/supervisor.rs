@@ -348,6 +348,17 @@ struct Process {
 }
 
 impl Process {
+    fn bundled_current(&mut self, run: RunRef) -> bool {
+        !self.requested
+            && self.checked.is_none()
+            && self.registration.as_ref().is_some_and(|r| {
+                r.kind == Kernel::default().kind()
+                    && r.owner.role == ProcessRole::Primary
+                    && r.owner.run == run
+            })
+            && matches!(self.try_wait(), Ok(None))
+    }
+
     fn publish(&mut self, status: ExitStatus) {
         // Taking the registration gives the monitor, liveness queries and
         // synchronous stop one shared delivery point, whichever reaps first.
@@ -977,15 +988,20 @@ impl ManagedChild {
     /// A live handle for the exact published primary. Do not infer ownership
     /// from the last port, a previous PID or an auxiliary process.
     pub(crate) fn bundled_current(&self, run: RunRef) -> bool {
-        self.0.lock().is_ok_and(|mut process| {
-            !process.requested
-                && process.checked.is_none()
-                && process.registration.as_ref().is_some_and(|r| {
-                    r.kind == Kernel::default().kind()
-                        && r.owner.role == ProcessRole::Primary
-                        && r.owner.run == run
-                })
-                && matches!(process.try_wait(), Ok(None))
+        self.0
+            .lock()
+            .is_ok_and(|mut process| process.bundled_current(run))
+    }
+
+    /// A service launch authorizes only its sealed delivery, never a file PUT.
+    #[cfg(any(windows, test))]
+    pub(crate) fn local_writer(&self, run: RunRef) -> bool {
+        self.0.try_lock().is_ok_and(|mut process| {
+            #[cfg(windows)]
+            if !matches!(process.child, ProcessHandle::Local(_)) {
+                return false;
+            }
+            process.bundled_current(run)
         })
     }
 
@@ -1576,22 +1592,28 @@ mod tests {
         let owner = ProcessOwner::primary(8);
         let peer = child.primary_peer(owner.run);
         assert!(!peer.current());
+        assert!(!child.local_writer(owner.run));
         assert_eq!(child.primary_registered(owner.run), Some(false));
         supervisor.register(&child, owner, Kernel::default(), None);
         assert!(peer.current());
+        assert!(child.local_writer(owner.run));
         assert_eq!(child.primary_registered(owner.run), Some(true));
         {
             let _busy = lock(&child.0);
             assert_eq!(child.primary_registered(owner.run), None);
+            assert!(!child.local_writer(owner.run));
         }
         let next = RunRef::new(8, 2);
         child.update_run(next);
         assert!(!peer.current());
+        assert!(!child.local_writer(owner.run));
+        assert!(child.local_writer(next));
         assert_eq!(child.primary_registered(owner.run), Some(false));
         assert_eq!(child.primary_registered(next), Some(true));
         let live = child.primary_peer(next);
         assert!(live.current());
         lock(&child.0).stop(false).unwrap();
+        assert!(!child.local_writer(next));
         assert_eq!(child.primary_registered(next), Some(false));
         assert!(!live.current());
         child.terminate().unwrap();

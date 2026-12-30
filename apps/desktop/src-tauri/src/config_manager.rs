@@ -158,6 +158,8 @@ impl ConfigIo for SettingsIo {
             return Err("Duplicate settings write".to_owned());
         }
         let yaml = serde_yaml::from_str(content).map_err(|_parse| "Cannot verify DNS settings")?;
+        #[cfg(windows)]
+        crate::kernel::reload::require_closed_device(&yaml)?;
         crate::kernel::state::EffectiveDns::read(&yaml, false).checked_pool(
             &self.pool_root,
             path.parent().ok_or("Missing runtime directory")?,
@@ -1018,6 +1020,8 @@ pub(crate) async fn update_config(
         let _run_config = lock_run_config_within(RUN_CONFIG_WAIT)?;
         #[cfg(target_os = "linux")]
         crate::kernel::supervisor::federation::require_standalone(&blocking_app)?;
+        #[cfg(windows)]
+        crate::kernel::reload::require_ordinary_writer(&blocking_app, None)?;
         // Numbered under the run-config lock, as a Prism reload numbers its
         // own: the revisions follow the order the run config is written, so
         // the reload of the last written file keeps its listener recorded

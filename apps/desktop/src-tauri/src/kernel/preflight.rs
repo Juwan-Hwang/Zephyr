@@ -23,6 +23,8 @@ impl CheckedConfig<'_> {
             .map(|text| {
                 let yaml = serde_yaml::from_str(text)
                     .map_err(|_parse| "Cannot verify projected DNS settings")?;
+                #[cfg(windows)]
+                super::reload::require_closed_device(&yaml)?;
                 Ok(super::state::EffectiveDns::read(&yaml, false))
             })
             .transpose()
