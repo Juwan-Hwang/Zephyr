@@ -4310,7 +4310,7 @@ pub async fn start_core(
     if let Some(retry) = tun_retry {
         return catch_start_panic(retry.restart(app, state)).await;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let saved = (!force.unwrap_or(false)
         && custom_args.is_empty()
         && crate::kernel::commands::main_document(
@@ -4318,7 +4318,7 @@ pub async fn start_core(
             &window.url().map_err(|_url| "denied")?,
         ))
     .then(|| (app.clone(), config_path.clone(), user_stop_count()));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let _ = window;
     let result = catch_start_panic(start_core_inner(
         app,
@@ -4329,7 +4329,7 @@ pub async fn start_core(
         force,
     ))
     .await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     if matches!(&result, Err(error) if error == "KERNEL_HANDOFF_REQUIRED") {
         if let Some((app, profile, stop)) = saved {
             return catch_start_panic(Box::pin(crate::kernel::prepared::profile::launch(

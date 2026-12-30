@@ -121,7 +121,7 @@ impl RecoverySources {
 }
 
 impl ExtensionSession {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) const fn has_live_fallback(&self) -> bool {
         matches!(self.fallback, Some(RecoveryFallback::Live(_)))
     }

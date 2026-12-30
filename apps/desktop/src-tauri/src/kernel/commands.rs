@@ -278,10 +278,9 @@ impl KernelInfo {
                 };
                 info.diagnostic_count =
                     core.applied().map(|config| config.report.diagnostics.len());
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 if info.run.is_some() && !info.federated && core.profile_input().is_some() {
-                    info.handoff_targets =
-                        vec![KernelKind::Mihomo, KernelKind::SingBox, KernelKind::Xray];
+                    info.handoff_targets = SELECTABLE.to_vec();
                     info.activation_targets.clone_from(&info.handoff_targets);
                 }
             }
@@ -387,7 +386,7 @@ impl KernelInfo {
             }
         }
         self.runtime_unconfirmed = false;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         {
             self.can_undo_switch = session.has_live_fallback();
             if !self.native && !self.federated {

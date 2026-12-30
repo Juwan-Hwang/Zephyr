@@ -321,7 +321,7 @@ pub(crate) fn root(app: &AppHandle) -> Result<PathBuf, &'static str> {
         .map_err(|_error| "KERNEL_STORE_UNAVAILABLE")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(super) fn selected_build(
     app: &AppHandle,
     kind: KernelKind,
@@ -347,7 +347,7 @@ pub(super) fn selected_build(
         .ok_or(Failure::Corrupt)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl State {
     fn installed_update(&self, kind: KernelKind, tag: &str, archive: &str) -> Option<BuildReceipt> {
         self.updates
@@ -358,15 +358,13 @@ impl State {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn active_archive(app: &AppHandle, kind: KernelKind) -> Option<String> {
-    use crate::core_manager::{core::session::Mode, CoreState};
+    use crate::core_manager::CoreState;
     let slot = app.try_state::<CoreState>()?;
     let core = slot.0.lock().ok()?;
     let session = core.extension_session()?;
-    let (Mode::Managed { binding, .. } | Mode::Routed { binding, .. }) = &session.mode else {
-        return None;
-    };
+    let binding = session.mode.binding()?;
     let archive = (binding.build.kind == kind).then(|| binding.build.archive_sha256.clone());
     drop(core);
     archive
@@ -408,7 +406,7 @@ pub(crate) struct Listing {
     requested_update: Option<String>,
     installed_updates: Vec<String>,
     installed_archives: BTreeMap<String, String>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     active_archive: Option<String>,
     unverified_updates: Option<Vec<recovery::UnverifiedUpdate>>,
     inventory_issue: Option<&'static str>,
@@ -517,7 +515,7 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             requested_update,
             installed_updates,
             installed_archives,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             active_archive: active_archive(&app, kind),
             unverified_updates,
             inventory_issue,

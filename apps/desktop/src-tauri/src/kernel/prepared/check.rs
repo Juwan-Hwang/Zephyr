@@ -1,6 +1,7 @@
 //! Check a confirmed injected profile. IPC carries intent, the expected
 //! generation for every live handoff and a channel for cancellation.
 use super::{managed, providers, AppHandle, Base, CoreData, CoreState, Issue, Ready};
+use crate::kernel::commands::{ExpectedRun, SELECTABLE};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
@@ -16,28 +17,28 @@ pub(crate) enum Intent {
     Check {
         kind: KernelKind,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Switch {
         kind: KernelKind,
-        run: crate::kernel::commands::ExpectedRun,
+        run: ExpectedRun,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Version {
         kind: KernelKind,
         tag: String,
         archive: String,
-        run: crate::kernel::commands::ExpectedRun,
+        run: ExpectedRun,
     },
     #[cfg(target_os = "linux")]
     Select {
         group: usize,
         member: usize,
-        run: crate::kernel::commands::ExpectedRun,
+        run: ExpectedRun,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Preference {
         change: crate::core_manager::core::kernel_preference::Change,
-        run: crate::kernel::commands::ExpectedRun,
+        run: ExpectedRun,
     },
 }
 
@@ -45,7 +46,7 @@ pub(crate) enum Intent {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Blocked {
     State(Issue),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     ProfileLoss {
         dropped: usize,
         stale: usize,
@@ -300,7 +301,7 @@ impl Snapshot {
 
 // Platforms without accepted-socket ownership evidence leave the field
 // unchecked. Never send credentials to a replacement listener on that port.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(super) async fn read_selectors(
     app: &AppHandle,
     base: Base,
@@ -331,14 +332,14 @@ pub(super) async fn read_selectors(
     .await
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 #[derive(Clone, Copy)]
 pub(super) enum Target<'a> {
     Exact(KernelKind),
     Preference(&'a crate::core_manager::core::kernel_preference::Change),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(super) fn switch_request(
     app: &AppHandle,
     requested: Target<'_>,
@@ -362,7 +363,7 @@ pub(super) fn switch_request(
             (kind, Some(edit))
         }
     };
-    if target == KernelKind::Mihomo {
+    if target == KernelKind::Mihomo || !SELECTABLE.contains(&target) {
         return Err(Issue::Selection);
     }
     let (choices, stamp) = super::cold::switch_choices(app, base, capture, target, active)?;
@@ -386,35 +387,37 @@ pub(crate) async fn preflight_kernel(
     preflight(app, intent, on_started).await
 }
 
+impl Intent {
+    // Reject unsupported IPC before reserving a preview and superseding live work.
+    fn scope(&self) -> Result<(Option<&ExpectedRun>, Option<KernelKind>), Blocked> {
+        let (run, target) = match self {
+            Self::Check {
+                kind: KernelKind::Mihomo,
+            } => return Err(Blocked::UnsupportedTarget),
+            Self::Check { kind } => (None, Some(*kind)),
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            Self::Switch { kind, run } | Self::Version { kind, run, .. } => {
+                (Some(run), Some(*kind))
+            }
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            Self::Preference { run, .. } => (Some(run), None),
+            #[cfg(target_os = "linux")]
+            Self::Select { run, .. } => (Some(run), None),
+        };
+        if target.is_some_and(|kind| !SELECTABLE.contains(&kind)) {
+            return Err(Blocked::UnsupportedTarget);
+        }
+        Ok((run, target))
+    }
+}
+
 pub(super) async fn preflight(
     app: AppHandle,
     intent: Intent,
     on_started: tauri::ipc::Channel<String>,
 ) -> Result<Ready, Blocked> {
-    let expected = match &intent {
-        Intent::Check { kind } if *kind == super::NATIVE => None,
-        #[cfg(target_os = "linux")]
-        Intent::Check {
-            kind: KernelKind::Xray,
-        } => None,
-        #[cfg(target_os = "linux")]
-        Intent::Preference { run, .. }
-        | Intent::Version { run, .. }
-        | Intent::Select { run, .. }
-        | Intent::Switch { run, .. } => Some(run),
-        _ => return Err(Blocked::UnsupportedTarget),
-    };
+    let (expected, target) = intent.scope()?;
     let operation = managed::Operation::begin(&app, expected)?;
-    let target = match &intent {
-        #[cfg(not(target_os = "linux"))]
-        Intent::Check { kind } => Some(*kind),
-        #[cfg(target_os = "linux")]
-        Intent::Check { kind } | Intent::Switch { kind, .. } | Intent::Version { kind, .. } => {
-            Some(*kind)
-        }
-        #[cfg(target_os = "linux")]
-        Intent::Preference { .. } | Intent::Select { .. } => None,
-    };
     let trace = super::diagnostics::Trace::begin(&app, operation.plan, target);
     let result = prepare(app, intent, on_started, operation).await;
     if let Err(reason) = &result {
@@ -442,7 +445,7 @@ async fn prepare(
     }
     let base = operation.base;
     let active = operation.work.observer();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     if let Intent::Version {
         kind, tag, archive, ..
     } = intent
@@ -470,7 +473,7 @@ async fn prepare(
         if !active() {
             return Err(Issue::Cancelled);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if !matches!(
             intent,
             Intent::Check {
@@ -479,7 +482,9 @@ async fn prepare(
         ) {
             let target = match &intent {
                 Intent::Preference { change, .. } => Target::Preference(change),
-                Intent::Select { .. } | Intent::Version { .. } => return Err(Issue::Selection),
+                #[cfg(target_os = "linux")]
+                Intent::Select { .. } => return Err(Issue::Selection),
+                Intent::Version { .. } => return Err(Issue::Selection),
                 Intent::Check { kind } | Intent::Switch { kind, .. } => Target::Exact(*kind),
             };
             let (mut request, _) = switch_request(&app, target, base, &active)?;
@@ -506,7 +511,35 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    #[test]
+    fn preflight_scope_requires_live_authority_and_a_host_target() -> Result<(), serde_json::Error>
+    {
+        for kind in KernelKind::ALL {
+            let supported = kind != KernelKind::Xray || cfg!(target_os = "linux");
+            for action in ["switch", "version"] {
+                let mut input = json!({"action": action, "kind":kind,
+                    "run":{"session":"live", "instance":1, "apply":0}});
+                if action == "version" {
+                    input["tag"] = json!("v1.14.11");
+                    input["archive"] = json!("a".repeat(64));
+                }
+                let intent = serde_json::from_value::<Intent>(input)?;
+                match intent.scope() {
+                    Ok((Some(_), Some(target))) => assert!(supported && target == kind),
+                    Err(Blocked::UnsupportedTarget) => assert!(!supported),
+                    _ => panic!("unexpected preflight scope"),
+                }
+            }
+            assert_eq!(
+                Intent::Check { kind }.scope().is_ok(),
+                supported && kind != KernelKind::Mihomo
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[test]
     fn version_preflight_requires_a_run_and_only_accepts_build_coordinates() {
         let input = json!({
@@ -530,7 +563,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[test]
     fn profile_kernel_preflight_rejects_supplied_authority() {
         let input = json!({
@@ -622,7 +655,7 @@ mod tests {
     fn check_accepts_only_a_target_and_reports_indices_without_payloads(
     ) -> Result<(), serde_json::Error> {
         for action in ["check", "switch"] {
-            if action == "switch" && !cfg!(target_os = "linux") {
+            if action == "switch" && !cfg!(any(target_os = "linux", windows, target_os = "macos")) {
                 continue;
             }
             let mut check = json!({"action": action, "kind": super::super::NATIVE.id()});

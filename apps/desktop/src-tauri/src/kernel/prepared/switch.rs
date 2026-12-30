@@ -72,6 +72,7 @@ impl Switch {
             .claim(NATIVE, id.as_u128())
             .map_err(Issue::from)?;
         let change = claim.candidate();
+        #[cfg(target_os = "linux")]
         if let Delivery::Reselect(plan) = &change.delivery {
             let base = change.base;
             change.require(Base::read(app)?, None)?;
@@ -124,13 +125,15 @@ impl Switch {
                 request,
                 decision: Decision::CheckPassed(checked),
             } => (request, checked.stale_ages(), checked.version()),
+            #[cfg(target_os = "linux")]
             Delivery::Routed { request, candidate } => (
                 request,
                 Vec::new(),
                 candidate.receipt().identity().version.raw.as_str(),
             ),
+            #[cfg(target_os = "linux")]
+            Delivery::Reselect(_) => return Err(Issue::CheckOnly.into()),
             Delivery::Native { .. }
-            | Delivery::Reselect(_)
             | Delivery::Bundled { .. }
             | Delivery::Managed {
                 decision: Decision::Retain(_),
@@ -244,5 +247,5 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod live;

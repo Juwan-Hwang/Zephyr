@@ -302,7 +302,7 @@ pub(in crate::kernel) async fn health<F: std::future::Future<Output = Option<Tcp
 
 /// Preview is optional. Do not fall back to a port-only request if this
 /// endpoint, operation or primary generation can no longer be verified.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) async fn selectors(
     peer: &crate::kernel::supervisor::PrimaryPeer,
     port: u16,

@@ -37,7 +37,7 @@ pub(super) enum Code {
     Observing,
     Stable,
     RolledBack,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Restored,
     Cancelled,
     Stale,
@@ -82,7 +82,7 @@ impl From<&Blocked> for Code {
             | Blocked::CacheUnavailable
             | Blocked::RuleSet => Self::Dependency,
             Blocked::Source | Blocked::Translation => Self::Check,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Blocked::ProfileLoss { .. } => Self::Incompatible,
             Blocked::UnsupportedTarget
             | Blocked::DnsEnhancedMode
@@ -199,7 +199,7 @@ impl Entry {
         true
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     fn recovering(&mut self) {
         if self.undo && self.pending == Some(Phase::Prepare) {
             self.finish(Code::Ready);
@@ -208,7 +208,7 @@ impl Entry {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     fn end_undo(&mut self, outcome: &Result<super::RunRef, HandoffError>) {
         if !self.undo || self.pending.is_none() {
             return;
@@ -315,7 +315,7 @@ pub(super) struct Trace {
 }
 
 impl Trace {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(super) fn begin_undo(app: &AppHandle) -> Self {
         let mut entry = Entry::new(Uuid::new_v4(), None);
         entry.undo = true;
@@ -324,22 +324,22 @@ impl Trace {
         trace
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(super) fn undo_target(&self, target: KernelKind) {
         self.update(|entry| entry.target = Some(target));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(super) const fn operation(&self) -> u64 {
         self.plan.as_u64_pair().0
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(super) fn recovering(&self) {
         self.update(Entry::recovering);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(super) fn end_undo(&self, outcome: &Result<super::RunRef, HandoffError>) {
         self.update(|entry| entry.end_undo(outcome));
     }
@@ -530,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     fn undo_has_its_own_terminal_result_and_only_binds_a_successful_run() -> Result<(), Issue> {
         use crate::kernel::supervisor::recovery::Failure;
         let history = History::default();

@@ -424,7 +424,7 @@ pub struct Candidate {
 }
 
 impl Candidate {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn version(&self) -> &str {
         &self.checked.identity().version.raw
     }

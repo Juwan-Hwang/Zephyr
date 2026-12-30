@@ -509,7 +509,7 @@ pub(crate) struct ClaimedRollback<'a> {
 impl<'a> Rollback<'a, '_> {
     /// Keep the old operation for retiring its live process. Completion and
     /// any interrupted recovery belong exclusively to the new user intent.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn undo(
         self,
         current: Snapshot,

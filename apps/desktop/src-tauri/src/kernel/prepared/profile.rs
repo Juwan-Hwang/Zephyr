@@ -94,6 +94,7 @@ fn plain_profile(app: &AppHandle, profile: &str) -> Result<(), Issue> {
 fn require_dispatch(target: KernelKind, expected: Option<KernelKind>) -> Result<(), Issue> {
     match expected {
         Some(requested) if requested != target => Err(Issue::Stale),
+        _ if !crate::kernel::commands::SELECTABLE.contains(&target) => Err(Issue::Selection),
         None if target == KernelKind::Mihomo => Err(Issue::Selection),
         _ => Ok(()),
     }
@@ -105,13 +106,7 @@ pub(super) fn confirm(app: &AppHandle, request: &managed::Request) -> Result<(),
         let core = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
         let binding = core
             .extension_session()
-            .and_then(|session| {
-                use crate::core_manager::core::session::Mode;
-                match &session.mode {
-                    Mode::Managed { binding, .. } | Mode::Routed { binding, .. } => Some(binding),
-                    Mode::Native { .. } => None,
-                }
-            })
+            .and_then(|session| session.mode.binding())
             .ok_or(Issue::Stale)?;
         let stale = binding.profile != request.profile
             || binding.build.kind != request.target
@@ -170,23 +165,20 @@ struct Previous {
 
 impl Previous {
     fn read(app: &AppHandle, base: Base) -> Result<(Self, Option<[u8; 32]>), Issue> {
-        use crate::core_manager::core::session::Mode;
         let slot = app.state::<crate::core_manager::CoreState>();
         let core = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
         base.require(Base::capture(&core)?)?;
         let run = base.run.ok_or(Issue::Unconfirmed)?;
-        if core
-            .process()
-            .is_none_or(crate::kernel::supervisor::ManagedChild::federated)
-        {
+        let primary = core.process().ok_or(Issue::Unconfirmed)?;
+        #[cfg(target_os = "linux")]
+        if primary.federated() {
             return Err(Issue::Unconfirmed);
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = primary;
         let kind = core.kernel();
         let (name, committed, source) = if let Some(session) = core.extension_session() {
-            let (Mode::Managed { binding, .. } | Mode::Routed { binding, .. }) = &session.mode
-            else {
-                return Err(Issue::Unconfirmed);
-            };
+            let binding = session.mode.binding().ok_or(Issue::Unconfirmed)?;
             if session.owner.run != run || kind != binding.build.kind {
                 return Err(Issue::Stale);
             }
@@ -249,7 +241,6 @@ pub(super) fn switch_request(
 }
 
 fn running_binding(app: &AppHandle, base: Base) -> Result<providers::recovery::Binding, Issue> {
-    use crate::core_manager::core::session::Mode;
     let state = app.state::<crate::core_manager::CoreState>();
     let core = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
     base.require(Base::capture(&core)?)?;
@@ -257,10 +248,7 @@ fn running_binding(app: &AppHandle, base: Base) -> Result<providers::recovery::B
     if Some(session.owner.run) != base.run {
         return Err(Issue::Stale);
     }
-    let binding = match &session.mode {
-        Mode::Managed { binding, .. } | Mode::Routed { binding, .. } => binding.clone(),
-        Mode::Native { .. } => return Err(Issue::Selection),
-    };
+    let binding = session.mode.binding().ok_or(Issue::Selection)?.clone();
     drop(core);
     Ok(binding)
 }
@@ -551,7 +539,6 @@ async fn claim(
 ) -> Result<(ActivationPlan, Option<cold::LaunchAccess>), super::check::Blocked> {
     let id = Uuid::parse_str(&ready.plan_id).map_err(|_id| Issue::Stale)?;
     let blocker = match ready.kind {
-        #[cfg(target_os = "linux")]
         KernelKind::Mihomo => None,
         _ => match ready.managed {
             Some(review) => review.activation_blocker(),
@@ -957,10 +944,14 @@ fn verify(
     let claim = previews.plans.claim(NATIVE, id.as_u128())?;
     let bundled = matches!(claim.candidate().delivery, Delivery::Bundled { .. });
     let current = match &claim.candidate().delivery {
-        Delivery::Managed { request, .. } | Delivery::Routed { request, .. } => Arc::clone(request),
-        Delivery::Native { .. } | Delivery::Reselect(_) => return Err(Issue::Selection),
+        Delivery::Managed { request, .. } | Delivery::Bundled { request, .. } => {
+            Arc::clone(request)
+        }
+        Delivery::Native { .. } => return Err(Issue::Selection),
         #[cfg(target_os = "linux")]
-        Delivery::Bundled { request, .. } => Arc::clone(request),
+        Delivery::Routed { request, .. } => Arc::clone(request),
+        #[cfg(target_os = "linux")]
+        Delivery::Reselect(_) => return Err(Issue::Selection),
     };
     if current.activation.is_some() || current.intent == managed::Intent::Restart {
         wait_for_predecessor(app, claim.candidate().base, || {
@@ -994,6 +985,7 @@ pub(crate) async fn launch(
 
 /// Re-read and check the latest saved bytes, not a preview held over the
 /// quiet window. A background request cannot install or switch builds.
+#[cfg(target_os = "linux")]
 pub(super) async fn refresh(
     app: AppHandle,
     run: super::RunRef,
@@ -1012,6 +1004,7 @@ pub(super) async fn refresh(
     result
 }
 
+#[cfg(target_os = "linux")]
 async fn refresh_checked(
     app: AppHandle,
     base: Base,
@@ -1122,6 +1115,11 @@ pub(super) async fn activate(
     let blocked = |issue: Issue| ActivationFailure::Blocked {
         reason: issue.into(),
     };
+    if !crate::kernel::commands::SELECTABLE.contains(&kind) {
+        return Err(ActivationFailure::Blocked {
+            reason: super::check::Blocked::UnsupportedTarget,
+        });
+    }
     let operation = managed::Operation::begin(&app, Some(expected)).map_err(blocked)?;
     let trace = Trace::begin(&app, operation.plan, Some(kind));
     let result = activate_checked(app, profile, kind, started, operation, trace.clone()).await;
@@ -1233,7 +1231,14 @@ mod tests {
             Err(Issue::Stale)
         ));
         assert!(require_dispatch(SingBox, None).is_ok());
-        assert!(require_dispatch(Xray, None).is_ok());
+        assert_eq!(
+            require_dispatch(Xray, None).is_ok(),
+            cfg!(target_os = "linux")
+        );
+        assert_eq!(
+            require_dispatch(Xray, Some(Xray)).is_ok(),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]

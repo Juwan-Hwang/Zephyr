@@ -8,20 +8,20 @@ mod cold;
 #[cfg(target_os = "linux")]
 mod comparison;
 pub(crate) mod diagnostics;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub mod handoff;
 pub mod managed;
 pub mod native;
 mod previous;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) mod profile;
 #[cfg(target_os = "linux")]
 pub(crate) mod refresh;
 #[cfg(target_os = "linux")]
 mod reselect;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 mod switch;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 mod undo;
 use super::{install, providers, state::RunRef};
 use crate::core_manager::{CoreData, CoreState};
@@ -159,7 +159,7 @@ pub enum Delivery {
         request: Arc<managed::Request>,
         candidate: Box<super::supervisor::routed::Candidate>,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Bundled {
         request: Arc<managed::Request>,
         text: Arc<crate::kernel::state::AcceptedText>,
@@ -237,7 +237,7 @@ impl PreparedChange {
             (Delivery::Managed { request, .. }, Some(intent)) => request.require(intent),
             #[cfg(target_os = "linux")]
             (Delivery::Routed { request, .. }, Some(intent)) => request.require(intent),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             (Delivery::Bundled { request, .. }, Some(intent)) => request.require(intent),
             _ => Err(Issue::Stale),
         }
@@ -274,7 +274,7 @@ impl PreparedChange {
             Delivery::Routed { candidate, .. } => Some(candidate.receipt()),
             #[cfg(target_os = "linux")]
             Delivery::Reselect(selection) => Some(selection.candidate.receipt()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Delivery::Bundled { .. } => None,
             Delivery::Managed { request, decision } => {
                 files = decision
@@ -619,11 +619,11 @@ pub(crate) async fn switch_kernel(
     require_main(&window).map_err(|issue| native::ActivationFailure::Blocked {
         reason: issue.into(),
     })?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         native::activate(app, &plan_id, switch::Switch::prompt, switch::Switch::run).await
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = (app, plan_id);
         Err(native::ActivationFailure::Blocked {
@@ -644,11 +644,11 @@ pub(crate) async fn activate_kernel_profile(
     require_main(&window).map_err(|issue| native::ActivationFailure::Blocked {
         reason: issue.into(),
     })?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         profile::activate(app, profile, &run, kind, on_started).await
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = (app, profile, kind, run, on_started);
         Err(native::ActivationFailure::Blocked {
@@ -667,7 +667,7 @@ pub(crate) async fn undo_kernel_switch(
         reason: reason.into(),
     };
     require_main(&window).map_err(blocked)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         let handle = app.clone();
         let plan = worker(move || undo::Undo::prompt(&handle, &run))
@@ -678,7 +678,7 @@ pub(crate) async fn undo_kernel_switch(
             .map_err(|_worker| native::ActivationFailure::Frozen)?
             .map_err(Into::into)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = (app, run);
         Err(native::ActivationFailure::Blocked {

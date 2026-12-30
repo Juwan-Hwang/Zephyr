@@ -37,7 +37,20 @@ enum Source {
         files: Vec<ProviderFile>,
         text: Arc<crate::kernel::state::AcceptedText>,
     },
+    #[cfg(target_os = "linux")]
     Routed(zephyr_kernel::recovery::Snapshot),
+}
+
+impl Source {
+    fn input(&self) -> Option<(&Request, &[ProviderFile])> {
+        match self {
+            Self::Profile { request, files } | Self::Bundled { request, files, .. } => {
+                Some((request, files))
+            }
+            #[cfg(target_os = "linux")]
+            Self::Routed(_) => None,
+        }
+    }
 }
 
 pub(super) struct ManagedPlan {
@@ -50,11 +63,12 @@ pub(super) struct ManagedPlan {
 }
 
 impl ManagedPlan {
+    #[cfg(target_os = "linux")]
     pub(super) fn identity(&self) -> &zephyr_kernel::BuildIdentity {
         &self.binding.build
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn target(&self) -> zephyr_kernel::KernelKind {
         self.binding.build.kind
     }
@@ -80,6 +94,7 @@ impl ManagedPlan {
             ..ProcessOwner::primary(instance)
         };
         let key = crypto::kernel_snapshot_key().ok_or(Issue::Recovery)?;
+        #[cfg(target_os = "linux")]
         if let Delivery::Reselect(plan) = change.delivery {
             if source_text.is_some() || accepted_stale || !admission.files.is_empty() {
                 return Err(Issue::Stale.into());
@@ -114,9 +129,11 @@ impl ManagedPlan {
                 request,
                 decision: Decision::CheckPassed(checked),
             } => (request, Pending::Clash(checked)),
+            #[cfg(target_os = "linux")]
             Delivery::Routed { request, candidate } => (request, Pending::Routed(candidate)),
+            #[cfg(target_os = "linux")]
+            Delivery::Reselect(_) => return Err(Issue::CheckOnly.into()),
             Delivery::Native { .. }
-            | Delivery::Reselect(_)
             | Delivery::Bundled { .. }
             | Delivery::Managed {
                 decision: Decision::Retain(_),
@@ -129,6 +146,7 @@ impl ManagedPlan {
                 request.selection_revision,
                 request.sequence,
             ),
+            #[cfg(target_os = "linux")]
             Pending::Routed(candidate) => Binding {
                 profile: request.profile.clone(),
                 build: Box::new(candidate.receipt().identity().clone()),
@@ -227,6 +245,7 @@ impl ManagedPlan {
                 return Err(Issue::Stale.into());
             }
         }
+        #[cfg(target_os = "linux")]
         if let Source::Routed(snapshot) = &source {
             if previous != Some(*snapshot) || journal.resume() != Resume::Normal {
                 return Err(Issue::Stale.into());
@@ -243,9 +262,7 @@ impl ManagedPlan {
             authorize(&binding).map_err(|_denied| Issue::Privilege)?;
             prior.origin.reconfirm()?;
             let applying = lifecycle.with_config(|| {
-                if let Source::Profile { request, files } | Source::Bundled { request, files, .. } =
-                    &source
-                {
+                if let Some((request, files)) = source.input() {
                     if matches!(source, Source::Profile { .. }) {
                         super::profile::confirm(app, request)?;
                     } else {
@@ -323,7 +340,7 @@ impl ManagedPlan {
         };
         let (origin, sealed) = Origin::prepare(app, base, &home, &key)
             .map_err(|issue| HandoffError::Admission(issue.into()))?;
-        if let Source::Bundled { request, .. } | Source::Profile { request, .. } = &self.source {
+        if let Some((request, _)) = self.source.input() {
             if request.intent == Intent::Restart || matches!(self.source, Source::Bundled { .. }) {
                 origin
                     .require_selections(request)

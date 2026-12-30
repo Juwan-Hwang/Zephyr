@@ -116,7 +116,7 @@ impl Review {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(super) fn activation_blocker(&self) -> Option<super::check::Blocked> {
         use super::check::Blocked;
         if !matches!(self.intent, Intent::Activate | Intent::Restart) {
@@ -134,7 +134,7 @@ impl Review {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     const fn routed(intent: Intent, count: usize, changed: usize) -> Self {
         Self {
             intent,
@@ -208,6 +208,7 @@ impl Operation {
         Self::reserve(app, expected, false)
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn background(app: &AppHandle) -> Result<Self, Issue> {
         Self::reserve(app, None, true)
     }
@@ -286,7 +287,7 @@ impl Operation {
         let active = self.work.observer();
         self.base.require(Base::read(&self.app)?)?;
         let directory = root.clone();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let host = self.app.clone();
         let (installed, request) = super::worker(move || {
             let found = match &proposal.build {
@@ -294,7 +295,7 @@ impl Operation {
                 None => VerifiedBuild::lookup(&directory, target),
             }
             .map_err(|_io| Issue::Build)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             if found.is_none()
                 && proposal.intent == Intent::Activate
                 && proposal.build.is_none()
@@ -430,7 +431,7 @@ impl Operation {
         Ok(summary)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     async fn prepare_bundled(self, request: Request) -> Result<Ready, Error> {
         use crate::core_manager::{core::core_process::get_core_exe_path, resolve_app_paths};
         use crate::kernel::state::{AcceptedText, ProfileSource};
@@ -525,7 +526,7 @@ impl Operation {
         proposed: Request,
         running: Option<&providers::Running>,
     ) -> Result<Ready, Error> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if proposed.target == zephyr_kernel::KernelKind::Mihomo {
             return self.prepare_bundled(proposed).await;
         }
@@ -603,7 +604,7 @@ impl Operation {
             }
             // Observe after lengthy preparation, without modifying the checked
             // candidate or treating source names as restoration credentials.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             let live = super::check::read_selectors(
                 &self.app,
                 self.base,
@@ -612,7 +613,7 @@ impl Operation {
                 &input.input.secret,
             )
             .await;
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             let live: Option<Vec<u8>> = None;
             self.base.require(Base::read(&self.app)?)?;
             let (returned, compared) = tokio::task::spawn_blocking(move || {
@@ -659,7 +660,7 @@ impl Operation {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[test]
     fn automatic_profile_start_requires_an_unqualified_activation() {
         let mut review = Review::routed(Intent::Activate, 1, 0);
