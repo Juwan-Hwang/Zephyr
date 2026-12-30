@@ -94,36 +94,8 @@ impl Capture {
     }
 
     fn matches(&self, launch: &BundledLaunch) -> bool {
-        let Some(child) = self.peer.process.upgrade() else {
-            return false;
-        };
-        let (owner, recovery_file) = {
-            let Ok(process) = child.try_lock() else {
-                return false;
-            };
-            if process.checked.is_some()
-                || process
-                    .registration
-                    .as_ref()
-                    .is_none_or(|r| r.kind != launch.identity().kind)
-            {
-                return false;
-            }
-            (process.identity, process.recovery_file.clone())
-        };
-        let mut command = launch.run().clone();
-        if let Some(name) = recovery_file {
-            let Some(operand) = command.args.last_mut() else {
-                return false;
-            };
-            if !self.args.is_empty() || *operand != "run_config.yaml" {
-                return false;
-            }
-            *operand = name;
-        }
         network::awake_at(self.network)
-            && self.peer.current()
-            && owner.is_some_and(|pid| linux::owns_launch(pid, &command))
+            && self.peer.owns_launch(launch.run(), self.args.is_empty())
             && launch.confirm().is_ok()
             && self.peer.current()
     }

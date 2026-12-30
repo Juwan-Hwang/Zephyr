@@ -68,7 +68,7 @@ pub fn filter_output() {
     let _ = super::output::drain(std::io::stdin().lock(), file);
 }
 
-fn image(pid: u32) -> Option<std::path::PathBuf> {
+pub(super) fn image(pid: u32) -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt as _;
     let target = i32::try_from(pid).ok()?;
     let mut data = vec![0_u8; usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).ok()?];

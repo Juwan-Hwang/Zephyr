@@ -138,6 +138,7 @@ mod memory;
 pub mod native;
 pub(crate) mod network;
 pub mod observe;
+mod ordinary;
 pub(crate) mod output;
 pub(crate) mod pool;
 #[cfg(any(test, target_os = "macos"))]
@@ -248,6 +249,7 @@ impl Drop for UnsentPool {
 struct Process {
     child: ProcessHandle,
     identity: Option<OwnedPid>,
+    ordinary: Option<Arc<ordinary::Evidence>>,
     registration: Option<Registration>,
     // Keep the directory and full build pinned until the child has stopped,
     // even if start was cancelled while the monitor held the process lock.
@@ -260,7 +262,6 @@ struct Process {
     pool: Option<BundledWriter>,
     // Only the rollback launcher may replace the fixed final -f operand.
     // Keep that exact argument for later ownership checks after cleanup.
-    #[cfg(target_os = "linux")]
     recovery_file: Option<std::ffi::OsString>,
     #[cfg(target_os = "linux")]
     delivery: signal::Delivery,
@@ -293,6 +294,7 @@ impl Process {
             self.checked = None;
         }
         self.writer = None;
+        self.ordinary = None;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.routed = None;
@@ -402,6 +404,7 @@ impl From<Child> for ManagedChild {
         Self(Arc::new(Mutex::new(Process {
             child: handle,
             identity,
+            ordinary: None,
             registration: None,
             checked: None,
             #[cfg(target_os = "linux")]
@@ -410,7 +413,6 @@ impl From<Child> for ManagedChild {
             routed: None,
             writer: None,
             pool: None,
-            #[cfg(target_os = "linux")]
             recovery_file: None,
             #[cfg(target_os = "linux")]
             delivery: signal::Delivery::default(),
@@ -467,6 +469,8 @@ impl ManagedChild {
                 pid,
             }),
             identity: Some(identity),
+            ordinary: None,
+            recovery_file: None,
             registration: None,
             checked: None,
             writer: None,
@@ -816,6 +820,11 @@ impl Supervisor {
         mut reservation: UnsentPool,
     ) -> std::io::Result<ManagedChild> {
         Self::configure(&mut command);
+        let ordinary = if extension.is_none() {
+            ordinary::Evidence::capture(&command)
+        } else {
+            None
+        };
         let child = match &extension {
             Some((_, checked, _)) => checked.spawn_prepared(&mut command)?,
             None => command.spawn()?,
@@ -824,7 +833,11 @@ impl Supervisor {
         #[cfg(target_os = "windows")]
         crate::core_manager::core::core_process::assign_core_to_job(&child);
         let managed = ManagedChild::from(child);
-        lock(&managed.0).pool = pool;
+        {
+            let mut process = lock(&managed.0);
+            process.pool = pool;
+            process.ordinary = ordinary.map(Arc::new);
+        }
         if let Some((registration, mut checked, writer)) = extension {
             checked.release_launch_files();
             let mut process = lock(&managed.0);

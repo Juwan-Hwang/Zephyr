@@ -200,7 +200,7 @@ mod win_job {
 // ── Windows: ending core processes, and finding leftover ones ─────────────
 #[cfg(target_os = "windows")]
 #[allow(clippy::wildcard_imports)]
-mod win_stray {
+pub(crate) mod win_stray {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt as _;
     use std::path::{Path, PathBuf};
@@ -295,7 +295,7 @@ mod win_stray {
     }
 
     /// The full path of the executable of `process`.
-    fn image_path(process: HANDLE) -> Option<PathBuf> {
+    pub(crate) fn image_path(process: HANDLE) -> Option<PathBuf> {
         let mut buf = vec![0u16; 32_768];
         let mut len = u32::try_from(buf.len()).unwrap_or(0);
         // Safety: `buf` holds `len` writable UTF-16 units, and `process` was

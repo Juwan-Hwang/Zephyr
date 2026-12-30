@@ -1,18 +1,23 @@
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle as _, RawHandle};
-use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+use windows_sys::Win32::{
+    Foundation::FILETIME,
+    System::Threading::{GetProcessId, GetProcessTimes},
+};
 
 pub(super) fn identity_handle(handle: RawHandle, pid: u32) -> Option<super::OwnedPid> {
+    // SAFETY: the caller holds the process handle for the entire query.
+    if pid == 0 || unsafe { GetProcessId(handle) } != pid {
+        return None;
+    }
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
     // SAFETY: the caller owns a live process handle and each output has its own FILETIME.
     let ok = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
-    (ok != 0).then_some(super::OwnedPid {
-        pid,
-        started_at: (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
-    })
+    let started_at = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    (ok != 0 && started_at != 0).then_some(super::OwnedPid { pid, started_at })
 }
 
 pub(super) fn identity(child: &std::process::Child) -> Option<super::OwnedPid> {
