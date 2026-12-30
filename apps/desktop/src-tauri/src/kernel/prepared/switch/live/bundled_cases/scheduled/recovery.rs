@@ -90,9 +90,19 @@ async fn restart(host: &tauri::AppHandle, cut: Cut) -> TestResult {
         assert!(!startup::can_enter(host));
         return Ok(());
     }
-    let expected = serde_json::from_value(serde_json::to_value(
-        current.ok_or("missing recovered run")?,
-    )?)?;
+    let recovered = current.ok_or("missing recovered run")?;
+    let families = crate::kernel::commands::Session::tray_families(
+        &host.state::<CoreState>().0.lock().unwrap(),
+    )
+    .ok_or("missing recovered tray session")?;
+    assert_eq!(families.run, recovered);
+    assert!(!families.has_controller);
+    let installed = crate::kernel::install::Installations::default();
+    assert_eq!(
+        crate::tray::kernel_choices(&families, &installed).collect::<Vec<_>>(),
+        [KernelKind::Xray, KernelKind::Mihomo]
+    );
+    let expected = serde_json::from_value(serde_json::to_value(recovered)?)?;
     let queued = pending(host, &expected).await?;
     assert!(!queued.deferred);
     delivered(port, b"one.invalid", &a)

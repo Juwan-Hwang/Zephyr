@@ -466,13 +466,26 @@ impl Controller {
     }
 }
 
+/// The tray needs the transport's availability, never its credentials.
+pub(crate) struct TrayFamilies {
+    pub run: RunRef,
+    pub active: KernelKind,
+    pub targets: Vec<KernelKind>,
+    pub has_controller: bool,
+}
+
 impl Session {
-    /// Only expose confirmed families to native menu code, never the controller.
-    pub(crate) fn tray_families(core: &CoreData) -> Option<(KernelKind, Vec<KernelKind>)> {
-        let snapshot = Self::snapshot(core, KernelSelection::MIHOMO);
-        let info = snapshot.info;
-        info.run?;
-        Some((info.kind, info.handoff_targets))
+    pub(crate) fn tray_families(core: &CoreData) -> Option<TrayFamilies> {
+        Self::snapshot(core, KernelSelection::MIHOMO).into_tray_families()
+    }
+
+    fn into_tray_families(self) -> Option<TrayFamilies> {
+        Some(TrayFamilies {
+            run: self.info.run?,
+            active: self.info.kind,
+            targets: self.info.handoff_targets,
+            has_controller: self.controller.is_some(),
+        })
     }
 
     pub(super) fn snapshot(core: &CoreData, default: KernelSelection) -> Self {

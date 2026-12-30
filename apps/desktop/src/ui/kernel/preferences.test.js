@@ -76,6 +76,28 @@ it('dismisses without preparing and rejects unavailable families', async () => {
     expect(client.preflightKernelSwitch).not.toHaveBeenCalled();
 });
 
+it('cancels a tray preview back to mihomo without changing the Xray run or preferences', async () => {
+    mount({ kind: 'xray', caps: { control: 'LocalRpc' }, evidence: { level: 'routed_ready' },
+        families: ['xray', 'mihomo'].map(kind => ({ kind, displayName: kind })),
+        handoffTargets: ['mihomo'], default: { kind: 'xray' } });
+    const before = structuredClone(appStore.get('kernelInfo'));
+    vi.spyOn(HTMLDialogElement.prototype, 'showModal').mockImplementation(() => {});
+    vi.spyOn(HTMLDialogElement.prototype, 'close').mockImplementation(() => {});
+    client.preflightKernelSwitch.mockResolvedValue({ ...ready, kind: 'mihomo' });
+    const done = previewRequestedKernel('mihomo');
+    const dialog = document.querySelector('dialog');
+    dialog.querySelector('.btn-primary').click();
+    await vi.waitFor(() => expect(dialog.textContent).toContain('kernelChoiceCounts'));
+    dialog.querySelector('.btn-secondary').click();
+    await done;
+    expect(client.preflightKernelSwitch).toHaveBeenCalledWith('mihomo', run, expect.any(AbortSignal));
+    expect(client.cancelKernelPreflight).toHaveBeenCalledWith('local-id');
+    expect(client.switchKernel).not.toHaveBeenCalled();
+    expect(client.preflightKernelPreference).not.toHaveBeenCalled();
+    expect(client.setDefaultKernel).not.toHaveBeenCalled();
+    expect(appStore.get('kernelInfo')).toEqual(before);
+});
+
 it('discards a requested plan on run replacement', async () => {
     client.preflightKernelSwitch.mockResolvedValue(ready);
     const done = request();

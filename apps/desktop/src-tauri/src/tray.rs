@@ -16,6 +16,8 @@ use tauri::{
 
 use crate::core_manager::core::{CoreData, ProxyEndpoint};
 use crate::core_manager::CoreState;
+use crate::kernel::commands::{ExpectedRun, Session, TrayFamilies};
+use crate::kernel::install::Installations;
 use crate::sys_proxy;
 use zephyr_kernel::KernelKind;
 
@@ -1041,19 +1043,35 @@ fn kernel_preview_kind(id: &str) -> Option<KernelKind> {
     KernelKind::ALL.into_iter().find(|kind| kind.id() == family)
 }
 
-fn kernel_submenu(app: &AppHandle, scope: &str) -> Option<tauri::menu::Submenu<tauri::Wry>> {
-    let (active, targets) = {
-        let state = app.try_state::<CoreState>()?;
-        let core = state.0.lock().ok()?;
-        crate::kernel::commands::Session::tray_families(&core)?
-    };
-    let installed = app.try_state::<crate::kernel::install::Installations>()?;
+fn tray_families(app: &AppHandle) -> Option<TrayFamilies> {
+    let state = app.try_state::<CoreState>()?;
+    let core = state.0.lock().ok()?;
+    Session::tray_families(&core)
+}
+
+pub(crate) fn kernel_choices<'a>(
+    families: &'a TrayFamilies,
+    installed: &'a Installations,
+) -> impl Iterator<Item = KernelKind> + 'a {
+    std::iter::once(families.active).chain(
+        families
+            .targets
+            .iter()
+            .copied()
+            .filter(|kind| *kind != families.active && installed.known_installed(*kind)),
+    )
+}
+
+fn kernel_submenu(
+    app: &AppHandle,
+    scope: &str,
+    snapshot: Option<&TrayFamilies>,
+) -> Option<tauri::menu::Submenu<tauri::Wry>> {
+    let families = snapshot?;
+    let active = families.active;
+    let installed = app.try_state::<Installations>()?;
     let mut menu = SubmenuBuilder::new(app, format!("{scope} · {}", active.id()));
-    for kind in std::iter::once(active).chain(
-        targets
-            .into_iter()
-            .filter(|kind| *kind != active && installed.known_installed(*kind)),
-    ) {
+    for kind in kernel_choices(families, &installed) {
         let item = MenuItem::with_id(
             app,
             format!("kernel_preview_{}", kind.id()),
@@ -1067,10 +1085,38 @@ fn kernel_submenu(app: &AppHandle, scope: &str) -> Option<tauri::menu::Submenu<t
     menu.build().ok()
 }
 
+/// Both the webview and lightweight refresh must discard the old controller's
+/// actions, even when no new controller data can be read.
+fn install_session_menu(app: &AppHandle, families: &TrayFamilies) -> Result<(), String> {
+    let state = app.state::<TrayState>();
+    let labels = crate::backend_event::lock_best_effort(&state.0)
+        .labels
+        .clone();
+    let tray = app.tray_by_id("main").ok_or("Tray icon not found")?;
+    let show = MenuItem::with_id(app, "show", &labels.show, true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let quit = MenuItem::with_id(app, "quit", &labels.quit, true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let mut builder = MenuBuilder::new(app).item(&show);
+    if let Some(menu) = kernel_submenu(app, &labels.kernel_switch, Some(families)) {
+        builder = builder.item(&menu);
+    }
+    let menu = builder
+        .separator()
+        .item(&quit)
+        .build()
+        .map_err(|e| e.to_string())?;
+    tray.set_menu(Some(menu)).map_err(|e| e.to_string())?;
+    let previous = crate::backend_event::lock_best_effort(&state.1).take();
+    drop(previous);
+    Ok(())
+}
+
 /// Parameters for [`update_tray_full_menu`].
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrayMenuParams {
+    expected_run: Option<ExpectedRun>,
     pub show_text: String,
     pub quit_text: String,
     pub sys_proxy_text: String,
@@ -1093,6 +1139,19 @@ pub struct TrayMenuParams {
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub fn update_tray_full_menu(app: AppHandle, params: TrayMenuParams) -> Result<(), String> {
+    let families = tray_families(&app);
+    if let Some(session) = &families {
+        if session.has_controller
+            && !params
+                .expected_run
+                .as_ref()
+                .is_some_and(|r| r.matches(session.run))
+        {
+            return Ok(());
+        }
+    } else if params.expected_run.is_some() {
+        return Ok(());
+    }
     let tray = app
         .tray_by_id("main")
         .ok_or_else(|| "Tray icon not found".to_owned())?;
@@ -1119,6 +1178,10 @@ pub fn update_tray_full_menu(app: AppHandle, params: TrayMenuParams) -> Result<(
         kernel_switch: params.kernel_switch_text.clone(),
     };
     drop(guard);
+
+    if let Some(session) = families.as_ref().filter(|f| !f.has_controller) {
+        return install_session_menu(&app, session);
+    }
 
     // Build menu items
     let show_i = MenuItem::with_id(&app, "show", &params.show_text, true, None::<&str>)
@@ -1190,7 +1253,7 @@ pub fn update_tray_full_menu(app: AppHandle, params: TrayMenuParams) -> Result<(
         .map_err(|e| format!("Failed to create copy env item: {e}"))?;
 
     builder = builder.item(&env_sep).item(&copy_env_i);
-    if let Some(menu) = kernel_submenu(&app, &params.kernel_switch_text) {
+    if let Some(menu) = kernel_submenu(&app, &params.kernel_switch_text, families.as_ref()) {
         builder = builder.item(&menu);
     }
 
@@ -1285,7 +1348,13 @@ pub(crate) fn rebuild_tray_menu_from_state_if_lightweight(app: &AppHandle) {
         rebuild_tray_menu_from_state(app);
     } else {
         let handle = app.clone();
-        let _ = app.run_on_main_thread(move || repaint_full_menu_tun(&handle));
+        let _ = app.run_on_main_thread(move || {
+            if let Some(session) = tray_families(&handle).filter(|f| !f.has_controller) {
+                let _ = install_session_menu(&handle, &session);
+            } else {
+                repaint_full_menu_tun(&handle);
+            }
+        });
     }
 }
 
@@ -1314,6 +1383,11 @@ pub fn update_tray_toggle_states(
 /// is not available to provide full menu data.
 #[allow(clippy::doc_markdown)]
 pub(crate) fn rebuild_tray_menu_from_state(app: &AppHandle) {
+    let families = tray_families(app);
+    if let Some(session) = families.as_ref().filter(|f| !f.has_controller) {
+        let _ = install_session_menu(app, session);
+        return;
+    }
     let tray_state = app.state::<TrayState>();
     let guard = tray_state
         .0
@@ -1430,7 +1504,7 @@ pub(crate) fn rebuild_tray_menu_from_state(app: &AppHandle) {
         .item(&direct_i)
         .item(&env_sep)
         .item(&copy_env_i);
-    if let Some(menu) = kernel_submenu(app, &labels.kernel_switch) {
+    if let Some(menu) = kernel_submenu(app, &labels.kernel_switch, families.as_ref()) {
         builder = builder.item(&menu);
     }
     let menu = builder.item(&sep2).item(&quit_i).build();

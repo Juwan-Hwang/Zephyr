@@ -26,6 +26,23 @@ mod tests {
     use crate::core_manager::core::{ProxyEndpoint, ProxyScheme};
 
     #[test]
+    fn tray_distinguishes_active_family_from_installed_preview_targets() {
+        use crate::kernel::{commands::TrayFamilies, install::Installations, state::RunRef};
+        use zephyr_kernel::KernelKind::{Mihomo, SingBox, Xray};
+        let installed = Installations::default();
+        let families = TrayFamilies {
+            run: RunRef::new(2, 1),
+            active: Xray,
+            targets: vec![Xray, SingBox, Mihomo],
+            has_controller: false,
+        };
+        assert_eq!(
+            super::super::kernel_choices(&families, &installed).collect::<Vec<_>>(),
+            [Xray, Mihomo]
+        );
+    }
+
+    #[test]
     fn kernel_preview_menu_ids_only_select_a_family() {
         use super::super::kernel_preview_kind;
         for kind in zephyr_kernel::KernelKind::ALL {

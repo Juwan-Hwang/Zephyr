@@ -128,12 +128,24 @@ let trayMenuReadySeq = 0;
 /** The newest refresh that invalidated older cached reads. */
 let trayMenuForcedSeq = 0;
 let trayMenuCacheSeq = 0;
+let trayMenuOwner = '';
 /** @type {Promise<void>} Native menu writes finish in the order they were sent. */
 let trayMenuWrites = Promise.resolve();
 
 /** @param {boolean} [forceRefresh] @param {boolean} [retryRead] */
 export async function updateTrayMenu(forceRefresh = false, retryRead = true) {
     const seq = ++trayMenuSeq;
+    const info = appStore.get('kernelInfo');
+    const run = info?.run ?? null;
+    const sessionOnly = !!run && (info.native || info.caps?.control === 'LocalRpc');
+    const owner = JSON.stringify([run?.session, run?.instance, run?.apply, sessionOnly]);
+    if (owner !== trayMenuOwner) {
+        trayMenuOwner = owner;
+        // Supersede queued writes, delayed retries and in-flight reads even if
+        // the new controller's first read fails.
+        trayMenuReadSeq = trayMenuReadySeq = seq;
+        Object.assign(trayMenuCache, { config: null, configs: null, proxyGroups: null, lastUpdate: 0 });
+    }
     // A later cached refresh must not reuse the state this refresh invalidated.
     if (forceRefresh) { trayMenuForcedSeq = seq; trayMenuCache.lastUpdate = 0; }
     const now = Date.now();
@@ -147,7 +159,11 @@ export async function updateTrayMenu(forceRefresh = false, retryRead = true) {
     let proxyGroups;
     let dataSeq = seq;
 
-    if (useCache && trayMenuCache.config && trayMenuCache.configs && trayMenuCache.proxyGroups) {
+    if (sessionOnly) {
+        currentMode = '';
+        configs = [];
+        proxyGroups = [];
+    } else if (useCache && trayMenuCache.config && trayMenuCache.configs && trayMenuCache.proxyGroups) {
         /** @type {any} */
         const cachedConfig = trayMenuCache.config;
         currentMode = cachedConfig?.mode || 'rule';
@@ -234,7 +250,7 @@ export async function updateTrayMenu(forceRefresh = false, retryRead = true) {
     trayMenuReadySeq = dataSeq;
     const write = trayMenuWrites.then(async () => {
         if (dataSeq !== trayMenuReadySeq || (useCache && dataSeq < trayMenuForcedSeq)) return;
-        await writeTrayMenu(currentMode, configs, proxyGroups, appStore.get('isSysProxyEnabled'), appStore.get('isTunEnabled'));
+        await writeTrayMenu(currentMode, configs, proxyGroups, run);
     });
     trayMenuWrites = write.catch(() => {});
     await write;
@@ -244,10 +260,9 @@ export async function updateTrayMenu(forceRefresh = false, retryRead = true) {
  * @param {string} currentMode
  * @param {any} configs
  * @param {Array<any>} proxyGroups
- * @param {boolean} sysProxyEnabled
- * @param {boolean} tunEnabled
+ * @param {import('../kernel-client/session.js').RunRef|null} expectedRun
  */
-async function writeTrayMenu(currentMode, configs, proxyGroups, sysProxyEnabled, tunEnabled) {
+async function writeTrayMenu(currentMode, configs, proxyGroups, expectedRun) {
     try {
         await invoke(COMMANDS.UPDATE_TRAY_FULL_MENU, {
             params: {
@@ -262,8 +277,9 @@ async function writeTrayMenu(currentMode, configs, proxyGroups, sysProxyEnabled,
                 proxiesText: tr('trayProxies', 'Proxies'),
                 copyEnvText: tr('trayCopyEnv', 'Copy Proxy Env'),
                 kernelSwitchText: tr('kernelSessionOnly', 'Switch without saving'),
-                sysProxyEnabled,
-                tunEnabled,
+                expectedRun,
+                sysProxyEnabled: appStore.get('isSysProxyEnabled'),
+                tunEnabled: appStore.get('isTunEnabled'),
                 configs,
                 proxyGroups,
                 currentMode,
