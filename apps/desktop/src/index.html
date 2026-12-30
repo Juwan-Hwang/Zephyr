@@ -741,6 +741,11 @@
                             <div id="kernel-routed" class="flex flex-wrap items-center gap-3" hidden></div>
                             <button id="kernel-run-native" class="btn btn-secondary" type="button" data-i18n="kernelRunNative">Run native configuration</button>
                             <div id="kernel-extensions" class="space-y-2" aria-live="polite"></div>
+                            <details id="kernel-diagnostics" class="text-sm text-[var(--text-primary)]">
+                                <summary class="cursor-pointer font-semibold" data-i18n="kernelTimeline">Switch diagnostics</summary>
+                                <button type="button" class="btn btn-secondary mt-2" data-i18n="refresh">Refresh</button>
+                                <ol class="mt-2 space-y-3 text-xs" aria-live="polite"></ol>
+                            </details>
                             <div id="kernel-federation" hidden>
                                 <label class="flex items-start gap-3">
                                     <input type="checkbox" class="mt-1" disabled aria-describedby="kernel-federation-details">

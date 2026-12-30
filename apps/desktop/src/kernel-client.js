@@ -13,6 +13,10 @@ import {
 
 export const transport = 'direct-clash';
 
+export function kernelDiagnostics() {
+    return invoke(COMMANDS.KERNEL_DIAGNOSTICS);
+}
+
 /** @param {import('./kernel-client/session.js').RunRef} run
  * @param {'status' | {apply: number} | {defer: number}} [request] */
 export function kernelRefresh(run, request = 'status') {

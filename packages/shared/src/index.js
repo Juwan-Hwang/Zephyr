@@ -21,6 +21,7 @@ export const CORE = Object.freeze({
     GET_KERNEL_SESSION: "get_kernel_session",
     KERNEL_BALANCER: "kernel_balancer",
     KERNEL_REFRESH: "kernel_refresh",
+    KERNEL_DIAGNOSTICS: "kernel_diagnostics",
     LIST_KERNELS: "list_kernels",
     CHECK_KERNEL_UPDATE: "check_kernel_update",
     INSTALL_KERNEL: "install_kernel",

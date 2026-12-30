@@ -448,7 +448,7 @@ mod tests {
             row.finish(Code::Cancelled);
             history.begin(row);
         }
-        let rows = history.0.lock().map_err(|_lock| Issue::Unavailable)?;
+        let rows = history.0.into_inner().map_err(|_lock| Issue::Unavailable)?;
         assert_eq!(rows.len(), LIMIT);
         let row = rows
             .iter()
