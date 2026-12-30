@@ -51,6 +51,49 @@ fn pin(
 }
 
 impl BundledRunFile {
+    /// Prepare the file-only remainder of a committed promotion. The caller
+    /// verifies the device pair before supplying a predecessor and must still
+    /// own the publishing journal and configuration writer at completion.
+    pub fn resume_publication(
+        launch: Arc<BundledLaunch>,
+        target: &super::BundledReplay<'_>,
+        previous: Option<&super::BundledReplay<'_>>,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<impl FnOnce() -> io::Result<()>> {
+        launch.confirm()?;
+        let source = target.source();
+        let delivered = Arc::from(source.delivered);
+        let file = match Self::bind(Arc::clone(&launch), &delivered, active) {
+            Ok(file) => file,
+            Err(error) => {
+                let Some(old) = previous.map(super::BundledReplay::source) else {
+                    return Err(error);
+                };
+                if old.original != source.original || old.profile != source.profile || !active() {
+                    return Err(invalid());
+                }
+                let previous = Self::bind(Arc::clone(&launch), &Arc::from(old.delivered), active)?;
+                previous.replacement(launch, &delivered)?
+            }
+        };
+        let publish = file.staged()?;
+        if publish {
+            file.install(&delivered, active, true)?;
+        }
+        file.confirm()?;
+        if !active() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(move || {
+            file.launch.confirm()?;
+            file.confirm()?;
+            if publish {
+                file.publish_after_promotion()?;
+            }
+            Ok(())
+        })
+    }
+
     pub(super) fn bind(
         launch: Arc<BundledLaunch>,
         delivered: &Arc<[u8]>,

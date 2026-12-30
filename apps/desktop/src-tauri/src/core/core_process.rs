@@ -2647,7 +2647,7 @@ fn replacement_allowed(core: &mut CoreData) -> Result<(), String> {
     if core.extension_session().is_some() {
         return Err("Extension kernel requires a prepared handoff".to_owned());
     }
-    poll_foreground_exit(core, true).map_err(|_| CORE_START_SUPERSEDED)?;
+    poll_foreground_exit(core, true).map_err(|_poll| CORE_START_SUPERSEDED)?;
     let local = match core.process() {
         None => true,
         Some(child) => child.is_local().ok_or(CORE_START_SUPERSEDED)?,
@@ -5222,6 +5222,7 @@ mod tests {
             assert!(core.process().is_none() && core.run_ref().is_none());
             assert!(core.runtime_facts().tun_enabled.confirmed().is_none());
             assert!(replacement_allowed(&mut core).is_ok());
+            drop(core);
         }
     }
 

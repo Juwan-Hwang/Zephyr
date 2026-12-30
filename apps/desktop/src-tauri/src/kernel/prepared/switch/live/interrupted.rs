@@ -59,6 +59,8 @@ enum Boundary {
     BeforeWrite,
     AfterWrite,
     Observing,
+    Publishing,
+    Draft,
     Reversed,
     Changed,
 }
@@ -67,7 +69,7 @@ impl Boundary {
     const fn persisted(self) -> &'static str {
         match self {
             Self::BeforeWrite | Self::Reversed => A,
-            Self::AfterWrite | Self::Observing => B,
+            Self::AfterWrite | Self::Observing | Self::Publishing | Self::Draft => B,
             Self::Changed => C,
         }
     }
@@ -228,7 +230,16 @@ fn write_journal(
         assert_no_named_config(&paths.core_dir)?;
         assert!(!paths.core_dir.join("run_config.yaml").try_exists()?);
     }
-    if matches!(boundary, Boundary::Observing | Boundary::Reversed) {
+    if matches!(boundary, Boundary::Publishing | Boundary::Draft) {
+        let observing = writer.update(&applying, |j| j.verified(change))?;
+        let now = std::time::Instant::now();
+        let mut window = zephyr_kernel::recovery::Observation::new(change, now);
+        window.sample(change, now + Duration::from_secs(10), true)?;
+        writer.update(&observing, |j| j.promote_ordinary(&window, target))?;
+        if boundary == Boundary::Draft {
+            fs::write(paths.core_dir.join("run_config.yaml"), b"other draft")?;
+        }
+    } else if matches!(boundary, Boundary::Observing | Boundary::Reversed) {
         let observing = writer.update(&applying, |j| j.verified(change))?;
         if boundary == Boundary::Reversed {
             let retired = Run {
@@ -321,11 +332,34 @@ async fn exercise(host: &AppHandle, boundary: Boundary, bundled: bool) -> TestRe
         super::init_prism(host).await?;
     }
     startup::begin(host, true);
-    assert!(
-        tokio::time::timeout(Duration::from_secs(45), startup::wait_for_ordinary(host))
-            .await?
-            .is_err()
-    );
+    let startup =
+        tokio::time::timeout(Duration::from_secs(45), startup::wait_for_ordinary(host)).await?;
+    if matches!(boundary, Boundary::Publishing | Boundary::Draft) {
+        let draft = fs::read(paths.core_dir.join("run_config.yaml"))?;
+        let journal = Store::acquire(&home)?.read()?;
+        assert_eq!(original.metadata()?.ino(), file.metadata()?.ino());
+        assert!(fs::read(file)? == serde_json::to_vec(&expected)?);
+        assert!(host
+            .state::<CoreState>()
+            .0
+            .lock()
+            .unwrap()
+            .run_ref()
+            .is_none());
+        if boundary == Boundary::Publishing {
+            startup?;
+            assert!(journal.active().is_none());
+            assert!(draft
+                .windows(MARKER.len())
+                .any(|part| part == MARKER.as_bytes()));
+        } else {
+            assert!(startup.is_err());
+            assert_eq!(journal.active().unwrap().stage, Stage::Publishing);
+            assert_eq!(draft, b"other draft");
+        }
+        return Ok(());
+    }
+    assert!(startup.is_err());
     check_settings(host, boundary, &file, &original, expected)?;
     if bundled {
         assert_no_named_config(&paths.core_dir)?;
@@ -422,5 +456,7 @@ recovery_case!(official_interrupted_third_choice, Changed);
 recovery_case!(official_bundled_interrupted_before_write, BeforeWrite, true);
 recovery_case!(official_bundled_interrupted_after_write, AfterWrite, true);
 recovery_case!(official_bundled_interrupted_observing, Observing, true);
+recovery_case!(official_bundled_interrupted_publishing, Publishing, true);
+recovery_case!(official_bundled_interrupted_draft, Draft, true);
 recovery_case!(official_bundled_interrupted_reversed, Reversed, true);
 recovery_case!(official_bundled_interrupted_third_choice, Changed, true);

@@ -302,6 +302,11 @@ fn reconcile(
     match journal.resume() {
         Resume::Normal if journal.active().is_none() => return Ok(Status::Ordinary),
         Resume::Stopped => return Ok(Status::Stopped),
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        Resume::Repair
+            if journal.active().is_some_and(|transition| {
+                transition.stage == zephyr_kernel::recovery::Stage::Publishing
+            }) => {}
         Resume::Repair | Resume::Discard(_) => return Err(Failure::Frozen),
         Resume::Normal | Resume::RollBack | Resume::VerifyTarget | Resume::VerifyRestore(_) => {}
     }
@@ -319,6 +324,11 @@ fn reconcile(
     let mut store = writer;
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let store = writer;
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    if journal.resume() == Resume::Repair {
+        finish_publication(app, &mut store, &journal, &key, &stopping)?;
+        return Ok(Status::Ordinary);
+    }
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     if recover_ordinary(app, &mut store, &journal, &key, &stopping)? {
         return Ok(Status::Ordinary);
@@ -399,6 +409,55 @@ fn reconcile(
         super::super::refresh::requeue(app, &binding);
     }
     Ok(Status::Extension)
+}
+
+/// The previous process proved stability before committing this record.
+/// Finish the file transaction only; ordinary startup owns any new launch.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+fn finish_publication(
+    app: &AppHandle,
+    store: &mut Store,
+    journal: &Journal,
+    key: &[u8; 32],
+    stopping: &dyn Fn() -> bool,
+) -> Result<(), Failure> {
+    use super::super::cold;
+    use crate::core_manager::{core::core_process::get_core_exe_path, resolve_app_paths};
+    use crate::kernel::supervisor::bundled::Binding;
+    use zephyr_kernel_install::recovery::BundledLaunch;
+    let transition = journal.active().ok_or(Failure::Frozen)?;
+    let paths = resolve_app_paths(app).map_err(|_paths| Failure::Frozen)?;
+    let exe = get_core_exe_path(app).map_err(|_exe| Failure::Frozen)?;
+    let profile = app
+        .state::<crate::SettingsState>()
+        .0
+        .try_lock()
+        .map_err(|_lock| Failure::Frozen)?
+        .last_config
+        .clone()
+        .ok_or(Failure::Frozen)?;
+    let active = || !stopping() && matches!(store.stop_requested(), Ok(false));
+    let launch = BundledLaunch::verify(&paths.core_dir, &exe, &[], &active)
+        .map_err(|_binary| Failure::Frozen)?;
+    let (edit, publish) =
+        Binding::publication(store, key, launch.into(), transition, &profile, &active)
+            .map_err(|_seal| Failure::Frozen)?;
+    let source = cold::source(&paths.profiles_dir, &profile, edit.source_revision, &active)
+        .map_err(|_source| Failure::Frozen)?;
+    let lifecycle = tokio::runtime::Handle::current()
+        .block_on(Lifecycle::acquire(app))
+        .map_err(|_lock| Failure::Frozen)?;
+    lifecycle.admit_retry(|| {
+        super::admission::desktop(app).map_err(|_policy| Failure::Frozen)?;
+        cold::confirm_published(app, &edit).map_err(|_changed| Failure::Frozen)?;
+        source
+            .revalidate(&paths.profiles_dir, &|| !stopping())
+            .map_err(|_source| Failure::Frozen)?;
+        let _lease = store.bundled_input().map_err(|_live| Failure::Frozen)?;
+        store
+            .publish_ordinary(journal, transition.change, stopping, publish)
+            .map_err(|_publish| Failure::Frozen)
+    })
 }
 
 /// Only the interrupted request's authenticated fallback reaches this hook.

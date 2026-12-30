@@ -351,6 +351,60 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires ZEPHYR_RELEASE_DIR with the official baseline archive"]
+    fn official_resume_bundled_publication() -> io::Result<()> {
+        use crate::recovery::BundledRunFile;
+        use std::{fs, os::unix::fs::MetadataExt as _, sync::Arc};
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let exe = official(home)?;
+        let launch = Arc::new(BundledLaunch::verify(home, &exe, &[], &|| true)?);
+        let draft = &launch.paths().rendered;
+        let image = |text: &str| {
+            let source = BundledSource {
+                effective: text,
+                delivered: text.as_bytes(),
+                ..sample()
+            };
+            source
+                .encode(&launch.evidence()?, &BTreeMap::new())
+                .map(BundledImage)
+        };
+        let a = image("mode: rule\n")?;
+        let b = image("mode: global\n")?;
+        let old = a.replay(&launch, sample().profile, sample().context)?;
+        let target = b.replay(&launch, sample().profile, sample().context)?;
+        let prepare = |previous, active| {
+            BundledRunFile::resume_publication(Arc::clone(&launch), &target, previous, &|| active)
+        };
+        assert!(prepare(None, false).is_err());
+        assert!(!draft.try_exists()?);
+        let absent = prepare(None, true)?;
+        crate::write_new_private_file(draft, b"other draft")?;
+        assert!(absent().is_err());
+        assert!(prepare(Some(&old), true).is_err());
+        assert_eq!(fs::read(draft)?, b"other draft");
+        fs::remove_file(draft)?;
+        crate::write_new_private_file(draft, old.source.delivered)?;
+        assert!(prepare(None, true).is_err());
+        let replaced = prepare(Some(&old), true)?;
+        fs::remove_file(draft)?;
+        crate::write_new_private_file(draft, old.source.delivered)?;
+        assert!(replaced().is_err());
+        assert_eq!(fs::read(draft)?, old.source.delivered);
+        prepare(Some(&old), true)?()?;
+        assert_eq!(fs::read(draft)?, target.source.delivered);
+        let installed = draft.metadata()?.ino();
+        prepare(Some(&old), true)?()?;
+        assert_eq!(draft.metadata()?.ino(), installed);
+        fs::remove_file(draft)?;
+        prepare(None, true)?()?;
+        assert_eq!(fs::read(draft)?, target.source.delivered);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official baseline archive"]
     fn official_bundled_replay() -> io::Result<()> {
         use std::fs;
         use zephyr_kernel::recovery::{Change, Run, Snapshot};

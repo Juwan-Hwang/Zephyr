@@ -34,7 +34,7 @@ impl Events {
     }
 
     fn begin(&self, plan: &TunPlan, retiring: Option<Device>) -> io::Result<Pending<'_>> {
-        let mut slot = self.0.lock().map_err(|_| io::ErrorKind::Interrupted)?;
+        let mut slot = self.0.lock().map_err(|_lock| io::ErrorKind::Interrupted)?;
         if slot.is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -86,14 +86,14 @@ impl Events {
 
 impl Pending<'_> {
     fn finish(&mut self, confirmed: Option<Device>) -> io::Result<()> {
-        let expected = self
+        let pending = self
             .events
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         self.active = false;
-        let expected = expected.ok_or(io::ErrorKind::Interrupted)?;
+        let expected = pending.ok_or(io::ErrorKind::Interrupted)?;
         if let Some((device, replay)) = expected.seen {
             if Some(device) != confirmed {
                 replay();

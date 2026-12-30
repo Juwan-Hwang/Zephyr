@@ -744,6 +744,72 @@ impl Binding {
         self.topology.is_some() && self.activation.is_some()
     }
 
+    /// A completed observation can only finish publishing its target file.
+    /// It cannot grant a fresh launch or reverse a committed device edit.
+    pub(crate) fn publication(
+        store: &Store,
+        key: &[u8; 32],
+        launch: Arc<BundledLaunch>,
+        transition: &zephyr_kernel::recovery::Transition,
+        profile: &str,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<(ProfileBinding, impl FnOnce() -> io::Result<()>)> {
+        use zephyr_kernel_install::recovery::BundledRunFile;
+        let target = transition.change.target;
+        let session = ProcessOwner::primary(1)
+            .run
+            .durable()
+            .map_err(|_run| stale())?
+            .session;
+        if transition.stage != zephyr_kernel::recovery::Stage::Publishing
+            || target.run.session == session
+            || !active()
+        {
+            return Err(stale());
+        }
+        require_vacant(launch.paths())?;
+        let files = store.hold_snapshot(target.id)?;
+        let image = BundledImage::open(store, key, target.id)?;
+        let context = image.context(&launch, profile)?;
+        let (_, saved): (&str, Self) = serde_json::from_slice(context).map_err(|_json| stale())?;
+        let (edit, old) = if saved.device_switch() {
+            let edit = Self::interrupted_device(store, key, &launch, transition, profile)?;
+            let id = transition.fallback.ok_or_else(stale)?.id;
+            (
+                edit,
+                Some((
+                    store.hold_snapshot(id)?,
+                    BundledImage::open(store, key, id)?,
+                )),
+            )
+        } else {
+            (
+                Self::interrupted_edit(&image, &launch, target, profile)?,
+                None,
+            )
+        };
+        let replay = image.replay(&launch, profile, context)?;
+        let previous = old
+            .as_ref()
+            .map(|(_, prior)| prior.replay(&launch, profile, prior.context(&launch, profile)?))
+            .transpose()?;
+        let publish = BundledRunFile::resume_publication(
+            Arc::clone(&launch),
+            &replay,
+            previous.as_ref(),
+            active,
+        )?;
+        let prior_files = old.map(|(pin, _)| pin);
+        Ok((edit, move || {
+            files.confirm()?;
+            if let Some(pin) = prior_files {
+                pin.confirm()?;
+            }
+            require_vacant(launch.paths())?;
+            publish()
+        }))
+    }
+
     /// A target is never a fallback grant. Only recover its conditional
     /// settings edit after matching the independently resolved launch.
     pub(crate) fn interrupted_edit(

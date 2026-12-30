@@ -23,6 +23,8 @@ cases=(
     bundled_cases::official_singbox_to_bundled_mihomo_stable
     bundled_cases::official_xray_to_bundled_mihomo_exit_restores_source
     bundled_cases::official_xray_to_bundled_mihomo_wrong_choice_restores_source
+    interrupted::official_bundled_interrupted_publishing
+    interrupted::official_bundled_interrupted_draft
 )
 for boundary in before_write after_write observing reversed third_choice; do
     cases+=("interrupted::official_interrupted_$boundary" "interrupted::official_bundled_interrupted_$boundary")

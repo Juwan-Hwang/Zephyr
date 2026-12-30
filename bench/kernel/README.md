@@ -12,7 +12,7 @@ Linux CI 先下载并核对固定构建，设置 `ZEPHYR_RELEASE_DIR`，再以�
 - `--traffic "$(command -v python3)" -B -m unittest discover -v -s bench/kernel` 另需 `ZEPHYR_SINGBOX_DIR` 和 `ZEPHYR_RENDER_FIXTURE`。
 - `--xvfb` 接收桌面测试程序，另需独立的 `XDG_DATA_HOME`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`，每个 Tauri 用例单独启动。比较探测所需的 192.0.2.1 路由只指向该空间的 lo。
 
-`bash bench/kernel/switch_cases.sh "$TEST_BINARY"` 自动创建并回收每个用例的独立 XDG 目录，经 `--xvfb` 逐一运行 26 项桌面交接，包括随包和受管两种交接各五个中断边界。每次必须恰好通过一项，未匹配或跳过不计成功。带计时驱动的 `measured_activation` 另按下文运行。
+`bash bench/kernel/switch_cases.sh "$TEST_BINARY"` 自动创建并回收每个用例的独立 XDG 目录，经 `--xvfb` 逐一运行 28 项桌面交接，包括随包和受管两种交接各五个中断边界，以及随包稳定晋升后发布中断和草稿冲突。每次必须恰好通过一项，未匹配或跳过不计成功。带计时驱动的 `measured_activation` 另按下文运行。
 
 崩溃回退和撤销前，固定版本 Xray 的 `blackhole` 可能在写出 GET 的 503 前关闭。拒绝路径改用带首段载荷的 CONNECT，必须先读到完整的 `HTTP/1.1 200 Connection established` 和空行，随后无数据正常关闭。未确认就断开、返回载荷、重置或超时均失败。仅换目标端口发放行对照，必须在指定接收端读到首段并原路应答；全程及随后 150 ms 禁止端口不得收到连接。保留放行 GET 的 204 及 mihomo、sing-box 拒绝 GET 的 502 校验。
 
