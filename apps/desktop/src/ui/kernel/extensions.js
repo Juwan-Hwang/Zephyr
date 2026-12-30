@@ -1,5 +1,7 @@
 // @ts-check
-import { cancelKernelInstall, installKernel, listKernels, setNodeFederation, uninstallKernel } from '../../kernel-client.js';
+import { cancelKernelInstall, checkKernelUpdate, installKernel, listKernels, preflightKernelVersion, setNodeFederation, uninstallKernel } from '../../kernel-client.js';
+import { validRun } from '../../kernel-client/session.js';
+import { reviewSwitch } from './review.js';
 import { Bus, Events } from '../events.js';
 import { appStore } from '../state.js';
 import { t } from '../../i18n.js';
@@ -31,13 +33,75 @@ function pinnedSource({ sourceRepo, pinnedVersion, license }) {
     return metadata;
 }
 
-/** Expose pinned, verified extension maintenance without enabling devtools. */
+const release = /^v\d{1,20}\.\d{1,20}\.\d{1,20}$/;
+const versions = new Intl.Collator('en', { numeric: true });
+
+/** @param {string} kind @param {string} action @param {string} label @param {string} [tag] @param {string} [archive] */
+function command(kind, action, label, tag, archive) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-secondary';
+    button.textContent = label;
+    Object.assign(button.dataset, { kind, action });
+    if (tag) {
+        button.dataset.tag = tag;
+        button.setAttribute('aria-label', `${label} ${tag}`);
+    }
+    if (archive) button.dataset.archive = archive;
+    return button;
+}
+
+/** Only host-verified archives are selectable. The latest hint is discovery only.
+ * @param {HTMLElement} line @param {any} row @param {boolean} transferring
+ */
+function builds(line, row, transferring) {
+    const { kind, latest, installedArchives, pinnedVersion, activeArchive } = row;
+    if (!installedArchives || row.inventoryIssue || row.pinnedDownloadBytes === null) return;
+    const info = appStore.get('kernelInfo');
+    const installed = Object.keys(installedArchives).filter(tag => release.test(tag)
+        && /^[a-f0-9]{64}$/.test(installedArchives[tag])).sort(versions.compare).reverse();
+    const current = info?.kind === kind && !info.native && !info.federated && info.runtimeUnconfirmed === false
+        && validRun(info.run) && installed.find(tag => tag === info.version && installedArchives[tag] === activeArchive);
+    if (!transferring) line.append(command(kind, 'check', t('checkUpdate')));
+    const tags = [...installed];
+    if (latest && release.test(latest.tag) && !tags.includes(latest.tag)) tags.unshift(latest.tag);
+    for (const tag of tags) {
+        const archive = installedArchives[tag];
+        const item = document.createElement('div');
+        item.className = 'flex w-full flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]';
+        const label = document.createElement('span');
+        label.dir = 'auto';
+        item.append(label);
+        if (installed.includes(tag)) {
+            label.textContent = `${tag} · ${t(current === tag ? 'kernelRunning' : 'kernelExtInstalled')}`;
+            if (!transferring && current && current !== tag) {
+                const rollback = versions.compare(tag, current) < 0;
+                item.append(command(kind, 'version', t(rollback ? 'kernelPreviewRollback' : 'ruleLibraryPreview'), tag, archive));
+            }
+            if (!transferring && tag !== pinnedVersion && archive !== activeArchive) {
+                item.append(command(kind, 'remove-update', t('kernelExtUninstall'), tag, archive));
+            }
+        } else {
+            const compatible = latest.compatibility?.status === 'supported';
+            label.textContent = `${tag} · ${t(!compatible ? 'kernelCatalogBlocked' : latest.newerThanPin ? 'updAvailable' : 'kernelExtMissing')}`;
+            if (compatible && latest.newerThanPin === true && !transferring) {
+                item.append(command(kind, 'update', t('kernelExtInstall'), tag));
+            }
+        }
+        line.append(item);
+    }
+}
+
 export function initKernelExtensions() {
     const root = document.getElementById('kernel-extensions');
     if (!root) return () => {};
 
     /** @type {Map<string, string>} */
     const tickets = new Map();
+    const review = document.createElement('div');
+    root.after(review);
+    /** @type {(() => void) | undefined} */
+    let discard;
     const federation = document.getElementById('kernel-federation');
     const toggle = federation?.querySelector('input');
     const assignments = document.getElementById('kernel-node-assignments');
@@ -55,7 +119,7 @@ export function initKernelExtensions() {
         if (disposed) return;
         const info = appStore.get('kernelInfo');
         const blocked = info?.disconnectProtection === 'required_unavailable';
-        for (const button of root.querySelectorAll('button[data-action="install"]')) {
+        for (const button of root.querySelectorAll('button[data-action="install"], button[data-action="check"], button[data-action="update"]')) {
             if (button instanceof HTMLButtonElement) button.disabled = blocked || button.dataset.unavailable === 'true' || button.dataset.pending === 'true';
         }
         if (!toggle || !federation) return;
@@ -87,7 +151,6 @@ export function initKernelExtensions() {
             syncGrant();
         }
     };
-    const unwatch = appStore.watchEach('kernelInfo', syncGrant);
     toggle?.addEventListener('change', changeGrant);
     syncGrant();
 
@@ -162,8 +225,11 @@ export function initKernelExtensions() {
                     }
                     action.dataset.unavailable = String(Boolean(row.inventoryIssue) || row.pinnedDownloadBytes === null);
                 }
-                line.append(action);
-                if (['downloading', 'verifying', 'publishing', 'inspecting'].includes(progress)) polling = true;
+                const transferring = ['downloading', 'verifying', 'publishing', 'inspecting'].includes(progress);
+                const activePin = row.activeArchive && row.activeArchive === row.installedArchives?.[row.pinnedVersion];
+                if (action.dataset.action === 'cancel' || (!transferring && !activePin)) line.append(action);
+                builds(line, row, transferring);
+                if (transferring) polling = true;
                 else if (ticket) tickets.delete(row.kind);
             }
             syncGrant();
@@ -180,33 +246,52 @@ export function initKernelExtensions() {
     const click = async (event) => {
         const target = event.target instanceof Element ? event.target.closest('button[data-action][data-kind]') : null;
         if (!(target instanceof HTMLButtonElement) || target.disabled) return;
-        const kind = target.dataset.kind;
-        const action = target.dataset.action;
+        const { kind, action, tag, archive } = target.dataset;
         if (!kind || !action) return;
+        if (action === 'version' && tag && archive) {
+            const info = appStore.get('kernelInfo');
+            if (!info || info.kind !== kind || !validRun(info.run)) return;
+            discard?.();
+            const current = () => !disposed && appStore.get('kernelInfo') === info;
+            discard = reviewSwitch(review, current,
+                signal => preflightKernelVersion(kind, tag, archive, info.run, signal),
+                () => { discard = undefined; });
+            return;
+        }
         target.dataset.pending = 'true';
         target.disabled = true;
         try {
             if (action === 'install') tickets.set(kind, await installKernel(kind));
+            else if (action === 'check') await checkKernelUpdate(kind);
+            else if (action === 'update' && tag) tickets.set(kind, await installKernel(kind, tag));
+            else if (action === 'remove-update' && tag && archive) await uninstallKernel(kind, tag, { archiveSha256: archive, cleanupOnly: false });
             else if (action === 'cancel') {
                 const ticket = tickets.get(kind);
                 if (ticket) await cancelKernelInstall(kind, ticket);
                 tickets.delete(kind);
             } else if (action === 'uninstall') await uninstallKernel(kind);
-            await render();
         } catch {
-            showNotification(t('kernelExtOperationError'), 'error');
+            if (!disposed) showNotification(t(action === 'check' ? 'updCheckFailed' : 'kernelExtOperationError'), 'error');
         } finally {
+            await render();
             delete target.dataset.pending;
             target.disabled = false;
             syncGrant();
         }
     };
+    const unwatch = appStore.watchEach('kernelInfo', () => {
+        discard?.();
+        syncGrant();
+        void render();
+    });
     const off = Bus.on(Events.KERNEL_INVENTORY_CHANGED, render);
-    const offLanguage = Bus.on(Events.LANGUAGE_CHANGED, syncGrant);
+    const offLanguage = Bus.on(Events.LANGUAGE_CHANGED, render);
     root.addEventListener('click', click);
     void render();
     return () => {
         disposed = true;
+        discard?.();
+        review.remove();
         unwatch();
         off();
         offLanguage();

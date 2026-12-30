@@ -185,6 +185,25 @@ function routed(current = run) {
     return result;
 }
 
+it('requests only an installed archive on the current run and cancels mismatched version previews', async () => {
+    const { client, invoke } = await setup(routed());
+    const tag = 'v1.2.3';
+    const archive = 'a'.repeat(64);
+    const signal = new AbortController().signal;
+    const preview = (owner = run, digest = archive) => client.preflightKernelVersion('example', tag, digest, owner, signal);
+    await expect(preview({ ...run, apply: 0 })).rejects.toThrow('Invalid');
+    await expect(preview(run, 'path')).rejects.toThrow('Invalid');
+    expect(invoke).not.toHaveBeenCalled();
+    const ready = { planId: 'ticket', kind: 'example', version: tag, managed: { intent: 'restart' } };
+    invoke.mockResolvedValueOnce(ready).mockResolvedValueOnce({ ...ready, version: 'v1.2.4' }).mockResolvedValueOnce(true);
+    expect(await preview()).toBe(ready);
+    expect(invoke.mock.calls).toEqual([['preflight_kernel', {
+        intent: { action: 'version', kind: 'example', tag, archive, run }, onStarted: '__CHANNEL__:19',
+    }]]);
+    await expect(preview()).rejects.toThrow('Stale');
+    expect(invoke).toHaveBeenLastCalledWith('cancel_kernel_preflight', { id: 'ticket' });
+});
+
 it('uses local IPC alone and checks the acknowledged balancer state', async () => {
     const { client, invoke } = await setup(routed());
     const fetch = vi.fn();

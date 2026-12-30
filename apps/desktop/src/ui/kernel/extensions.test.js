@@ -1,11 +1,16 @@
 import { afterEach, expect, it, vi } from 'vitest';
 
 const { api, notify } = vi.hoisted(() => ({
-    api: { grant: vi.fn(), list: vi.fn(), install: vi.fn(), cancel: vi.fn(), uninstall: vi.fn(), open: vi.fn() },
+    api: { grant: vi.fn(), list: vi.fn(), install: vi.fn(), cancel: vi.fn(), uninstall: vi.fn(), open: vi.fn(),
+        check: vi.fn(), preview: vi.fn(), discard: vi.fn(), apply: vi.fn() },
     notify: vi.fn(),
 }));
 vi.mock('../../kernel-client.js', () => ({
     listKernels: api.list,
+    checkKernelUpdate: api.check,
+    preflightKernelVersion: api.preview,
+    cancelKernelPreflight: api.discard,
+    switchKernel: api.apply,
     setNodeFederation: api.grant,
     installKernel: api.install,
     cancelKernelInstall: api.cancel,
@@ -25,6 +30,73 @@ function mount() {
     document.body.innerHTML = '<div id="kernel-extensions"></div>';
     return document.getElementById('kernel-extensions');
 }
+
+const pin = 'v1.14.9';
+const next = 'v1.14.10';
+const first = 'a'.repeat(64);
+const second = 'b'.repeat(64);
+const base = { kind: 'example', installed: true, pinnedVersion: pin, installedArchives: { [pin]: first } };
+
+it.each(['supported', 'too-new'])('checks explicitly and restricts installs to a compatible update (%s)', async status => {
+    const root = mount();
+    const latest = { tag: next, newerThanPin: true, compatibility: { status } };
+    api.list.mockResolvedValueOnce([base]).mockResolvedValue([{ ...base, latest }]);
+    const dispose = initKernelExtensions();
+    await vi.waitFor(() => expect(root.querySelector('[data-action="check"]')).not.toBeNull());
+    expect(api.check).not.toHaveBeenCalled();
+    root.querySelector('[data-action="check"]').click();
+    await vi.waitFor(() => expect(root.textContent).toContain(next));
+    expect(api.check).toHaveBeenCalledWith('example');
+    expect(api.install).not.toHaveBeenCalled();
+    const button = root.querySelector('[data-action="update"]');
+    if (status === 'supported') {
+        button.click();
+        await vi.waitFor(() => expect(api.install).toHaveBeenCalledWith('example', next));
+    } else {
+        expect(root.textContent).toContain('kernelCatalogBlocked');
+        expect(button).toBeNull();
+    }
+    expect(api.preview).not.toHaveBeenCalled();
+    expect(api.apply).not.toHaveBeenCalled();
+    dispose();
+});
+
+it.each([true, false])('reviews the exact alternative build, never the active one (rollback=%s)', async rollback => {
+    const { appStore } = await import('../state.js');
+    const root = mount();
+    const run = { session: 'local', instance: 2, apply: 3 };
+    const info = { run, runtimeUnconfirmed: false, kind: 'example', version: rollback ? next : pin };
+    appStore.set('kernelInfo', info);
+    const target = rollback ? pin : next;
+    api.list.mockResolvedValue([{ ...base, installedArchives: { [pin]: first, [next]: second }, activeArchive: rollback ? second : first }]);
+    api.preview.mockResolvedValue({ planId: 'checked', version: target, kind: info.kind, expiresInSeconds: 60,
+        managed: { intent: 'restart', impacts: [], retain: false, dropped: 0, staleSeconds: [], selectorDefaults: { status: 'unchecked' } } });
+    api.discard.mockResolvedValue(true);
+    api.apply.mockResolvedValue({ status: 'observing' });
+    const dispose = initKernelExtensions();
+    try {
+        await vi.waitFor(() => expect(root.textContent).toContain(`${info.version} · kernelRunning`));
+        const options = root.querySelectorAll('[data-action="version"]');
+        expect(options).toHaveLength(1);
+        expect(options[0].textContent).toBe(rollback ? 'kernelPreviewRollback' : 'ruleLibraryPreview');
+        options[0].click();
+        expect(api.preview).toHaveBeenCalledWith('example', target, rollback ? first : second, run, expect.any(AbortSignal));
+        const review = root.nextElementSibling;
+        await vi.waitFor(() => expect(review.textContent).toContain('kernelExtChecked'));
+        expect(api.apply).not.toHaveBeenCalled();
+        if (rollback) {
+            review.querySelector('.btn-primary').click();
+            await vi.waitFor(() => expect(api.apply).toHaveBeenCalledWith('checked'));
+        } else {
+            appStore.set('kernelInfo', { ...info, run: { ...run, instance: 3 } });
+            await vi.waitFor(() => expect(api.discard).toHaveBeenCalledWith('checked'));
+            expect(api.apply).not.toHaveBeenCalled();
+        }
+    } finally {
+        dispose();
+        appStore.set('kernelInfo', null);
+    }
+});
 
 it('explains unavailable balancer controls independently of installation status', async () => {
     const root = mount();

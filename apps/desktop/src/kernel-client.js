@@ -451,6 +451,26 @@ export function preflightKernelSwitch(kind, run, signal) {
     return managedPreflight({ action: 'switch', kind, run }, signal);
 }
 
+/** The coordinates select a host receipt, never a download or executable path.
+ * @param {string} kind @param {string} tag @param {string} archive
+ * @param {import('./kernel-client/session.js').RunRef} run @param {AbortSignal} signal
+ */
+export async function preflightKernelVersion(kind, tag, archive, run, signal) {
+    const session = currentKernelSession();
+    const current = () => session && session === currentKernelSession() && session.info.kind === kind
+        && !session.info.native && !session.info.federated && session.info.runtimeUnconfirmed === false
+        && !readingKernelSession() && !coreReplacementInProgress() && validRun(run) && validRun(session.info.run)
+        && covers(run, session.info.run) && covers(session.info.run, run);
+    if (!current() || !/^v\d+\.\d+\.\d+$/.test(tag) || !/^[a-f0-9]{64}$/.test(archive)) throw new Error('Invalid build');
+    const ready = await managedPreflight({ action: 'version', kind, tag, archive, run }, signal);
+    if (!current() || !ready?.planId || ready.kind !== kind || ready.version !== tag
+        || ready.managed?.intent !== 'restart' || signal.aborted) {
+        if (ready?.planId) await discardPreflight(ready.planId);
+        throw new Error('Stale kernel version');
+    }
+    return ready;
+}
+
 /** A static choice requires a distinct preview and a fresh process. The
  * host resolves the indices from its own immutable source generation.
  * @param {import('./kernel-client/session.js').RunRef} run
@@ -479,7 +499,7 @@ async function discardPreflight(id) {
     catch { return false; } // The host expires abandoned plans independently.
 }
 
-/** @param {{action: 'check', kind: Family} | {action: 'switch', kind: Family, run: import('./kernel-client/session.js').RunRef} | {action: 'select', group: number, member: number, run: import('./kernel-client/session.js').RunRef} | {action: 'preference', change: Preference, run: import('./kernel-client/session.js').RunRef}} intent
+/** @param {{action: 'check', kind: Family} | {action: 'switch', kind: Family, run: import('./kernel-client/session.js').RunRef} | {action: 'version', kind: Family, tag: string, archive: string, run: import('./kernel-client/session.js').RunRef} | {action: 'select', group: number, member: number, run: import('./kernel-client/session.js').RunRef} | {action: 'preference', change: Preference, run: import('./kernel-client/session.js').RunRef}} intent
  * @param {AbortSignal} [signal]
  */
 async function managedPreflight(intent, signal) {
