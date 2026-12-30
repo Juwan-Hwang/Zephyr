@@ -6,12 +6,12 @@ use zephyr_service::protocol::{StartCore, Startup};
 
 fn accepts(
     receipt: &StartCore,
-    instance: u64,
+    generation: u64,
     build: &BuildIdentity,
     delivered: &[u8],
     closed: &[u8],
 ) -> bool {
-    let Some(instance) = NonZeroU64::new(instance) else {
+    let Some(instance) = NonZeroU64::new(generation) else {
         return false;
     };
     let expected = match receipt.startup {

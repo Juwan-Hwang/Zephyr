@@ -15,77 +15,109 @@ use zephyr_kernel::recovery::{Change, Health};
 
 #[cfg(windows)]
 use super::super::cold::activation::Return;
-#[cfg(windows)]
-use crate::kernel::{providers::recovery::Binding, supervisor::retry::HostedBinding};
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+use crate::kernel::{providers::recovery::Binding, supervisor::ManagedChild};
 
 struct Fallback {
     standby: Option<Standby>,
-    #[cfg(windows)]
-    budget: Budget,
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    validation: Validation,
 }
 
-#[cfg(windows)]
-enum Budget {
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+enum Validation {
     Unchecked,
+    #[cfg(windows)]
     Direct,
+    #[cfg(windows)]
     Reversing(Box<Return>),
-    Bundled(Box<Binding>),
+    Bundled(Option<Box<Binding>>),
 }
 
-#[cfg(windows)]
-impl Budget {
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+impl Validation {
     fn prepare(
         app: &AppHandle,
         window: &StabilityWindow,
         access: Option<&RecoveryAccess>,
-        standby: &Standby,
-        prior: HostedBinding<'_>,
+        standby: &mut Standby,
         stopping: &dyn Fn() -> bool,
     ) -> Result<Self, Failure> {
         super::admission::desktop(app).map_err(|_guard| Failure::Frozen)?;
         let binding = match (window.ordinary(), access) {
-            (Some((_, binding)), None) => binding,
-            (None, Some(RecoveryAccess::Managed { binding, .. })) => binding.as_ref(),
+            (Some((_, binding)), None) => Some(binding),
+            (None, Some(RecoveryAccess::Managed { binding, .. })) => Some(binding.as_ref()),
+            (None, Some(RecoveryAccess::Native(_))) => None,
             _ => return Err(Failure::Stale),
         };
         let active = || !stopping() && window.evidence_current();
+        #[cfg(windows)]
         let owner = ProcessOwner::rollback(window.change())?;
-        let HostedBinding::Managed(prior) = prior else {
-            standby
-                .project_bundled(binding)
-                .and_then(|plan| plan.rollback_budget(owner))
-                .map_err(|_budget| Failure::Frozen)?;
-            return Ok(Self::Bundled(Box::new(binding.clone())));
-        };
-        if binding.activation.is_some() || binding.preference.is_some() {
-            let projection =
-                Return::prepare(app, binding, prior, &active).map_err(|_host| Failure::Frozen)?;
-            standby
-                .prepare_rollback(owner, Some(&|saved| projection.confirm(app, saved)))
-                .map_err(|_budget| Failure::Frozen)?;
-            Ok(Self::Reversing(Box::new(projection)))
-        } else {
+        #[cfg(windows)]
+        if let Some(prior) = standby.managed_prior() {
+            let binding = binding.ok_or(Failure::Stale)?;
+            if binding.activation.is_some() || binding.preference.is_some() {
+                let projection = Return::prepare(app, binding, prior, &active)
+                    .map_err(|_host| Failure::Frozen)?;
+                standby
+                    .prepare_rollback(owner, Some(&|saved| projection.confirm(app, saved)))
+                    .map_err(|_budget| Failure::Frozen)?;
+                return Ok(Self::Reversing(Box::new(projection)));
+            }
             standby
                 .prepare_rollback(owner, None)
                 .map_err(|_budget| Failure::Frozen)?;
-            Ok(Self::Direct)
+            return Ok(Self::Direct);
         }
+        // Q7 and a successor that inherited the stable predecessor may
+        // have no profile edit or temporary selection to reverse.
+        let undo = binding.filter(|target| {
+            target.activation.is_some()
+                || target.preference.is_some()
+                || target.selection_revision.is_some()
+        });
+        let retiring = app
+            .state::<CoreState>()
+            .0
+            .lock()
+            .map_err(|_lock| Failure::Frozen)?
+            .process()
+            .and_then(ManagedChild::identity);
+        standby
+            .project_bundled(undo)
+            .and_then(|plan| {
+                plan.revalidate_rollback(
+                    #[cfg(windows)]
+                    owner,
+                    retiring,
+                    &active,
+                )
+            })
+            .map_err(|_invalid| Failure::Frozen)?;
+        Ok(Self::Bundled(undo.cloned().map(Box::new)))
     }
 
-    fn confirm(&self, app: &AppHandle, state: &CoreState, standby: &Standby) -> Result<(), Issue> {
+    fn confirm(
+        &self,
+        app: &AppHandle,
+        state: &CoreState,
+        standby: &mut Standby,
+    ) -> Result<(), Issue> {
         super::admission::desktop(app)?;
         let retiring = state
             .0
             .lock()
             .map_err(|_lock| Issue::Unavailable)?
             .process()
-            .and_then(crate::kernel::supervisor::ManagedChild::identity);
+            .and_then(ManagedChild::identity);
         match self {
             Self::Unchecked => return Err(Issue::Recovery),
+            #[cfg(windows)]
             Self::Direct => standby.confirm(retiring),
             Self::Bundled(undo) => standby
-                .project_bundled(undo)
+                .project_bundled(undo.as_deref())
                 .and_then(|plan| plan.admit(retiring)),
+            #[cfg(windows)]
             Self::Reversing(projection) => {
                 standby.confirm_with(retiring, Some(&|saved| projection.confirm(app, saved)))
             }
@@ -125,8 +157,8 @@ pub(in crate::kernel::prepared) fn schedule(
         let change = window.change();
         let mut fallback = Fallback {
             standby,
-            #[cfg(windows)]
-            budget: Budget::Unchecked,
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            validation: Validation::Unchecked,
         };
         'observe: loop {
             let Some(decision) = window.wait().await else {
@@ -171,9 +203,9 @@ pub(in crate::kernel::prepared) fn schedule(
                 match action {
                     Ok(Action::Done) => return,
                     Ok(Action::Recheck) => {
-                        #[cfg(windows)]
+                        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                         {
-                            fallback.budget = Budget::Unchecked;
+                            fallback.validation = Validation::Unchecked;
                         }
                         window.restart_observation();
                         continue 'observe;
@@ -300,30 +332,31 @@ fn finish(
             }
         }
         Health::Restore => {
-            #[cfg(windows)]
-            let hosted = {
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            let mut recheck = {
                 let expected = journal.active().ok_or(Failure::Stale)?.fallback;
-                match fallback.standby.as_ref() {
-                    Some(old) => old.hosted_binding(expected)?.map(|prior| (old, prior)),
+                match fallback.standby.as_mut() {
+                    Some(old) => old.needs_rollback_check(expected)?.then_some(old),
                     None if expected.is_none() => None,
                     None => return Err(Failure::Frozen),
                 }
             };
-            #[cfg(windows)]
-            if let (Some((old, prior)), Budget::Unchecked) = (hosted, &fallback.budget) {
-                // The service may have to reverify the entire build. Never
-                // hold the journal or lifecycle over that request. Retry
-                // admission from scratch, including the health epoch.
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            if let (Some(old), Validation::Unchecked) =
+                (recheck.as_deref_mut(), &fallback.validation)
+            {
+                // Revalidate the original delivery and any service budget
+                // outside both locks. Reenter through full journal admission.
                 drop(store);
                 drop(lifecycle);
-                let checked = Budget::prepare(app, window, access.as_ref(), old, prior, &stopping);
+                let checked = Validation::prepare(app, window, access.as_ref(), old, &stopping);
                 if stopping() {
                     return Err(Failure::Stopped);
                 }
                 if !window.evidence_current() {
                     return Ok(Action::Recheck);
                 }
-                fallback.budget = checked?;
+                fallback.validation = checked?;
                 return Ok(Action::Retry);
             }
             let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
@@ -360,9 +393,13 @@ fn finish(
             let captured = extension();
             let mut host = captured.map_err(|_owner| Failure::Stale)?;
             let claim = match lifecycle.with_config(|| {
-                #[cfg(windows)]
-                if let Some((old, _)) = hosted {
-                    fallback.budget.confirm(app, &state, old)?;
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                if let Some(old) = recheck {
+                    let checked = fallback.validation.confirm(app, &state, old);
+                    if stopping() || !window.evidence_current() {
+                        return Err(Issue::Stale.into());
+                    }
+                    checked?;
                     current(&state, window).map_err(|_slot| Issue::Recovery)?;
                 }
                 if stopping() || !window.evidence_current() {

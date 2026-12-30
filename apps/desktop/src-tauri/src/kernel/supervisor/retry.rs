@@ -789,53 +789,52 @@ impl FallbackCheck<'_> {
     }
 }
 
-#[cfg(windows)]
-#[derive(Clone, Copy)]
-pub(crate) enum HostedBinding<'a> {
-    Managed(&'a Binding),
-    Bundled,
-}
-
 impl Standby {
-    #[cfg(windows)]
-    pub(crate) fn hosted_binding(
-        &self,
-        expected: Option<Snapshot>,
-    ) -> Result<Option<HostedBinding<'_>>, Failure> {
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    pub(crate) fn needs_rollback_check(&self, expected: Option<Snapshot>) -> Result<bool, Failure> {
         if expected != Some(self.snapshot) {
             return Err(Failure::Stale);
         }
         match &self.delivery {
             StandbyDelivery::Managed(plan, _) => {
+                #[cfg(windows)]
                 if plan.binding.elevated != plan.files.host.is_some() {
                     return Err(Failure::Frozen);
                 }
-                Ok(plan
-                    .binding
-                    .elevated
-                    .then_some(HostedBinding::Managed(&plan.binding)))
+                Ok(plan.binding.elevated)
             }
-            StandbyDelivery::Bundled(plan, _) => {
+            StandbyDelivery::Bundled(plan, access) => {
                 if plan.binding.snapshot != self.snapshot
-                    || plan.binding.elevated != plan.host.is_some()
+                    || plan.binding.elevated != access.elevated
                 {
                     return Err(Failure::Frozen);
                 }
-                Ok(plan.binding.elevated.then_some(HostedBinding::Bundled))
+                Ok(true)
             }
-            StandbyDelivery::Native(_) => Ok(None),
+            StandbyDelivery::Native(_) => Ok(false),
         }
     }
 
     #[cfg(windows)]
+    pub(crate) fn managed_prior(&self) -> Option<&Binding> {
+        match &self.delivery {
+            StandbyDelivery::Managed(plan, _) => Some(&plan.binding),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn project_bundled(
-        &self,
-        undo: &Binding,
-    ) -> std::io::Result<&super::bundled::Standby> {
-        let StandbyDelivery::Bundled(plan, access) = &self.delivery else {
+        &mut self,
+        undo: Option<&Binding>,
+    ) -> std::io::Result<&mut super::bundled::Standby> {
+        let StandbyDelivery::Bundled(plan, access) = &mut self.delivery else {
             return Err(std::io::ErrorKind::InvalidData.into());
         };
-        (access.project)(&plan.binding, undo)?;
+        match undo {
+            Some(binding) => (access.project)(&plan.binding, binding)?,
+            None => (access.authorize)(&plan.binding)?,
+        }
         Ok(plan)
     }
 

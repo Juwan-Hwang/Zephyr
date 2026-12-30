@@ -805,13 +805,11 @@ pub struct Access {
     pub(crate) elevated: bool,
     pub first: std::sync::Mutex<Option<Fallback>>,
     pub authorize: Arc<Authorize>,
-    #[cfg(windows)]
     pub(crate) project: Arc<Project>,
     pub reopen: Arc<Reopen>,
 }
 
 type Authorize = dyn Fn(&Binding) -> io::Result<()> + Send + Sync;
-#[cfg(windows)]
 type Project = dyn Fn(&Binding, &ProfileBinding) -> io::Result<()> + Send + Sync;
 type Reopen = dyn Fn(&Store, &[u8; 32], Snapshot) -> io::Result<Standby> + Send + Sync;
 
@@ -1032,13 +1030,38 @@ impl Standby {
         Ok(())
     }
 
-    #[cfg(windows)]
-    pub(crate) fn rollback_budget(&self, owner: ProcessOwner) -> io::Result<()> {
-        self.confirm()?;
-        self.host
-            .as_ref()
-            .ok_or_else(stale)?
-            .bundled_budget(&self.delivery, owner.run.instance)
+    /// Only the pinned, authenticated delivery may cross a network change.
+    /// Do not carry forward a port reservation or a service budget as proof.
+    pub(crate) fn revalidate_rollback(
+        &mut self,
+        #[cfg(windows)] owner: ProcessOwner,
+        retiring: Option<super::OwnedPid>,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
+        let revision = network::awake_revision().ok_or_else(stale)?;
+        if !active() || listeners(&self.text, &self.binding)? != self.sockets {
+            return Err(stale());
+        }
+        self.confirm_files()?;
+        super::native::check_listeners(&self.sockets, retiring)?;
+        #[cfg(windows)]
+        if let Some(host) = &self.host {
+            if !self.binding.elevated || !active() || !network::awake_at(revision) {
+                return Err(stale());
+            }
+            host.bundled_budget(&self.delivery, owner.run.instance)?;
+        } else if self.binding.elevated {
+            return Err(stale());
+        }
+        #[cfg(not(windows))]
+        if self.binding.elevated {
+            return Err(stale());
+        }
+        if !active() || !network::awake_at(revision) {
+            return Err(stale());
+        }
+        self.network = revision;
+        Ok(())
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -1077,6 +1100,10 @@ impl Standby {
         if !network::awake_at(self.network) {
             return Err(stale());
         }
+        self.confirm_files()
+    }
+
+    fn confirm_files(&self) -> io::Result<()> {
         if let Some(pool) = &self.pool {
             pool.check()?;
         }
@@ -1783,7 +1810,6 @@ pub(crate) mod tests {
         let access = Access {
             elevated: false,
             first: std::sync::Mutex::new(Some(first)),
-            #[cfg(windows)]
             project: Arc::new(|_, _| Err(stale())),
             authorize: Arc::new(move |b| {
                 (b.snapshot == snapshot && b.host == [1; 32])

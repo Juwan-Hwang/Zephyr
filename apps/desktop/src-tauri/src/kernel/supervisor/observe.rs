@@ -285,6 +285,19 @@ impl StabilityWindow {
         !self.interrupted()
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn fail_local_probes(&mut self) {
+        let now = std::time::Instant::now();
+        for (ms, result) in [(750, Health::Pending), (1500, Health::Restore)] {
+            assert!(self.evidence_current());
+            assert_eq!(
+                self.window
+                    .sample(self.change, now + Duration::from_millis(ms), false),
+                Ok(result)
+            );
+        }
+    }
+
     /// At most one probe in flight. A network notification drops the old
     /// future. Never add a timeout across sleep to the local failure count.
     pub async fn tick(&mut self) -> Option<Health> {

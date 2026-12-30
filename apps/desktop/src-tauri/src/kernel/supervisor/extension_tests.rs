@@ -2719,8 +2719,28 @@ fn assert_native_evidence(raw_info: &serde_json::Value) {
 #[tokio::test]
 #[ignore = "requires ZEPHYR_RELEASE_DIR with both pinned builds"]
 async fn official_bundled_native_managed_chain_restores_only_stable() -> TestResult {
+    bundled_chain(None).await?;
+    for event in [
+        WindowEvent::Unchanged,
+        WindowEvent::Routes(1),
+        WindowEvent::Routes(3),
+        WindowEvent::Wake,
+    ] {
+        bundled_chain(Some(event)).await?;
+    }
+    Ok(())
+}
+
+enum WindowEvent {
+    Unchanged,
+    Routes(u8),
+    Wake,
+}
+
+async fn bundled_chain(fail_native: Option<WindowEvent>) -> TestResult {
     use super::{
         bundled::tests::{exercise_local_rule, prior, start},
+        network,
         observe::StabilityWindow,
         recovery::{managed::ManagedCandidate, Rollback},
         retry::{RetryRequest, Standby},
@@ -2786,16 +2806,95 @@ async fn official_bundled_native_managed_chain_restores_only_stable() -> TestRes
         runtime.block_on(exercise_local_rule(proxy))?;
         runtime.block_on(prove_stream(tunnel))?;
         let mut applying = ready.begin(&mut store, pid)?;
-        let first_standby = applying.take_standby().unwrap();
+        let mut first_standby = applying.take_standby().unwrap();
         let live = applying.launch(&mut store, &supervisor, &mut first)?;
         let second = live.snapshot;
         let next_pid = live.child.identity();
-        let early = StabilityWindow::native(&live).unwrap();
+        let mut early = StabilityWindow::native(&live).unwrap();
         first.publish_replacing(live, (), Some(fallback))?;
         runtime.block_on(check_destination(mixed, &protected, true))?;
         let raw_info = published_info(&state.lock().unwrap());
         assert_native_evidence(&raw_info);
         let journal = store.read()?;
+        if let Some(event) = fail_native {
+            drop(store);
+            match event {
+                WindowEvent::Unchanged => (),
+                WindowEvent::Routes(count) => {
+                    for _ in 0..count {
+                        network::invalidate();
+                    }
+                }
+                WindowEvent::Wake => {
+                    network::power(true);
+                    assert!(!early.evidence_current());
+                    network::power(false);
+                }
+            }
+            if !early.evidence_current() {
+                assert!(first_standby.confirm(next_pid).is_err());
+                early.restart_observation();
+            }
+            early.fail_local_probes();
+            assert!(first_standby.needs_rollback_check(None).is_err());
+            assert!(first_standby
+                .needs_rollback_check(journal.active().unwrap().fallback)
+                .unwrap());
+            let plan = first_standby.project_bundled(None)?;
+            let active = || early.evidence_current();
+            // The live mixed listener must not be attributed to a stranger.
+            assert!(plan.revalidate_rollback(None, &active).is_err());
+            let stop = std::cell::Cell::new(false);
+            assert!(plan
+                .revalidate_rollback(next_pid, &|| !stop.replace(true))
+                .is_err());
+            assert!(stop.get());
+            assert_eq!(state.lock().unwrap().run_ref(), Some(middle.run));
+            runtime.block_on(check_destination(mixed, &protected, true))?;
+            plan.revalidate_rollback(next_pid, &active)?;
+            let mut writer = Store::acquire(root.path())?;
+            assert_eq!(writer.read()?, journal);
+            assert!(early.evidence_current());
+            first_standby.project_bundled(None)?.admit(next_pid)?;
+            let mut retiring = NativeOwner::capture_for(
+                &state,
+                middle.run.instance,
+                &|| false,
+                &|_| Ok(()),
+                Some(second),
+            )?;
+            let owner = ProcessOwner::rollback(early.change()).unwrap();
+            let claim = Rollback {
+                store: &mut writer,
+                expected: &journal,
+                owner,
+                supervisor: &supervisor,
+            }
+            .claim(&mut retiring, false)
+            .unwrap();
+            let published = Standby::restore(
+                Some(first_standby),
+                claim,
+                retiring,
+                &|_| panic!("native target cannot be the fallback"),
+                &|elevated| {
+                    assert!(!elevated);
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(published.id, stable.id);
+            assert_eq!(published.run, owner.run.durable().unwrap());
+            let released = writer.update(&writer.read()?, |j| j.release_restored(published))?;
+            assert!(released.active().is_none());
+            assert_eq!(released.resume(), zephyr_kernel::recovery::Resume::Normal);
+            let mut current = state.into_inner().unwrap();
+            assert_eq!(current.run_ref(), Some(owner.run));
+            runtime.block_on(exercise_local_rule(proxy))?;
+            current.take_process().unwrap().terminate()?;
+            return writer.require_retired();
+        }
         let mut host = ManagedSlot::capture_for(
             &state,
             middle.run.instance,

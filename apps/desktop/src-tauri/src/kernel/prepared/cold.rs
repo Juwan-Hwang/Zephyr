@@ -648,14 +648,10 @@ impl OrdinaryHost {
         first: Option<bundled::Fallback>,
     ) -> Arc<bundled::Access> {
         let handle = app.clone();
-        #[cfg(windows)]
         let host = Arc::new(self);
-        #[cfg(not(windows))]
-        let host = self;
         Arc::new(bundled::Access {
             elevated,
             first: std::sync::Mutex::new(first),
-            #[cfg(windows)]
             project: {
                 // Keep the original file identity across the stability window.
                 let prior = Arc::clone(&host);
