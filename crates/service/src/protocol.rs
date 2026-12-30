@@ -113,8 +113,9 @@ pub enum Response {
         start: StartCore,
         ticket: NonZeroU64,
     },
-    /// The core runs. `process_handle` is a handle to it, already duplicated
-    /// into the calling process (synchronize and limited query rights only).
+    /// On Windows `process_handle` is duplicated into the caller (synchronize
+    /// and limited query only). On Darwin it is the process start time in
+    /// microseconds. Only the service retains the actual child handle there.
     Started {
         kernel: KernelKind,
         instance: NonZeroU64,

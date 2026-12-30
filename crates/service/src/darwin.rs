@@ -18,6 +18,9 @@ mod lease;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub mod peer;
+mod snapshot;
+#[cfg(target_os = "macos")]
+pub use snapshot::Hosted;
 #[cfg(test)]
 pub(crate) mod tests;
 

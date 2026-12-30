@@ -16,6 +16,7 @@ zephyr-kernel = { path = "../kernel", default-features = false }
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 rustix = { version = "1", features = ["event", "fs", "net"] }
+tempfile = "3"
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["event", "fs", "net"] }

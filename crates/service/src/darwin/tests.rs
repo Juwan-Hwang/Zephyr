@@ -51,6 +51,7 @@ pub(crate) fn round_trip(start: &StartCore, inputs: &VerifiedInputs) -> Result<(
                     assert!(inputs.members().eq(copy.members()));
                     assert!(inputs.delivered() == copy.delivered());
                     assert!(inputs.startup() == copy.startup());
+                    snapshot::check_staging(&copy)?;
                     let running = Arc::clone(&flag);
                     Ok(move |lease| {
                         running.store(true, Ordering::SeqCst);
