@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tauri::{AppHandle, Manager as _};
+use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
 use tokio::sync::{watch, Notify, OnceCell};
 use zephyr_kernel::{
     compat::{renderer_supports, Compatibility, ReleaseHint},
@@ -707,14 +708,17 @@ pub(crate) async fn uninstall_kernel(
                 return Err("KERNEL_STORE_BUSY");
             }
         }
-        let result = remove_build(
-            &store,
-            &directory,
-            kind,
-            latest_tag,
-            archive_sha256.as_deref(),
-            cleanup_only,
-        );
+        let result = match latest_tag {
+            Some(tag) => remove_update(
+                &store,
+                &directory,
+                kind,
+                &tag,
+                archive_sha256.as_deref(),
+                cleanup_only,
+            ),
+            None => remove_pin(&app, &store, &directory, kind),
+        };
         let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
         state.inventory.remove(&kind);
         state.removing.remove(&kind);
@@ -725,26 +729,67 @@ pub(crate) async fn uninstall_kernel(
     .map_err(|_join| "KERNEL_STORE_UNAVAILABLE")?
 }
 
-fn remove_build(
+fn remove_pin(
+    app: &AppHandle,
     store: &Installations,
     directory: &std::path::Path,
     kind: KernelKind,
-    latest_tag: Option<String>,
+) -> Result<(), &'static str> {
+    let paths = resolve_app_paths(app).map_err(|_paths| "KERNEL_PROFILE_UNAVAILABLE")?;
+    let retired = crate::core_manager::core::config_manager::retire_profile_pin(
+        &paths,
+        kind,
+        |names| {
+            let pages = names.chunks(8);
+            let total = pages.len();
+            pages.enumerate().all(|(index, page)| {
+                let list = page.iter().map(|name| format!("{name:?}")).collect::<Vec<_>>().join("\n");
+                let message = format!(
+                    "Uninstall the pinned {} build?\n\nThese profiles explicitly use it ({}/{total}):\n{list}\n\nTheir settings will be kept. They may need to download the kernel again before they can start.",
+                    kind.id(), index + 1
+                );
+                app.dialog().message(message).title("Zephyr")
+                    .buttons(MessageDialogButtons::OkCancel).blocking_show()
+            })
+        },
+        || zephyr_kernel_install::uninstall(directory, kind),
+    )?;
+    match retired {
+        None => Ok(()),
+        Some(result) => finish_removal(store, directory, kind, None, result),
+    }
+}
+
+fn remove_update(
+    store: &Installations,
+    directory: &std::path::Path,
+    kind: KernelKind,
+    tag: &str,
     archive_sha256: Option<&str>,
     cleanup_only: Option<bool>,
 ) -> Result<(), &'static str> {
-    let selected = latest_tag
-        .as_deref()
-        .map(|tag| recovery::select(directory, kind, tag, archive_sha256, cleanup_only))
-        .transpose()?;
-    let retired = match &selected {
-        Some(update) => update.uninstall(directory),
-        None => zephyr_kernel_install::uninstall(directory, kind),
-    };
+    let update = recovery::select(directory, kind, tag, archive_sha256, cleanup_only)?;
+    finish_removal(
+        store,
+        directory,
+        kind,
+        Some(&update),
+        update.uninstall(directory),
+    )
+}
+
+fn finish_removal(
+    store: &Installations,
+    directory: &std::path::Path,
+    kind: KernelKind,
+    selected: Option<&zephyr_kernel_install::UpdateSlot>,
+    retired: std::io::Result<zephyr_kernel_install::RetiredBuild>,
+) -> Result<(), &'static str> {
     if retired.is_ok() {
+        let latest_tag = selected.map(|update| update.tag().to_owned());
         let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
         state.inventory.remove(&kind);
-        let affected = selected.as_ref().is_none_or(|update| {
+        let affected = selected.is_none_or(|update| {
             !update.retired()
                 && state
                     .updates

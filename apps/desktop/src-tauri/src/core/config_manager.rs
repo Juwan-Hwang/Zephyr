@@ -222,6 +222,63 @@ fn list_profiles(paths: &super::AppPaths, default: KernelSelection) -> Vec<Confi
     configs
 }
 
+// A partial listing or a stale backup cannot authorize a destructive action.
+fn kernel_overrides(
+    paths: &super::AppPaths,
+    kind: zephyr_kernel::KernelKind,
+) -> Result<Vec<String>, &'static str> {
+    const UNAVAILABLE: &str = "KERNEL_PROFILE_UNAVAILABLE";
+    let metadata: super::crypto::ProfilesMetadata =
+        match super::crypto::read_metadata_raw(paths).map_err(|_read| UNAVAILABLE)? {
+            None => return Ok(Vec::new()),
+            Some((_, true)) => return Err(UNAVAILABLE),
+            Some((raw, false)) => serde_json::from_value(raw).map_err(|_decode| UNAVAILABLE)?,
+        };
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&paths.profiles_dir).map_err(|_dir| UNAVAILABLE)? {
+        let path = entry.map_err(|_read| UNAVAILABLE)?.path();
+        path.symlink_metadata().map_err(|_stat| UNAVAILABLE)?;
+        if !is_profile_entry(&path) {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .ok_or(UNAVAILABLE)?;
+        if name != "run_config.yaml"
+            && metadata_for_config(&metadata, &paths.profiles_dir, name)
+                .is_some_and(|record| record.kernel == Some(kind))
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
+pub(crate) fn retire_profile_pin<T>(
+    paths: &super::AppPaths,
+    kind: zephyr_kernel::KernelKind,
+    ask: impl FnOnce(&[String]) -> bool,
+    retire: impl FnOnce() -> T,
+) -> Result<Option<T>, &'static str> {
+    let guard = lock_metadata();
+    let names = kernel_overrides(paths, kind)?;
+    if names.is_empty() {
+        return Ok(Some(retire()));
+    }
+    drop(guard);
+    if !ask(&names) {
+        return Ok(None);
+    }
+    // Keep writers out through the lease check and atomic retirement only.
+    let _guard = lock_metadata();
+    if kernel_overrides(paths, kind)? != names {
+        return Err("KERNEL_PROFILE_CHANGED");
+    }
+    Ok(Some(retire()))
+}
+
 /// Whether a `profiles` directory entry is a YAML profile.
 ///
 /// Directories are not profiles, even when they carry a YAML extension. A
@@ -1732,6 +1789,61 @@ fn rename_config_blocking(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_kernel_removal_rechecks_explicit_overrides_and_never_edits_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::super::AppPaths {
+            profiles_dir: dir.path().to_owned(),
+            core_dir: dir.path().to_owned(),
+            app_data_dir: dir.path().to_owned(),
+        };
+        let kind = zephyr_kernel::KernelKind::SingBox;
+        let path = dir.path().join("metadata.json");
+        for name in ["inactive.yaml", "default.yml", "other.yaml"] {
+            fs::write(dir.path().join(name), "rules: []").unwrap();
+        }
+        let metadata = serde_json::json!({"configs": {
+            "inactive.yaml": {"kernel":kind}, "other.yaml": {"kernel":"mihomo"},
+            "deleted.yaml": {"kernel":kind}
+        }})
+        .to_string();
+        assert_eq!(
+            retire_profile_pin(&paths, kind, |_| panic!(), || 1),
+            Ok(Some(1))
+        );
+        fs::write(&path, &metadata).unwrap();
+        let default = KernelSelection::MIHOMO.for_profile(Some(kind));
+        assert!(list_profiles(&paths, default)
+            .iter()
+            .take(2)
+            .all(|p| p.effective_kernel == Some(default)));
+        let confirm = |names: &[String]| {
+            assert_eq!(names, ["inactive.yaml"]);
+            true
+        };
+        assert_eq!(
+            retire_profile_pin(&paths, kind, |_| false, || panic!()),
+            Ok(None)
+        );
+        assert_eq!(retire_profile_pin(&paths, kind, confirm, || 2), Ok(Some(2)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), metadata);
+        let changed = |names: &[String]| {
+            let _guard = lock_metadata();
+            fs::write(dir.path().join("deleted.yaml"), "rules: []").unwrap();
+            confirm(names)
+        };
+        assert_eq!(
+            retire_profile_pin(&paths, kind, changed, || panic!()),
+            Err("KERNEL_PROFILE_CHANGED")
+        );
+        fs::write(dir.path().join("metadata.json.bak"), &metadata).unwrap();
+        fs::write(&path, "broken").unwrap();
+        assert_eq!(
+            retire_profile_pin(&paths, kind, |_| panic!(), || panic!()),
+            Err("KERNEL_PROFILE_UNAVAILABLE")
+        );
+    }
 
     #[test]
     fn profile_kernel_listing_preserves_files_and_isolates_unknown_metadata() {

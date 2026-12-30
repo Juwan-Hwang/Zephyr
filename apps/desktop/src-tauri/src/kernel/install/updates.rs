@@ -79,11 +79,11 @@ async fn retiring_one_archive_rechecks_the_other_under_the_same_tag() -> TestRes
             assert!(state.updates.is_empty());
             drop(state);
         }
-        remove_build(
+        remove_update(
             &store,
             root,
             KIND,
-            Some(TAG.into()),
+            TAG,
             Some(a.archive_sha256()),
             Some(false),
         )?;
