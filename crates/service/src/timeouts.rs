@@ -106,6 +106,7 @@ mod tests {
             instance: std::num::NonZeroU64::MIN,
             build: [0; 32],
             delivery: [0; 32],
+            startup: crate::protocol::Startup::Delivered,
         };
         assert_eq!(
             request_timeout(&Request::PrepareCore(start.clone())),

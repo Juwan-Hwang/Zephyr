@@ -158,7 +158,9 @@ impl Snapshot {
             write(&bin.join(name), contents)?;
         }
         let command = inputs.command(&bin, &home)?;
-        write(&command.config, inputs.delivered())?;
+        // Check policy against the original, but never expose an inbound
+        // before rollback has proved the restored mode and selections.
+        write(&command.config, inputs.startup())?;
         Ok(Self {
             _directory: directory,
             primary,

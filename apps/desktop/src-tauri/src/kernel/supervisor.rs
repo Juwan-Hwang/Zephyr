@@ -650,6 +650,7 @@ fn service_preparation_requires_the_exact_build_and_delivery() {
         instance: std::num::NonZeroU64::MIN,
         build: [1; 32],
         delivery: [2; 32],
+        startup: zephyr_service::protocol::Startup::Delivered,
     };
     assert!(service_prepared(&expected, &Response::Prepared(expected.clone())).is_ok());
     let ticket = std::num::NonZeroU64::MIN;
@@ -666,6 +667,10 @@ fn service_preparation_requires_the_exact_build_and_delivery() {
     assert!(service_confirmed(&expected, Some(other), None, &confirmed).is_err());
     assert!(service_confirmed(&expected, None, Some(ticket), &confirmed).is_err());
     for changed in [
+        StartCore {
+            startup: zephyr_service::protocol::Startup::ControllerOnly([5; 32]),
+            ..expected
+        },
         StartCore {
             build: [3; 32],
             ..expected
@@ -703,6 +708,7 @@ fn service_rollback_only_restages_an_explicit_budget_refusal() {
         instance: NonZeroU64::MAX,
         build: [1; 32],
         delivery: [2; 32],
+        startup: zephyr_service::protocol::Startup::Delivered,
     };
     let calls = std::cell::Cell::new(0);
     let check = |reply| {

@@ -13,6 +13,25 @@ pub struct SpeedTest<'a> {
     pub port: u16,
 }
 
+/// For reproducing a closed document only. `owned` still checks every
+/// field, and only the desktop can supply the independent credentials.
+pub(super) fn shape<'a>(source: &'a Yaml, listener: &'a Yaml) -> Option<SpeedTest<'a>> {
+    let group = source
+        .get("proxy-groups")?
+        .as_sequence()?
+        .iter()
+        .find(|item| item.get("name").and_then(Yaml::as_str) == Some(GROUP))?;
+    let [user] = listener.get("users")?.as_sequence()?.as_slice() else {
+        return None;
+    };
+    Some(SpeedTest {
+        owner: group.get("x-zephyr-owner")?.as_str()?,
+        username: user.get("username")?.as_str()?,
+        password: user.get("password")?.as_str()?,
+        port: u16::try_from(listener.get("port")?.as_u64()?).ok()?,
+    })
+}
+
 impl SpeedTest<'_> {
     /// A private selector may only serve the authenticated host listener.
     /// Check resolved values, including aliases and escaped rule targets.

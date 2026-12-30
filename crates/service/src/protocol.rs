@@ -16,8 +16,8 @@ use std::num::NonZeroU64;
 use zephyr_kernel::KernelKind;
 
 /// Bumped whenever a request or response changes shape or meaning.
-// v9 requires the installation's primary lease for bundled launches too.
-pub const PROTOCOL_VERSION: u32 = 9;
+// v10 binds controller-only rollback to both the original and startup bytes.
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// The first revision retires the failed target, the second publishes the
 /// fallback. Use the same reservation even if the target fails before publish.
@@ -69,6 +69,14 @@ pub enum Request {
     Status {},
 }
 
+/// The host must derive the alternate document itself, not accept a second file.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Startup {
+    Delivered,
+    ControllerOnly([u8; 32]),
+}
+
 /// Bind a managed start to the prepared build and delivered bytes. Digests
 /// guard against changes after preparation. The host must independently
 /// check the trusted build pins, companions, caller and managed paths.
@@ -80,6 +88,7 @@ pub struct StartCore {
     pub instance: NonZeroU64,
     pub build: [u8; 32],
     pub delivery: [u8; 32],
+    pub startup: Startup,
 }
 
 impl std::fmt::Debug for StartCore {
@@ -281,7 +290,8 @@ pub fn decode_response(line: &[u8]) -> Result<Response, FrameError> {
 mod tests {
     use super::{
         compatibility, decode_request, decode_response, encode, read_frame, Compatibility,
-        ErrorCode, FrameError, Request, Response, StartCore, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+        ErrorCode, FrameError, Request, Response, StartCore, Startup, MAX_FRAME_BYTES,
+        PROTOCOL_VERSION,
     };
     use super::{KernelKind, NonZeroU64};
     use std::io::{BufReader, Cursor};
@@ -302,6 +312,7 @@ mod tests {
             instance: NonZeroU64::MIN,
             build: [43; 32],
             delivery: [97; 32],
+            startup: Startup::Delivered,
         };
         assert!(!format!("{start:?}").contains("97"));
         for request in [
@@ -337,6 +348,7 @@ mod tests {
             instance: NonZeroU64::MIN,
             build: [8; 32],
             delivery: [9; 32],
+            startup: Startup::ControllerOnly([5; 32]),
         });
         let mut object = serde_json::to_value(request)?;
         for field in ["args", "exe", "log_path", "core_dir", "native"] {
@@ -350,7 +362,7 @@ mod tests {
                 map.remove(field);
             }
         }
-        for field in ["kernel", "build", "delivery", "instance"] {
+        for field in ["kernel", "build", "delivery", "instance", "startup"] {
             let mut missing = object.clone();
             if let Some(map) = missing.as_object_mut() {
                 map.remove(field);
@@ -372,6 +384,7 @@ mod tests {
                 instance: NonZeroU64::MIN,
                 build: [1; 32],
                 delivery: [2; 32],
+                startup: Startup::Delivered,
             }),
             Response::Confirmed {
                 start: StartCore {
@@ -379,6 +392,7 @@ mod tests {
                     instance: NonZeroU64::MIN,
                     build: [3; 32],
                     delivery: [4; 32],
+                    startup: Startup::ControllerOnly([6; 32]),
                 },
                 ticket: NonZeroU64::MAX,
             },
@@ -417,7 +431,7 @@ mod tests {
             protocol: PROTOCOL_VERSION,
         })
         .unwrap_or_default();
-        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":8}\n");
+        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":10}\n");
         let line = encode(&Response::Error {
             code: ErrorCode::ProtocolMismatch,
         })

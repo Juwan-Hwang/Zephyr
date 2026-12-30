@@ -61,6 +61,7 @@ fn start(instance: NonZeroU64) -> StartCore {
         instance,
         build: [1; 32],
         delivery: [2; 32],
+        startup: crate::protocol::Startup::Delivered,
     }
 }
 fn launch(client: &mut Client, instance: NonZeroU64, handle: &Arc<Handle>) -> Response {
@@ -380,7 +381,7 @@ fn only_the_preparing_pipe_can_consume_its_snapshot_after_the_old_exit() {
 fn stale_expired_or_changed_snapshots_cannot_launch_or_retry() {
     let account = Arc::default();
     let handle = Arc::default();
-    for case in 0..6 {
+    for case in 0..7 {
         let mut client = open(&account);
         let mut changed = start(FIRST);
         assert_eq!(
@@ -393,6 +394,7 @@ fn stale_expired_or_changed_snapshots_cannot_launch_or_retry() {
             2 => changed.build = [3; 32],
             3 => changed.delivery = [4; 32],
             4 => assert_eq!(account.stop_all(), Ok(false)),
+            5 => changed.startup = crate::protocol::Startup::ControllerOnly([5; 32]),
             _ => {
                 if let Some(prepared) = &mut client.prepared {
                     prepared.created -= PREPARED_TTL;
@@ -487,6 +489,12 @@ fn delayed_rollback_rechecks_the_same_pipe_and_bytes_once_before_stop() -> Resul
             Err(ErrorCode::Occupied)
         );
         let mut changed = fallback.clone();
+        changed.startup = crate::protocol::Startup::ControllerOnly([9; 32]);
+        assert_eq!(
+            send(&mut backup, renew(&changed, ticket), &restored),
+            denied
+        );
+        changed.startup = fallback.startup;
         changed.delivery = [8; 32];
         assert_eq!(
             send(&mut backup, renew(&changed, ticket), &restored),

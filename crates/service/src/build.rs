@@ -1,6 +1,6 @@
 //! Host-owned build pins. Only the buffers that pass verification are exposed
 //! for staging. Reopening a caller-writable path after verification is unsafe.
-use crate::protocol::{ErrorCode, StartCore};
+use crate::protocol::{ErrorCode, StartCore, Startup};
 use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeMap, num::NonZeroU64, path::Path};
 use zephyr_kernel::{
@@ -33,7 +33,43 @@ impl StartCore {
             instance,
             build: digest,
             delivery: Sha256::digest(delivered).into(),
+            startup: Startup::Delivered,
         })
+    }
+
+    /// Bind the desktop's independently self-checked controller-only input.
+    /// Only the original document is ever sent for staging.
+    pub fn bundled_rollback(
+        instance: NonZeroU64,
+        build: &BuildIdentity,
+        delivered: &[u8],
+        closed: &[u8],
+    ) -> Result<Self, ErrorCode> {
+        if build.kind != KernelKind::Mihomo || !(1..=MAX_CONFIG_BYTES).contains(&closed.len()) {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        let mut request = Self::managed(instance, build, delivered)?;
+        request.startup = Startup::ControllerOnly(Sha256::digest(closed).into());
+        Ok(request)
+    }
+
+    fn verify_startup(&self, delivered: &[u8]) -> Result<Option<Vec<u8>>, ErrorCode> {
+        match self.startup {
+            Startup::Delivered => Ok(None),
+            Startup::ControllerOnly(expected) => {
+                if self.kernel != KernelKind::Mihomo {
+                    return Err(ErrorCode::PolicyDenied);
+                }
+                let closed = zephyr_kernel::mihomo::RollbackPorts::private_startup(delivered)
+                    .ok_or(ErrorCode::PolicyDenied)?;
+                if !(1..=MAX_CONFIG_BYTES).contains(&closed.len())
+                    || <[u8; 32]>::from(Sha256::digest(&closed)) != expected
+                {
+                    return Err(ErrorCode::InvalidRequest);
+                }
+                Ok(Some(closed))
+            }
+        }
     }
 }
 
@@ -43,6 +79,7 @@ pub struct VerifiedInputs {
     plan: InstallPlan,
     members: BTreeMap<String, Vec<u8>>,
     delivered: Vec<u8>,
+    closed: Option<Vec<u8>>,
 }
 
 impl VerifiedInputs {
@@ -61,6 +98,7 @@ impl VerifiedInputs {
         if !request.kernel.permits_private_tun(&delivered) {
             return Err(ErrorCode::PolicyDenied);
         }
+        let closed = request.verify_startup(&delivered)?;
         let preliminary = match request.kernel {
             KernelKind::Xray => return Err(ErrorCode::PolicyDenied),
             KernelKind::Mihomo => Mihomo::plan_install(Channel::Pinned),
@@ -107,6 +145,7 @@ impl VerifiedInputs {
             plan,
             members,
             delivered,
+            closed,
         })
     }
 
@@ -120,6 +159,11 @@ impl VerifiedInputs {
     #[must_use]
     pub fn delivered(&self) -> &[u8] {
         &self.delivered
+    }
+
+    #[must_use]
+    pub fn startup(&self) -> &[u8] {
+        self.closed.as_deref().unwrap_or(&self.delivered)
     }
 
     pub fn command(&self, bin: &Path, home: &Path) -> Result<PrivilegedCommand, ErrorCode> {
@@ -154,6 +198,7 @@ mod tests {
                 instance: NonZeroU64::MIN,
                 build: Sha256::digest(bytes).into(),
                 delivery: Sha256::digest(config).into(),
+                startup: Startup::Delivered,
             };
             let mut opened = 0;
             let mut read = |_: &InstallPlan, _: &str, _: usize| {
@@ -194,6 +239,7 @@ mod tests {
                 instance: NonZeroU64::MIN,
                 build: [0; 32],
                 delivery: Sha256::digest(delivered).into(),
+                startup: Startup::Delivered,
             };
             let mut opened = false;
             let result = VerifiedInputs::read(&request, delivered.to_vec(), |_, _, _| {
@@ -203,6 +249,43 @@ mod tests {
             assert!(matches!(result, Err(ErrorCode::PolicyDenied)));
             assert!(!opened);
         }
+    }
+
+    #[test]
+    fn controller_only_requires_the_exact_host_derivation_before_build_io() -> Result<(), ErrorCode>
+    {
+        let config = delivery(KernelKind::Mihomo);
+        let plan = zephyr_kernel::mihomo::RollbackPorts::for_private_tun(config, None)
+            .ok_or(ErrorCode::PolicyDenied)?;
+        let mut request = StartCore {
+            kernel: KernelKind::Mihomo,
+            instance: NonZeroU64::MIN,
+            build: [1; 32],
+            delivery: Sha256::digest(config).into(),
+            startup: Startup::ControllerOnly(Sha256::digest(plan.closed()).into()),
+        };
+        assert_eq!(
+            request.verify_startup(config)?.as_deref(),
+            Some(plan.closed())
+        );
+        for (kernel, bytes, expected) in [
+            (KernelKind::Mihomo, config, ErrorCode::InvalidRequest),
+            (KernelKind::Mihomo, plan.closed(), ErrorCode::PolicyDenied),
+            (
+                KernelKind::SingBox,
+                delivery(KernelKind::SingBox),
+                ErrorCode::PolicyDenied,
+            ),
+        ] {
+            request.kernel = kernel;
+            request.delivery = Sha256::digest(bytes).into();
+            request.startup = Startup::ControllerOnly(request.delivery);
+            let result = VerifiedInputs::read(&request, bytes.to_vec(), |_, _, _| {
+                Err(ErrorCode::CoreMissing)
+            });
+            assert_eq!(result.err(), Some(expected));
+        }
+        Ok(())
     }
 
     #[test]
@@ -244,9 +327,30 @@ mod tests {
             let inputs = VerifiedInputs::read(&request, config.to_vec(), read)?;
             assert_eq!(inputs.members().count(), plan.files.len());
             assert_eq!(inputs.delivered(), config);
+            assert_eq!(inputs.startup(), config);
             let command = inputs.command(parent, &parent.join("private"))?;
             assert_eq!(command.launch.program, parent.join(plan.install_name));
             assert_eq!(command.launch.cwd, Some(parent.join("private")));
+            if kernel == KernelKind::Mihomo {
+                let ports = zephyr_kernel::mihomo::RollbackPorts::for_private_tun(config, None)
+                    .ok_or(ErrorCode::PolicyDenied)?;
+                let restore = StartCore::bundled_rollback(
+                    NonZeroU64::MIN,
+                    &identity,
+                    config,
+                    ports.closed(),
+                )?;
+                assert_ne!(request, restore);
+                let rollback = VerifiedInputs::read(&restore, config.to_vec(), read)?;
+                assert_eq!(rollback.delivered(), config);
+                assert_eq!(rollback.startup(), ports.closed());
+                assert_ne!(rollback.startup(), config);
+            } else {
+                assert!(
+                    StartCore::bundled_rollback(NonZeroU64::MIN, &identity, config, config)
+                        .is_err()
+                );
+            }
             if !plan.companions.is_empty() {
                 let wrong = VerifiedInputs::read(&request, config.to_vec(), |p, name, limit| {
                     if name == p.install_name {

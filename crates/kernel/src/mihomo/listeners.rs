@@ -1,4 +1,4 @@
-//! All sockets the ordinary rollback must reacquire, including those which
+//! All sockets a bundled rollback must reacquire, including those which
 //! are unused by both the next target and the process being displaced.
 use crate::{
     control::{ProxyEndpoint, ProxyScheme},
@@ -12,13 +12,13 @@ use std::{
 
 type Sockets = BTreeSet<(SocketAddr, NativeTransport)>;
 
-/// A rollback starts with its authenticated controller alone. Only the
-/// pinned primary's three independently patchable ports can be reopened
-/// without reloading the document and losing the restored choices.
+/// Start with the authenticated controller alone. Reopen the three proxy
+/// ports and, only on a verified host, the device without a full reload.
 pub struct RollbackPorts {
     closed: String,
     ports: [u16; 3],
     mode: crate::control::Mode,
+    tun: bool,
 }
 
 impl RollbackPorts {
@@ -34,8 +34,59 @@ impl RollbackPorts {
     /// the hidden group so verification still covers the entire topology.
     #[must_use]
     pub fn for_host(delivered: &[u8], speed: Option<&super::SpeedTest<'_>>) -> Option<Self> {
+        Self::derive(delivered, speed, false)
+    }
+
+    /// The caller must separately establish device ownership and authorize
+    /// the original delivery. A closed document alone never authorizes TUN.
+    #[must_use]
+    pub fn for_private_tun(delivered: &[u8], speed: Option<&super::SpeedTest<'_>>) -> Option<Self> {
+        if !crate::KernelKind::Mihomo.permits_private_tun(delivered) {
+            return None;
+        }
+        if let Some(proof) = speed {
+            if !proof.isolated(std::str::from_utf8(delivered).ok()?) {
+                return None;
+            }
+        }
+        Self::derive(delivered, speed, true)
+    }
+
+    /// Reproduce only the startup bytes inside the privileged host. The
+    /// shape of a diagnostic listener is not proof of desktop ownership.
+    /// The desktop must also bind its independently checked startup digest.
+    #[must_use]
+    pub fn private_startup(delivered: &[u8]) -> Option<Vec<u8>> {
+        let document: Value = serde_yaml::from_slice(delivered).ok()?;
+        let speed = match document.get("listeners").map(Value::as_sequence) {
+            None => None,
+            Some(list) => match list?.as_slice() {
+                [] => None,
+                [listener] => Some(super::speed::shape(&document, listener)?),
+                _ => return None,
+            },
+        };
+        Some(
+            Self::for_private_tun(delivered, speed.as_ref())?
+                .closed
+                .into_bytes(),
+        )
+    }
+
+    fn derive(delivered: &[u8], speed: Option<&super::SpeedTest<'_>>, tun: bool) -> Option<Self> {
         let mut expected = super::rollback_document(delivered)?;
         let mut document: Value = serde_yaml::from_slice(delivered).ok()?;
+        if tun {
+            // v1.19.35 keeps LastTunConf even when disabled. Change only
+            // enable; the later PATCH reuses the exact device and routes.
+            for tree in [&mut expected, &mut document] {
+                let enable = tree.get_mut("tun")?.get_mut("enable")?;
+                if !enable.as_bool()? {
+                    return None;
+                }
+                *enable = Value::Bool(false);
+            }
+        }
         if let Some(proof) = speed {
             super::speed::owned(&expected, proof)?;
             super::speed::owned(&document, proof)?;
@@ -87,6 +138,7 @@ impl RollbackPorts {
                 closed,
                 ports,
                 mode,
+                tun,
             })
     }
 
@@ -102,11 +154,14 @@ impl RollbackPorts {
 
     #[must_use]
     pub fn open(&self) -> crate::ClashRequest {
-        let body = Self::KEYS
+        let mut body: serde_json::Map<_, _> = Self::KEYS
             .into_iter()
             .zip(self.ports)
             .map(|(key, number)| (key.to_owned(), serde_json::Value::from(number)))
             .collect();
+        if self.tun {
+            body.insert("tun".to_owned(), serde_json::json!({"enable": true}));
+        }
         crate::ClashRequest {
             method: crate::HttpMethod::Patch,
             path: "/configs".to_owned(),
@@ -143,6 +198,30 @@ pub fn rollback_listeners(
     secret: &str,
     proxy: ProxyEndpoint,
 ) -> Option<Sockets> {
+    listeners(delivered, controller, secret, proxy, false)
+}
+
+/// Verify the sockets in addition to, not instead of, the TUN device.
+#[must_use]
+pub fn private_tun_listeners(
+    delivered: &str,
+    controller: u16,
+    secret: &str,
+    proxy: ProxyEndpoint,
+) -> Option<Sockets> {
+    if !crate::KernelKind::Mihomo.permits_private_tun(delivered.as_bytes()) {
+        return None;
+    }
+    listeners(delivered, controller, secret, proxy, true)
+}
+
+fn listeners(
+    delivered: &str,
+    controller: u16,
+    secret: &str,
+    proxy: ProxyEndpoint,
+    tun: bool,
+) -> Option<Sockets> {
     let document = super::rollback_document(delivered.as_bytes())?;
     let root = document.as_mapping()?;
     let local = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -167,12 +246,12 @@ pub fn rollback_listeners(
         ]
         .iter()
         .any(|key| root.contains_key(*key))
-        || ["tun", "tuic-server"].iter().any(|key| {
-            root.get(*key).is_some_and(|v| {
-                v.get("enable")
-                    .is_none_or(|flag| flag.as_bool() != Some(false))
-            })
-        })
+        || root
+            .get("tun")
+            .is_some_and(|v| v.get("enable").and_then(Value::as_bool) != Some(tun))
+        || root
+            .get("tuic-server")
+            .is_some_and(|v| v.get("enable").and_then(Value::as_bool) != Some(false))
     {
         return None;
     }
@@ -237,6 +316,59 @@ fn secondary(root: &serde_yaml::Mapping, sockets: &mut Sockets) -> Option<()> {
 mod tests {
     use super::*;
 
+    const SECRET: &str = "abcdefghijklmnopqrstuvwxyz012345";
+
+    #[test]
+    fn private_rollback_closes_device_and_ports_without_changing_routes() -> Result<(), &'static str>
+    {
+        let document = format!("{}port: 8001\nsocks-port: 8002\ntun: {{enable: true, device: zephyr, strict-route: true, auto-route: true}}\nmode: global\nrules: ['MATCH,REJECT']\n", BASE.replace("test", SECRET));
+        let bytes = document.as_bytes();
+        let proxy = ProxyEndpoint::http(7890);
+        assert!(RollbackPorts::prepare(bytes).is_none());
+        assert!(rollback_listeners(&document, 9090, SECRET, proxy).is_none());
+        let ports = RollbackPorts::for_private_tun(bytes, None).ok_or("private plan")?;
+        assert_eq!(
+            RollbackPorts::private_startup(bytes).as_deref(),
+            Some(ports.closed())
+        );
+        assert!(!crate::KernelKind::Mihomo.permits_private_tun(ports.closed()));
+        let mut expected: Value = serde_yaml::from_slice(bytes).map_err(|_parse| "original")?;
+        expected["tun"]["enable"] = Value::Bool(false);
+        for key in RollbackPorts::KEYS {
+            expected[key] = Value::from(0);
+        }
+        assert_eq!(
+            serde_yaml::from_slice::<Value>(ports.closed()).ok(),
+            Some(expected)
+        );
+        assert_eq!(
+            ports.open().body,
+            Some(serde_json::json!({
+                "port":8001, "socks-port":8002, "mixed-port":7890, "tun":{"enable":true}
+            }))
+        );
+        assert_eq!(
+            private_tun_listeners(&document, 9090, SECRET, proxy)
+                .ok_or("sockets")?
+                .len(),
+            6
+        );
+        assert!(private_tun_listeners(&document, 9090, "other", proxy).is_none());
+        assert!(private_tun_listeners(&document, 9091, SECRET, proxy).is_none());
+        for rejected in [
+            document.replace(SECRET, "short"),
+            document.replace("enable: true", "enable: false"),
+            format!("{document}allow-lan: true"),
+            format!("{document}dns: {{enable: true, listen: '127.0.0.1:5053'}}"),
+            format!("{document}listeners: [{{type: http, port: 8888, listen: 127.0.0.1}}]"),
+            format!("{document}rule-providers: {{}}"),
+        ] {
+            assert!(RollbackPorts::for_private_tun(rejected.as_bytes(), None).is_none());
+            assert!(RollbackPorts::private_startup(rejected.as_bytes()).is_none());
+        }
+        Ok(())
+    }
+
     #[test]
     fn only_the_exact_host_diagnostic_listener_can_stay_offline() -> Result<(), &'static str> {
         let proof = crate::mihomo::SpeedTest {
@@ -259,6 +391,26 @@ mod tests {
             .and_then(Value::as_sequence)
             .is_some_and(Vec::is_empty));
         assert!(closed.get("proxy-groups").is_some());
+        let hosted = format!(
+            "{}tun: {{enable: true}}\n",
+            source.replace("secret: test", &format!("secret: {SECRET}"))
+        );
+        let hosted_plan =
+            RollbackPorts::for_private_tun(hosted.as_bytes(), Some(&proof)).ok_or("hosted plan")?;
+        assert_eq!(
+            RollbackPorts::private_startup(hosted.as_bytes()).as_deref(),
+            Some(hosted_plan.closed())
+        );
+        assert!(RollbackPorts::for_private_tun(hosted.as_bytes(), None).is_none());
+        assert!(RollbackPorts::for_private_tun(
+            hosted.replace("private", "changed").as_bytes(),
+            Some(&proof)
+        )
+        .is_none());
+        assert!(RollbackPorts::private_startup(
+            hosted.replace("udp: false", "udp: true").as_bytes()
+        )
+        .is_none());
         for (before, after) in [
             ("private", "another"),
             ("injected", "other"),
