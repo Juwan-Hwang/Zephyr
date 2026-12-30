@@ -169,7 +169,7 @@ impl Candidate {
         }
         if !input.launch.arguments.is_empty()
             || input.launch.elevated != binding.elevated
-            || binding.elevated && (!cfg!(windows) || self.audited.private_tun().is_none())
+            || binding.elevated && super::hosted_tun(&self.audited).is_none()
         {
             return Err(io::ErrorKind::Unsupported.into());
         }

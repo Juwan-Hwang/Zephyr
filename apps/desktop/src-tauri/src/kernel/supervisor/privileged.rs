@@ -4,6 +4,7 @@ use super::{
     delivery::Tunnel, lock, monitor, ManagedChild, PreparedService, ProcessOwner, Registration,
     Supervisor,
 };
+use crate::kernel::providers::hosted_tun;
 use std::{
     io,
     num::NonZeroU64,
@@ -28,8 +29,7 @@ impl Hosted {
         let app = root.parent().ok_or(io::ErrorKind::InvalidInput)?;
         if root != app.join("kernels")
             || !checked.checked_managed(config)
-            || config.private_tun().is_none()
-            || config.fake_ip_pool().is_some()
+            || hosted_tun(config).is_none()
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -72,12 +72,10 @@ impl Hosted {
         if expected != prepared.request
             || expected.kernel != KernelKind::SingBox
             || !checked.checked_managed(config)
-            || config.fake_ip_pool().is_some()
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let plan = config
-            .private_tun()
+        let plan = hosted_tun(config)
             .ok_or(io::ErrorKind::PermissionDenied)?
             .clone();
         // Revalidate the launch pins, but never execute a local command or

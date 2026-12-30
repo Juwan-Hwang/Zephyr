@@ -28,6 +28,14 @@ use zephyr_kernel_install::{read_provider_file, CheckedConfig, ProbedBuild, Prov
 const PROVIDER_BYTES: usize = 32 * 1024 * 1024;
 const RULE_BYTES: usize = 128 * 1024 * 1024;
 
+/// Eligibility of the delivered bytes only. The host still requires an
+/// explicit grant, the pinned installation and a live service reservation.
+pub(super) fn hosted_tun(config: &managed::AuditedConfig) -> Option<&managed::TunPlan> {
+    config
+        .private_tun()
+        .filter(|plan| cfg!(windows) && plan.strict_route && config.fake_ip_pool().is_none())
+}
+
 /// Never pass this object over IPC. Grants are independent of subscription data.
 pub struct Policy {
     profile: String,

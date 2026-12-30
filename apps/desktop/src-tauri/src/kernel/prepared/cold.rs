@@ -1,5 +1,5 @@
 //! A sealed delivery proves what ran. To resume it the host must still
-//! authorize the same profile, preferences and unprivileged installation.
+//! authorize the same profile, preferences, installation and launch host.
 use super::{managed::Request, providers::recovery::Binding, AppHandle, Base, Issue};
 use crate::{
     core_manager::core::{
@@ -68,6 +68,11 @@ pub(super) fn switch_to(
     override_kind: Option<KernelKind>,
     target: KernelKind,
 ) -> Option<Revision> {
+    // A bundled handoff reuses the ordinary primary's injected listeners.
+    // It cannot confer authority for a service-managed device or vice versa.
+    if !super::supports_unprivileged_policy(settings) {
+        return None;
+    }
     if target == KernelKind::Mihomo {
         let source = settings.kernel.for_profile(override_kind).kind;
         if settings.dns_rewrite_enabled == Some(true)
@@ -113,6 +118,29 @@ fn pinned(settings: &Settings, kind: KernelKind) -> bool {
             == KernelChannel::Pinned
 }
 
+// Only an explicit host preference can request a device. A profile's own
+// tun.enable, or an installed service alone, is never a grant.
+pub(super) fn launch(settings: &Settings, kind: KernelKind) -> Option<super::providers::Launch> {
+    if !pinned(settings, kind) {
+        return None;
+    }
+    if super::supports_unprivileged_policy(settings) {
+        return Some(super::providers::Launch::default());
+    }
+    (cfg!(windows)
+        && kind == KernelKind::SingBox
+        && settings.tun_enabled == Some(true)
+        && !settings.protect_during_disconnect
+        && settings.allow_lan != Some(true)
+        && settings.node_federation != Some(true)
+        && settings.dns_rewrite_enabled != Some(true)
+        && settings.custom_args.is_empty())
+    .then(|| super::providers::Launch {
+        elevated: true,
+        ..super::providers::Launch::default()
+    })
+}
+
 pub(super) fn host_revision(
     settings: &Settings,
     profile: &str,
@@ -126,8 +154,7 @@ pub(super) fn host_revision(
         || selected.kind != kind
         || (kind == KernelKind::Mihomo && !settings.custom_args.is_empty())
         || selected.flavor != zephyr_kernel::Flavor::Release
-        || !super::supports_unprivileged_policy(settings)
-        || !pinned(settings, kind)
+        || launch(settings, kind).is_none()
     {
         return None;
     }
@@ -211,6 +238,9 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
     let choice = family(&paths, &request.profile).ok()?;
     let state = app.state::<SettingsState>();
     let settings = state.0.lock().ok()?;
+    if launch(&settings, request.target)? != request.input.launch {
+        return None;
+    }
     if request.activation.is_some() {
         return activation_stamp(&paths, &settings, request, choice);
     }
@@ -436,6 +466,10 @@ fn policy(
     let root = paths.app_data_dir.join("kernels");
     let build = binding.build.clone();
     let pins = receipt(&root, &build)?;
+    if elevated && pins.is_some() {
+        // The service has independent manifest pins, never update receipts.
+        return Err(denied());
+    }
     let settings = Arc::clone(&app.state::<SettingsState>().0);
     let profile = binding.profile.clone();
     let digest = binding.source_revision;
@@ -468,9 +502,7 @@ fn policy(
                 .transpose()
                 .map_err(|_invalid| denied())?;
             let guard = settings.lock().map_err(|_lock| denied())?;
-            if elevated != (guard.tun_enabled == Some(true))
-                || elevated && (!cfg!(windows) || target != KernelKind::SingBox)
-            {
+            if launch(&guard, target).is_none_or(|host| host.elevated != elevated) {
                 return Err(denied());
             }
             let authorized = if let (Some(edit), Some(old)) = (&activation, previous) {
@@ -796,7 +828,47 @@ mod tests {
         assert_eq!(switch_revision(&settings, profile, managed), None);
         settings.tun_enabled = Some(true);
         assert_eq!(switch_revision(&settings, profile, bundled), None);
-        assert_eq!(fingerprint(&settings, profile, managed), None);
+        let hosted = fingerprint(&settings, profile, managed);
+        assert_eq!(hosted.is_some(), cfg!(windows));
+        assert_ne!(hosted, Some(recovery));
+        assert_eq!(
+            switch_to(&settings, profile, managed, KernelKind::Mihomo),
+            None
+        );
+    }
+
+    #[test]
+    fn managed_tun_requires_explicit_pinned_and_exclusive_authority() {
+        let mut settings = Settings::default();
+        assert!(!launch(&settings, NATIVE).unwrap().elevated);
+        settings.tun_enabled = Some(true);
+        for kind in KernelKind::ALL {
+            assert_eq!(
+                launch(&settings, kind).map(|host| host.elevated),
+                (cfg!(windows) && kind == NATIVE).then_some(true)
+            );
+        }
+        let conflicts: [fn(&mut Settings); 7] = [
+            |s| s.allow_lan = Some(true),
+            |s| s.protect_during_disconnect = true,
+            |s| s.dns_rewrite_enabled = Some(true),
+            |s| s.node_federation = Some(true),
+            |s| s.custom_args.push("--custom".into()),
+            |s| {
+                s.kernel_args
+                    .entry(NATIVE)
+                    .or_default()
+                    .push("--custom".into())
+            },
+            |s| {
+                s.kernel_channel.insert(NATIVE, KernelChannel::Latest);
+            },
+        ];
+        for conflict in conflicts {
+            let mut changed = settings.clone();
+            conflict(&mut changed);
+            assert!(launch(&changed, NATIVE).is_none());
+        }
     }
 
     #[test]

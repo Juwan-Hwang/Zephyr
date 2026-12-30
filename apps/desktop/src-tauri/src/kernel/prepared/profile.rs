@@ -110,6 +110,7 @@ pub(super) fn confirm(app: &AppHandle, request: &managed::Request) -> Result<(),
             .ok_or(Issue::Stale)?;
         let stale = binding.profile != request.profile
             || binding.build.kind != request.target
+            || binding.elevated != request.input.launch.elevated
             || binding.committed_host() != request.host_revision
             || binding.selection_revision != request.selection_revision
             || request.activation.is_some()
@@ -130,6 +131,11 @@ pub(super) fn confirm(app: &AppHandle, request: &managed::Request) -> Result<(),
         .map_err(|_profile| Issue::Read)?;
     let state = app.state::<SettingsState>();
     let settings = state.0.try_lock().map_err(|_lock| Issue::Busy)?;
+    if cold::launch(&settings, request.target).as_ref() != Some(&request.input.launch)
+        || (request.input.launch.elevated && request.build.is_some())
+    {
+        return Err(Issue::Privilege);
+    }
     let (kind, stamp) = if request.intent == managed::Intent::Restart {
         let stamp = cold::running_revision(
             &settings,
@@ -264,7 +270,7 @@ pub(super) fn version_request(
     active: &dyn Fn() -> bool,
 ) -> Result<managed::Request, Issue> {
     let binding = running_binding(app, base)?;
-    if binding.build.kind != kind || binding.build.archive_sha256 == archive {
+    if binding.elevated || binding.build.kind != kind || binding.build.archive_sha256 == archive {
         return Err(Issue::Selection);
     }
     let selected =
@@ -306,6 +312,39 @@ pub(super) fn version_text(
         original,
     }));
     Ok(Arc::new(text))
+}
+
+fn project(
+    original: &str,
+    secret: &str,
+    mut prefs: core_process::GlobalPreferences,
+    launch: &providers::Launch,
+) -> Result<(String, u16, Option<providers::Speed>), Issue> {
+    if launch.elevated {
+        // The desktop stays unprivileged. Override its local TUN suppression
+        // only for this service request and never add a diagnostic listener.
+        prefs.tun_enabled = Some(true);
+        let (mut yaml, port) =
+            core_process::project_runtime_policy(original, secret, Some(&prefs), None)
+                .ok_or(Issue::Read)?;
+        yaml.apply_merge().map_err(|_merge| Issue::Read)?;
+        if yaml
+            .get("allow-lan")
+            .is_some_and(|v| v.as_bool() != Some(false))
+        {
+            return Err(Issue::Privilege);
+        }
+        return Ok((
+            serde_yaml::to_string(&yaml).map_err(|_yaml| Issue::Read)?,
+            port,
+            None,
+        ));
+    }
+    let (effective, port, _) =
+        core_process::prepare_runtime_config(original, secret, Some(&prefs)).ok_or(Issue::Read)?;
+    let yaml = serde_yaml::from_str(&effective).map_err(|_yaml| Issue::Read)?;
+    let speed = crate::speed_test::managed_speed_test(&yaml).map(providers::Speed::from);
+    Ok((effective, port, speed))
 }
 
 fn prepare(
@@ -400,17 +439,14 @@ fn prepare(
     } else {
         selections(&settings, &profile)?
     };
+    let launch = cold::launch(&settings, target).ok_or(Issue::Privilege)?;
     let prefs = settings.to_global_prefs();
     drop(settings);
     plain_profile(app, &profile)?;
     let (original, _file) =
         cold::read_profile(&paths.profiles_dir, &profile, active).map_err(|_read| Issue::Read)?;
     let secret = core_process::generate_secret();
-    let (effective, controller_port, _) =
-        core_process::prepare_runtime_config(&original, &secret, Some(&prefs))
-            .ok_or(Issue::Read)?;
-    let yaml = serde_yaml::from_str(&effective).map_err(|_yaml| Issue::Read)?;
-    let speed = crate::speed_test::managed_speed_test(&yaml).map(providers::Speed::from);
+    let (effective, controller_port, speed) = project(&original, &secret, prefs, &launch)?;
     let source: Arc<str> = Arc::from(effective);
     let source_revision = Sha256::digest(original.as_bytes()).into();
     if predecessor.is_some_and(|(_, source)| source != source_revision) {
@@ -441,7 +477,7 @@ fn prepare(
             secret,
             speed,
             selections,
-            launch: providers::Launch::default(),
+            launch,
             approved_native_revision: None,
         }),
         home: paths.core_dir,
@@ -952,6 +988,25 @@ fn verify(
     }
     plain_profile(app, &current.profile)?;
     confirm(app, &current)?;
+    if current.input.launch.elevated && current.intent == managed::Intent::Activate {
+        use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
+        let dialog = Arc::clone(&previews.picker)
+            .try_lock_owned()
+            .map_err(|_busy| Issue::Busy)?;
+        claim.check()?;
+        let name = current.target.id();
+        let accepted = app.dialog()
+            .message(format!("Allow the Windows service to run the pinned {name} build with administrator privileges?\n\nThis profile will manage device-wide IPv4, IPv6 and DNS routes, including after refresh or recovery. Switching interrupts existing connections. Traffic may bypass the tunnel while it is disconnected."))
+            .title("Zephyr: Managed TUN")
+            .buttons(MessageDialogButtons::OkCancel)
+            .blocking_show();
+        drop(dialog);
+        if !accepted {
+            return Err(Issue::Cancelled);
+        }
+        claim.check()?;
+        confirm(app, &current)?;
+    }
     let admission = PreparedChange::verify_claim(app, claim, Some(&current), false)
         .map_err(preparation_issue)?;
     if bundled {
@@ -1165,6 +1220,31 @@ async fn activate_checked(
 mod tests {
     use super::*;
     use zephyr_kernel::KernelSelection;
+
+    #[test]
+    fn managed_tun_projection_keeps_user_listeners_for_the_terminal_audit() {
+        let prefs = core_process::GlobalPreferences {
+            tun_enabled: Some(false),
+            ..core_process::GlobalPreferences::default()
+        };
+        let launch = providers::Launch {
+            elevated: true,
+            ..providers::Launch::default()
+        };
+        let render = |source: &str| project(source, "test", prefs.clone(), &launch);
+        let source = "tun: {enable: false, strict-route: true, dns-hijack: ['any:53', 'tcp://any:53']}\nrules: ['MATCH,DIRECT']\n";
+        let (text, _, speed) = render(source).unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        assert!(speed.is_none() && doc.get("listeners").is_none());
+        assert_eq!(doc["tun"]["enable"].as_bool(), Some(true));
+        assert_eq!(doc["tun"]["strict-route"].as_bool(), Some(true));
+        assert_eq!(doc["tun"]["dns-hijack"].as_sequence().unwrap().len(), 2);
+        assert!(render(&format!("{source}<<: {{allow-lan: true}}\n")).is_err());
+        let (text, _, _) = render(&format!("{source}mixed-port: 9091\n")).unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(doc["mixed-port"].as_u64(), Some(9091));
+        assert_eq!(prefs.tun_enabled, Some(false));
+    }
 
     #[test]
     fn node_only_memory_accepts_null_or_absent_group_but_not_an_empty_label() {

@@ -164,6 +164,11 @@ impl KeyInputs {
                 (audit, verified.into())
             }
         };
+        if self.input.launch.elevated && super::hosted_tun(&template).is_none() {
+            return Err(Issue::Audit(managed::AuditIssue::Listener(
+                zephyr_kernel::ImpactCode::ProtectionLost,
+            )));
+        }
         let effective = Arc::new(Effective::new(
             &template,
             &choices,

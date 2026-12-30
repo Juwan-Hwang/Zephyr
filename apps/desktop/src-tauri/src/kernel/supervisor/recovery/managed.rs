@@ -53,10 +53,7 @@ type Sockets = BTreeSet<(SocketAddr, NativeTransport)>;
 
 fn sockets(config: &AuditedConfig, elevated: bool) -> io::Result<Sockets> {
     if elevated {
-        let plan = config
-            .private_tun()
-            .filter(|_| cfg!(windows) && config.fake_ip_pool().is_none())
-            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let plan = providers::hosted_tun(config).ok_or(io::ErrorKind::PermissionDenied)?;
         return Ok([(plan.controller, NativeTransport::Tcp)].into());
     }
     config
