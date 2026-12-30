@@ -2224,6 +2224,9 @@ impl Drop for ModeRestoreGuard {
 pub struct DownloadSubResult {
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[serde(skip)]
+    pub(crate) refresh: Option<Box<crate::kernel::prepared::refresh::Target>>,
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    #[serde(skip)]
     pub(crate) revision: [u8; 32],
     pub name: String,
     pub message: String,
@@ -4229,6 +4232,14 @@ async fn download_sub_inner_raw(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             settings.encrypt_configs
         };
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        if let Some(save) = &mut saving {
+            let bytes = super::crypto::encode_profile(&final_content, encrypt)?;
+            save.stage(&temp_path, bytes.as_bytes()).map_err(|_error| "Cannot stage scheduled profile")?;
+        } else {
+            write_profile_file(&temp_path, &final_content, encrypt)?;
+        }
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         write_profile_file(&temp_path, &final_content, encrypt)?;
 
         // File swap + metadata RMW under lock to prevent cleanup_metadata_cache
@@ -4323,6 +4334,15 @@ async fn download_sub_inner_raw(
             if let Err(e) = replace_synced(&temp_path, &target_path) {
                 let _ = std::fs::remove_file(&temp_path);
                 if let Some(bp) = backup_path.as_ref() {
+                    // Active scheduled saves copied the original; they never
+                    // displaced it. Do not overwrite it on a failed move.
+                    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                    if let Some(save) = &mut saving {
+                        if save.unchanged(&paths.profiles_dir).is_ok() {
+                            let _ = std::fs::remove_file(bp);
+                        }
+                        return Err(format!("Failed to apply config file: {e}"));
+                    }
                     if let Err(restore_error) = replace_synced(bp, &restore_path) {
                         return Err(format!(
                             "Failed to apply config file: {e}; failed to restore the original profile: {restore_error}. Recovery backup: {}",
@@ -4480,7 +4500,7 @@ async fn download_sub_inner_raw(
                 super::crypto::retire_metadata_backup(&paths);
                 Ok(())
             })();
-            let result = match metadata_commit {
+            match metadata_commit {
                 Ok(()) => {
                     // The swap can change the stored spelling on a
                     // case-insensitive volume (`Work.yaml` overwritten as
@@ -4498,6 +4518,11 @@ async fn download_sub_inner_raw(
                     }
                     Ok(())
                 }
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                Err(e) if saving.as_ref().is_some_and(|save| save.can_restore(&paths.profiles_dir).is_err()) => {
+                    saving = None;
+                    Err(format!("Metadata save failed: {e}; profile or backup changed, rollback refused"))
+                }
                 Err(e) => {
                     // Keep metadata cleanup excluded while restoring the old
                     // profile or removing a newly created one.
@@ -4508,14 +4533,15 @@ async fn download_sub_inner_raw(
                         &e,
                     ))
                 }
-            };
-            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-            if let Some(save) = &mut saving {
-                // A failed sync leaves the write-ahead record valid for either outcome.
-                let _ = save.finish(&paths.profiles_dir, &clean_name);
             }
-            result
         };
+
+        // A compensated update also installed a new file identity. Rebind
+        // before another download, activation or restart can observe it.
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        let refresh = saving.map(|save| {
+            save.finish(&save_app, &paths.profiles_dir, metadata_result.is_ok()).map(Box::new)
+        }).transpose();
 
         // The file swap and its rollback are both complete, so nothing left in this
         // function can put stale content at `target_path` and the batch no longer
@@ -4537,6 +4563,8 @@ async fn download_sub_inner_raw(
         }
 
         Ok(DownloadSubResult {
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            refresh: refresh.map_err(|_stale| "Scheduled profile changed after save")?,
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             revision,
             graft,

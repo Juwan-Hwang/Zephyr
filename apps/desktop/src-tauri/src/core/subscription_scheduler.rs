@@ -578,10 +578,8 @@ async fn check_and_update_subscriptions(
                 let after = read_profile_yaml_blocking(paths.profiles_dir.join(&saved.name)).await;
                 let changed = profile_changed(before.as_ref(), after.as_ref());
                 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-                let host_managed = if let Some(target) = refresh {
-                    target
-                        .saved(app, &saved.name, saved.revision, changed)
-                        .await;
+                let host_managed = if let Some(target) = saved.refresh {
+                    target.saved(app, &saved.name, saved.revision, changed);
                     true
                 } else {
                     false

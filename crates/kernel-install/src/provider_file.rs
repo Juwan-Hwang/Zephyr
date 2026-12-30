@@ -256,6 +256,30 @@ pub struct ProfileRevision {
 }
 
 impl ProfileRevision {
+    /// Capture the exact private sibling created by this transaction, then
+    /// release its deny-delete handle before the replacement rename.
+    pub fn stage(path: &Path, bytes: &[u8]) -> io::Result<Self> {
+        let relative = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(invalid)?;
+        let file = crate::PrivateCandidate::write(path, bytes)?.release()?;
+        Ok(Self {
+            relative: relative.to_owned(),
+            version: Version::read(&file)?,
+            digest: Sha256::digest(bytes).into(),
+        })
+    }
+
+    /// A rename changes the name and Unix ctime, not the object or payload.
+    #[must_use]
+    pub fn moved_to(&self, published: &Self) -> bool {
+        self.version.id == published.version.id
+            && self.version.modified == published.version.modified
+            && self.version.len == published.version.len
+            && self.digest == published.digest
+    }
+
     /// Reopen under the trusted home. The strong handle (including Windows
     /// deny-delete sharing) lives only for the duration of this check.
     pub fn confirm(&self, home: &Path) -> io::Result<()> {
@@ -496,18 +520,22 @@ mod tests {
         let profile = home.join("work.yaml");
         let next = home.join("next");
         fs::write(&profile, b"one")?;
-        let mut revisions = Vec::new();
         for (before, after) in [(b"one", b"two"), (b"two", b"two"), (b"two", b"one")] {
             let pinned =
                 ProviderFile::verify(home, "work.yaml", Sha256::digest(before).into(), &|| true)?;
-            fs::write(&next, after)?;
+            let staged = ProfileRevision::stage(&next, after)?;
+            staged.confirm(home)?;
             #[cfg(windows)]
             assert!(fs::rename(&next, &profile).is_err());
             let revision = pinned.into_profile_revision();
             revision.confirm(home)?;
             fs::rename(&next, &profile)?;
             assert!(revision.confirm(home).is_err());
-            revisions.push(revision);
+            let actual =
+                ProviderFile::verify(home, "work.yaml", Sha256::digest(after).into(), &|| true)?
+                    .into_profile_revision();
+            assert!(staged.moved_to(&actual));
+            assert!(!revision.moved_to(&actual));
         }
         let snapshot =
             ProviderFile::verify(home, "work.yaml", Sha256::digest(b"one").into(), &|| true)?

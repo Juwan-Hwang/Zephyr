@@ -349,7 +349,7 @@ pub(super) fn access(
     active: &dyn Fn() -> bool,
 ) -> io::Result<ManagedAccess> {
     // A replay can never exercise the admission grant of a previous process.
-    policy(app, binding, active, None, binding.source_revision)
+    policy(app, binding, active, None, binding.source_revision, None)
 }
 
 // Only the scheduler can attest that the file was replaced by its own
@@ -358,8 +358,9 @@ pub(super) fn after_save(
     app: &AppHandle,
     binding: &Binding,
     saved: Revision,
+    staged: Option<&ProfileRevision>,
 ) -> io::Result<ManagedAccess> {
-    policy(app, binding, &|| true, None, saved)
+    policy(app, binding, &|| true, None, saved, staged)
 }
 
 pub(super) struct LaunchAccess {
@@ -382,6 +383,7 @@ impl LaunchAccess {
             active,
             Some(Arc::clone(&pending)),
             binding.source_revision,
+            None,
         )?;
         Ok(Self { policy, pending })
     }
@@ -417,6 +419,7 @@ fn policy(
     active: &dyn Fn() -> bool,
     pending: Option<Arc<AtomicBool>>,
     on_disk: Revision,
+    staged: Option<&ProfileRevision>,
 ) -> io::Result<ManagedAccess> {
     let target = binding.build.kind;
     if !matches!(target, KernelKind::SingBox | KernelKind::Xray) {
@@ -438,6 +441,9 @@ fn policy(
     // Both the live policy and its fallback can survive a scheduled save.
     // Neither may hold the editable name open between authorizations.
     let file = source(&paths.profiles_dir, &profile, on_disk, active)?.into_profile_revision();
+    if staged.is_some_and(|original| !original.moved_to(&file)) {
+        return Err(denied());
+    }
     let access = ManagedAccess {
         authorize: Arc::new(move |saved| {
             if saved.profile != profile

@@ -22,6 +22,7 @@ use zephyr_kernel::reload::{
     ReloadCause,
 };
 use zephyr_kernel_install::recovery::{ScheduledSource, Store};
+use zephyr_kernel_install::ProfileRevision;
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -30,7 +31,7 @@ fn stamp(binding: &Binding) -> io::Result<[u8; 32]> {
 }
 
 /// Even an inactive scheduled target must be rechecked at commit. A manual
-/// download carries no ScheduledSave at all.
+/// download carries no `ScheduledSave` at all.
 pub(crate) struct ScheduledSave(Option<(ProcessOwner, ManagedAccess)>);
 
 pub(crate) struct Saving {
@@ -38,14 +39,17 @@ pub(crate) struct Saving {
     key: [u8; 32],
     owner: zephyr_kernel::recovery::Run,
     binding: [u8; 32],
-    original: [u8; 32],
+    target: Target,
+    source: ProfileRevision,
+    staged: Option<ProfileRevision>,
+    backup: Option<ProfileRevision>,
     previous: [u8; 32],
     next: [u8; 32],
 }
 
 impl ScheduledSave {
     pub(crate) fn new(target: Option<&Target>) -> Self {
-        Self(target.map(|target| (target.owner, target.access.clone())))
+        Self(target.map(|live| (live.owner, live.access.clone())))
     }
 
     pub(crate) fn prepare(
@@ -79,15 +83,19 @@ impl ScheduledSave {
         {
             return Err(denied());
         }
-        let (text, _) = cold::read_profile(home, name, &|| true)?;
+        let (text, file) = cold::read_profile(home, name, &|| true)?;
         (access.authorize)(&live.binding)?;
+        file.revalidate(home, &|| true)?;
         let root = super::install::root(app).map_err(|_paths| denied())?;
         Ok(Some(Saving {
             store: Store::existing(&root)?.ok_or_else(denied)?,
             key: crate::core_manager::core::crypto::kernel_snapshot_key().ok_or_else(denied)?,
             owner: owner.run.durable().map_err(|_session| denied())?,
             binding: stamp(&live.binding)?,
-            original: live.binding.source_revision,
+            target: live,
+            source: file.into_profile_revision(),
+            staged: None,
+            backup: None,
             previous: Sha256::digest(text.as_bytes()).into(),
             next,
         }))
@@ -120,6 +128,22 @@ fn inactive_save_requires_a_provably_distinct_entry() -> io::Result<()> {
 }
 
 impl Saving {
+    pub(crate) fn stage(&mut self, temp: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.staged = Some(ProfileRevision::stage(temp, bytes)?);
+        Ok(())
+    }
+
+    fn record(&mut self, before: [u8; 32], after: [u8; 32]) -> io::Result<()> {
+        self.store.schedule_source(
+            &self.key,
+            self.owner,
+            self.binding,
+            self.target.binding.source_revision,
+            before,
+            after,
+        )
+    }
+
     pub(crate) fn backup(&mut self, home: &Path, name: &str, backup: &Path) -> io::Result<()> {
         let bytes =
             zephyr_kernel_install::read_provider_file(home, name, 32 * 1024 * 1024, &|| true)?;
@@ -129,38 +153,80 @@ impl Saving {
             Sha256::digest(&bytes).into(),
             &|| true,
         )?;
-        let text = crate::core_manager::core::crypto::decode_profile(
-            String::from_utf8(bytes.clone()).map_err(io::Error::other)?,
-        )
-        .map_err(io::Error::other)?;
-        if <[u8; 32]>::from(Sha256::digest(text.as_bytes())) != self.previous {
+        if file.into_profile_revision() != self.source {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        self.store.schedule_source(
-            &self.key,
-            self.owner,
-            self.binding,
-            self.original,
-            self.previous,
-            self.next,
-        )?;
-        zephyr_kernel_install::write_new_private_file(backup, &bytes)?;
-        zephyr_kernel_install::ProviderFile::confirm_batch(&[file], home)
+        self.staged
+            .as_ref()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .confirm(home)?;
+        self.backup = Some(ProfileRevision::stage(backup, &bytes)?);
+        let checked = self
+            .record(self.previous, self.next)
+            .and_then(|()| self.source.confirm(home));
+        if checked.is_err() {
+            let _ = std::fs::remove_file(backup);
+        }
+        checked
     }
 
-    pub(crate) fn finish(&mut self, home: &Path, name: &str) -> io::Result<()> {
+    pub(crate) fn can_restore(&self, home: &Path) -> io::Result<()> {
+        let denied = io::ErrorKind::PermissionDenied;
+        self.backup.as_ref().ok_or(denied)?.confirm(home)?;
+        let (_, current) = cold::read_profile(home, &self.target.binding.profile, &|| true)?;
+        if !self
+            .staged
+            .as_ref()
+            .ok_or(denied)?
+            .moved_to(&current.into_profile_revision())
+        {
+            return Err(denied.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unchanged(&mut self, home: &Path) -> io::Result<()> {
+        self.source.confirm(home)?;
+        self.record(self.previous, self.previous)
+    }
+
+    /// The metadata lock must be released before policy reads the profile
+    /// override. Keep the start and transform locks through the access swap.
+    pub(crate) fn finish(
+        mut self,
+        app: &AppHandle,
+        home: &Path,
+        committed: bool,
+    ) -> io::Result<Target> {
+        let (expected, staged) = if committed {
+            (self.next, self.staged.as_ref())
+        } else {
+            (self.previous, self.backup.as_ref())
+        };
+        let published = staged.ok_or(io::ErrorKind::PermissionDenied)?;
+        let replacement = cold::after_save(app, &self.target.binding, expected, Some(published))?;
+        // On sync failure the prior two-outcome record remains authoritative.
         #[cfg(unix)]
-        std::fs::File::open(home)?.sync_all()?;
-        let (text, _) = cold::read_profile(home, name, &|| true)?;
-        let actual = Sha256::digest(text.as_bytes()).into();
-        self.store.schedule_source(
-            &self.key,
-            self.owner,
-            self.binding,
-            self.original,
-            actual,
-            actual,
-        )
+        let durable = std::fs::File::open(home)
+            .and_then(|dir| dir.sync_all())
+            .is_ok();
+        #[cfg(windows)]
+        let durable = {
+            let _ = home; // replace_synced uses a write-through move.
+            true
+        };
+        if durable {
+            let _ = self.record(expected, expected);
+        }
+        (replacement.authorize)(&self.target.binding)?;
+        let slot = app.state::<CoreState>();
+        if !slot.0.lock().is_ok_and(|mut core| {
+            core.replace_refresh_access(self.target.owner, &self.target.access, replacement.clone())
+        }) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.target.access = replacement;
+        Ok(self.target)
     }
 }
 
@@ -177,7 +243,7 @@ pub(super) fn resume(
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok((
-        cold::after_save(app, binding, disk)?,
+        cold::after_save(app, binding, disk, None)?,
         disk != binding.source_revision,
     ))
 }
@@ -377,28 +443,13 @@ impl Target {
         .map_err(io::Error::other)?
     }
 
-    pub(crate) async fn saved(
-        self,
-        app: &AppHandle,
-        name: &str,
-        revision: [u8; 32],
-        changed: bool,
-    ) {
-        if self.binding.profile != name {
-            return;
-        }
-        let host = app.clone();
-        let binding = self.binding.clone();
-        let Ok(Ok(replacement)) =
-            tokio::task::spawn_blocking(move || cold::after_save(&host, &binding, revision)).await
-        else {
-            notify(app, self.owner.run, "failed");
-            return;
-        };
-        let slot = app.state::<CoreState>();
-        if !slot.0.lock().is_ok_and(|mut core| {
-            core.replace_refresh_access(self.owner, &self.access, replacement)
-        }) {
+    pub(crate) fn saved(self, app: &AppHandle, name: &str, revision: [u8; 32], changed: bool) {
+        if self.binding.profile != name
+            || !Self::read(app).is_some_and(|live| {
+                live.owner == self.owner
+                    && Arc::ptr_eq(&live.access.authorize, &self.access.authorize)
+            })
+        {
             return;
         }
         if changed || (revision != self.binding.source_revision && !self.handle.has_intent()) {

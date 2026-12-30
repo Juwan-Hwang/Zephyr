@@ -60,6 +60,12 @@ pub struct PrivateCandidate {
 }
 
 impl PrivateCandidate {
+    pub(super) fn release(mut self) -> io::Result<File> {
+        let file = self.reopen()?;
+        self.path.clear();
+        Ok(file)
+    }
+
     pub fn write(path: &Path, bytes: &[u8]) -> io::Result<Self> {
         let mut file = create_exclusive(path)?;
         #[cfg(windows)]

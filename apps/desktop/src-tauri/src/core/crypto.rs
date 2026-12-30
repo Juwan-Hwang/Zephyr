@@ -456,17 +456,21 @@ pub(crate) fn decode_profile(content: String) -> Result<String, String> {
 /// inside sequences that already hold it, and `std::sync::Mutex` is not
 /// reentrant — taking it here would deadlock those callers against themselves.
 pub fn write_profile_file(path: &Path, content: &str, encrypt: bool) -> Result<(), String> {
-    // A session-only key is gone at the next start, so a profile encrypted with
-    // it could never be read again. Write plaintext instead, matching the
-    // startup reconciliation, which also leaves profiles plaintext in that case.
-    let data = if encrypt && is_machine_key_persisted() {
-        obfuscate_string(content)?
-    } else {
-        content.to_owned()
-    };
+    let data = encode_profile(content, encrypt)?;
     // Atomic: profiles are read without the transform guard (core start,
     // listings), so an in-place truncate-and-write could be read half-done.
     write_file_secure_atomic(path, &data)
+}
+
+pub(super) fn encode_profile(content: &str, encrypt: bool) -> Result<String, String> {
+    // A session-only key is gone at the next start, so a profile encrypted with
+    // it could never be read again. Write plaintext instead, matching the
+    // startup reconciliation, which also leaves profiles plaintext in that case.
+    if encrypt && is_machine_key_persisted() {
+        obfuscate_string(content)
+    } else {
+        Ok(content.to_owned())
+    }
 }
 
 /// Write one profile with the current `encrypt_configs` setting, under the
