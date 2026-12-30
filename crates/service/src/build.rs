@@ -10,6 +10,9 @@ use zephyr_kernel::{
     BuildIdentity, KernelKind, Mihomo, Platform,
 };
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod transfer;
+
 pub const MAX_BUILD_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_CONFIG_BYTES: usize = 32 * 1024 * 1024;
 
@@ -325,6 +328,8 @@ mod tests {
                 std::fs::read(parent.join(name)).map_err(|_error| ErrorCode::CoreMissing)
             };
             let inputs = VerifiedInputs::read(&request, config.to_vec(), read)?;
+            #[cfg(unix)]
+            crate::darwin::tests::round_trip(&request, &inputs)?;
             assert_eq!(inputs.members().count(), plan.files.len());
             assert_eq!(inputs.delivered(), config);
             assert_eq!(inputs.startup(), config);
@@ -342,6 +347,8 @@ mod tests {
                 )?;
                 assert_ne!(request, restore);
                 let rollback = VerifiedInputs::read(&restore, config.to_vec(), read)?;
+                #[cfg(unix)]
+                crate::darwin::tests::round_trip(&restore, &rollback)?;
                 assert_eq!(rollback.delivered(), config);
                 assert_eq!(rollback.startup(), ports.closed());
                 assert_ne!(rollback.startup(), config);

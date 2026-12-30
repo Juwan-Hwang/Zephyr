@@ -7,6 +7,8 @@ pub mod build;
 #[allow(unsafe_code)]
 pub mod client;
 pub mod client_error;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub mod darwin;
 pub mod layout;
 pub mod protocol;
 pub mod security;
