@@ -30,7 +30,9 @@ pub const fn request_timeout(request: &Request) -> Duration {
     match request {
         Request::PrepareCore(_) | Request::StartCore(_) => START_TIMEOUT,
         Request::StopCore { .. } => STOP_TIMEOUT,
-        Request::Hello { .. } | Request::Status { .. } => REQUEST_TIMEOUT,
+        Request::Hello { .. } | Request::ConfirmCore { .. } | Request::Status { .. } => {
+            REQUEST_TIMEOUT
+        }
     }
 }
 
@@ -106,6 +108,13 @@ mod tests {
         assert_eq!(
             request_timeout(&Request::PrepareCore(start.clone())),
             START_TIMEOUT
+        );
+        assert_eq!(
+            request_timeout(&Request::ConfirmCore {
+                start: start.clone(),
+                fallback: None
+            }),
+            REQUEST_TIMEOUT
         );
         assert_eq!(request_timeout(&Request::StartCore(start)), START_TIMEOUT);
         // The bounds the app was asked for: ~2 s to connect, ~5 s an answer,

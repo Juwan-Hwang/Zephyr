@@ -81,6 +81,10 @@ fn hello_is_required_exactly_once_and_old_versions_close() {
     let handle = Arc::default();
     for request in [
         Request::PrepareCore(start(FIRST)),
+        Request::ConfirmCore {
+            start: start(FIRST),
+            fallback: None,
+        },
         Request::StartCore(start(FIRST)),
         Request::Status {},
         Request::StopCore { instance: FIRST },
@@ -403,4 +407,198 @@ fn stale_expired_or_changed_snapshots_cannot_launch_or_retry() {
         );
         assert_eq!(handle.running(), Ok(false));
     }
+}
+
+fn confirm(
+    client: &mut Client,
+    request: &StartCore,
+    fallback: Option<NonZeroU64>,
+) -> Result<NonZeroU64, ErrorCode> {
+    let message = Request::ConfirmCore {
+        start: request.clone(),
+        fallback,
+    };
+    match send(client, message, &Arc::default()) {
+        Response::Confirmed {
+            start: actual,
+            ticket,
+        } if actual == *request => Ok(ticket),
+        Response::Error { code } => Err(code),
+        Response::Hello { .. }
+        | Response::Prepared(_)
+        | Response::Confirmed { .. }
+        | Response::Started { .. }
+        | Response::Stopped { .. }
+        | Response::Status { .. } => Err(ErrorCode::Internal),
+    }
+}
+
+fn stage(client: &mut Client, request: &StartCore, handle: &Arc<Handle>) {
+    assert_eq!(
+        send(client, Request::PrepareCore(request.clone()), handle),
+        Response::Prepared(request.clone())
+    );
+}
+
+fn successor() -> Result<StartCore, ErrorCode> {
+    let mut standby = start(FIRST.checked_add(1).ok_or(ErrorCode::Internal)?);
+    standby.kernel = KernelKind::Mihomo;
+    Ok(standby)
+}
+
+#[test]
+fn only_the_paired_pipe_survives_a_launch_attempt() -> Result<(), ErrorCode> {
+    let fallback = successor()?;
+    for fails in [false, true] {
+        let account = Arc::default();
+        let mut target = open(&account);
+        let mut standby = open(&account);
+        let mut other = open(&account);
+        let restored = Arc::default();
+        let new = Arc::default();
+        stage(&mut other, &fallback, &Arc::default());
+        confirm(&mut other, &fallback, None)?;
+        stage(&mut standby, &fallback, &restored);
+        let ticket = confirm(&mut standby, &fallback, None)?;
+        if fails {
+            assert_eq!(
+                target.handle(Request::PrepareCore(start(FIRST)), |_| {
+                    Ok(|| Err(ErrorCode::LaunchFailed))
+                }),
+                Response::Prepared(start(FIRST))
+            );
+        } else {
+            stage(&mut target, &start(FIRST), &new);
+        }
+        confirm(&mut target, &start(FIRST), Some(ticket))?;
+        let result = send(&mut target, Request::StartCore(start(FIRST)), &new);
+        if fails {
+            assert_eq!(
+                result,
+                Response::Error {
+                    code: ErrorCode::LaunchFailed
+                }
+            );
+        } else {
+            assert!(matches!(result, Response::Started { .. }));
+            assert_eq!(new.running(), Ok(true));
+            assert_eq!(
+                send(&mut target, Request::StopCore { instance: FIRST }, &new),
+                Response::Stopped {
+                    instance: FIRST,
+                    was_running: true
+                }
+            );
+        }
+        assert_eq!(
+            confirm(&mut other, &fallback, None),
+            Err(ErrorCode::Occupied)
+        );
+        assert_eq!(confirm(&mut standby, &fallback, None)?, ticket);
+        let commit = Request::StartCore(fallback.clone());
+        assert_eq!(
+            send(&mut other, commit.clone(), &new),
+            Response::Error {
+                code: ErrorCode::Occupied
+            }
+        );
+        assert!(matches!(
+            send(&mut standby, commit.clone(), &new),
+            Response::Started {
+                kernel: KernelKind::Mihomo,
+                ..
+            }
+        ));
+        assert_eq!(
+            send(&mut standby, commit, &new),
+            Response::Error {
+                code: ErrorCode::InvalidRequest
+            }
+        );
+        assert_eq!(restored.running(), Ok(true));
+        assert_eq!(new.running(), Ok(false));
+    }
+    Ok(())
+}
+
+#[test]
+fn pairing_requires_a_live_confirmed_successor_at_both_boundaries() -> Result<(), ErrorCode> {
+    let account = Arc::default();
+    let mut target = open(&account);
+    let new = Arc::default();
+    stage(&mut target, &start(FIRST), &new);
+    let mut standby = open(&account);
+    stage(&mut standby, &start(SECOND), &Arc::default());
+    let wrong = confirm(&mut standby, &start(SECOND), None)?;
+    assert_eq!(
+        confirm(&mut target, &start(FIRST), Some(wrong)),
+        Err(ErrorCode::Occupied)
+    );
+    let fallback = successor()?;
+    let mut backup = open(&account);
+    stage(&mut backup, &fallback, &Arc::default());
+    let ticket = confirm(&mut backup, &fallback, None)?;
+    account
+        .lock()?
+        .confirmed
+        .get_mut(&ticket)
+        .ok_or(ErrorCode::Internal)?
+        .created -= PREPARED_TTL;
+    assert_eq!(
+        confirm(&mut target, &start(FIRST), Some(ticket)),
+        Err(ErrorCode::Occupied)
+    );
+    let mut live = open(&account);
+    stage(&mut live, &fallback, &Arc::default());
+    let paired = confirm(&mut live, &fallback, None)?;
+    confirm(&mut target, &start(FIRST), Some(paired))?;
+    drop(live);
+    assert_eq!(
+        confirm(&mut target, &start(FIRST), Some(paired)),
+        Err(ErrorCode::Occupied)
+    );
+    assert_eq!(
+        send(&mut target, Request::StartCore(start(FIRST)), &new),
+        Response::Error {
+            code: ErrorCode::Occupied
+        }
+    );
+    assert_eq!(new.running(), Ok(false));
+    Ok(())
+}
+
+#[test]
+fn installer_stop_or_another_launch_revokes_the_paired_rollback() -> Result<(), ErrorCode> {
+    let fallback = successor()?;
+    for installer in [true, false] {
+        let account = Arc::default();
+        let mut standby = open(&account);
+        let mut target = open(&account);
+        let handle = Arc::default();
+        stage(&mut standby, &fallback, &handle);
+        stage(&mut target, &start(FIRST), &handle);
+        let ticket = confirm(&mut standby, &fallback, None)?;
+        confirm(&mut target, &start(FIRST), Some(ticket))?;
+        assert!(matches!(
+            send(&mut target, Request::StartCore(start(FIRST)), &handle),
+            Response::Started { .. }
+        ));
+        if installer {
+            assert_eq!(account.stop_all(), Ok(true));
+        } else {
+            drop(target);
+            assert!(matches!(
+                launch(&mut open(&account), FIRST, &handle),
+                Response::Started { .. }
+            ));
+        }
+        assert_eq!(
+            send(&mut standby, Request::StartCore(fallback.clone()), &handle),
+            Response::Error {
+                code: ErrorCode::Occupied
+            }
+        );
+        assert_eq!(handle.running(), Ok(false));
+    }
+    Ok(())
 }

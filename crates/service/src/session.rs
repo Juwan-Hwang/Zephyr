@@ -4,8 +4,9 @@ use crate::protocol::{
     compatibility, Compatibility, ErrorCode, Request, Response, Running, StartCore,
     PROTOCOL_VERSION,
 };
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 /// Implementations retain the original process handle until exit is confirmed.
@@ -25,6 +26,40 @@ struct Owned<P> {
 struct Slot<P> {
     active: Option<Owned<P>>,
     admission: Arc<()>,
+    next: NonZeroU64,
+    confirmed: BTreeMap<NonZeroU64, Standby>,
+    rollback: Option<NonZeroU64>,
+}
+
+// The registry never holds a pipe or its staged resources alive.
+struct Standby {
+    live: Weak<()>,
+    created: Instant,
+    instance: NonZeroU64,
+}
+
+impl Standby {
+    fn available(&self) -> bool {
+        self.live.strong_count() > 0 && self.created.elapsed() < PREPARED_TTL
+    }
+}
+
+impl<P> Slot<P> {
+    fn advance(&mut self, rollback: Option<NonZeroU64>) {
+        self.admission = Arc::new(());
+        self.confirmed.clear();
+        self.rollback = rollback;
+    }
+
+    fn check_pair(&self, ticket: NonZeroU64, instance: NonZeroU64) -> Result<(), ErrorCode> {
+        if self.confirmed.get(&ticket).is_some_and(|standby| {
+            standby.available() && instance.checked_add(1) == Some(standby.instance)
+        }) {
+            Ok(())
+        } else {
+            Err(ErrorCode::Occupied)
+        }
+    }
 }
 
 impl<P: Process> Slot<P> {
@@ -59,6 +94,9 @@ impl<P> Default for Account<P> {
         Self(Mutex::new(Slot {
             active: None,
             admission: Arc::new(()),
+            next: NonZeroU64::MIN,
+            confirmed: BTreeMap::new(),
+            rollback: None,
         }))
     }
 }
@@ -72,7 +110,7 @@ impl<P: Process> Account<P> {
     /// even if there isn't a running child yet.
     pub fn stop_all(&self) -> Result<bool, ErrorCode> {
         let mut slot = self.lock()?;
-        slot.admission = Arc::new(());
+        slot.advance(None);
         slot.stop()
     }
 
@@ -99,11 +137,58 @@ enum Phase {
 struct Prepared<P> {
     request: StartCore,
     admission: Arc<()>,
+    ticket: NonZeroU64,
+    live: Arc<()>,
+    fallback: Option<NonZeroU64>,
     created: Instant,
     launch: Box<dyn FnOnce() -> Result<P, ErrorCode> + Send>,
 }
 
 const PREPARED_TTL: Duration = Duration::from_secs(300);
+
+impl<P> Prepared<P> {
+    fn current(&self, slot: &Slot<P>) -> bool {
+        self.created.elapsed() < PREPARED_TTL
+            && (Arc::ptr_eq(&slot.admission, &self.admission) || slot.rollback == Some(self.ticket))
+    }
+
+    fn confirm(
+        &mut self,
+        slot: &mut Slot<P>,
+        start: StartCore,
+        fallback: Option<NonZeroU64>,
+    ) -> Result<Response, ErrorCode> {
+        if self.request != start || self.fallback.is_some() && self.fallback != fallback {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        if !self.current(slot) {
+            return Err(ErrorCode::Occupied);
+        }
+        slot.confirmed.retain(|_, standby| standby.available());
+        if let Some(ticket) = fallback {
+            // A standby cannot pass the exception on to another generation.
+            if !Arc::ptr_eq(&slot.admission, &self.admission) {
+                return Err(ErrorCode::Occupied);
+            }
+            slot.check_pair(ticket, start.instance)?;
+            slot.confirmed.remove(&self.ticket);
+            self.fallback = fallback;
+        } else if Arc::ptr_eq(&slot.admission, &self.admission) {
+            slot.confirmed.insert(
+                self.ticket,
+                Standby {
+                    live: Arc::downgrade(&self.live),
+                    created: self.created,
+                    instance: start.instance,
+                },
+            );
+        }
+        Ok(Response::Confirmed {
+            start,
+            ticket: self.ticket,
+        })
+    }
+}
 
 // The pipe worker can block indefinitely on a partial next frame. Expire the
 // staged directory and token independently; cancellation wakes the timer too.
@@ -173,6 +258,7 @@ impl<P: Process> Session<P> {
         }
         if self.phase != Phase::Ready || matches!(request, Request::Hello { .. }) {
             self.phase = Phase::Closed;
+            self.prepared = None;
             return Response::Error {
                 code: ErrorCode::ProtocolMismatch,
             };
@@ -216,33 +302,44 @@ impl<P: Process> Session<P> {
                     .checked_sub(created.elapsed())
                     .ok_or(ErrorCode::Occupied)?;
                 let consume = expiring(launch, remaining)?;
-                if !Arc::ptr_eq(&self.account.lock()?.admission, &admission) {
+                let mut current = self.account.lock()?;
+                if !Arc::ptr_eq(&current.admission, &admission) {
                     return Err(ErrorCode::Occupied);
                 }
+                let ticket = current.next;
+                current.next = ticket.checked_add(1).ok_or(ErrorCode::Internal)?;
+                drop(current);
                 self.prepared = Some(Prepared {
                     request: start.clone(),
                     admission,
+                    ticket,
+                    live: Arc::new(()),
+                    fallback: None,
                     created,
                     launch: Box::new(move || consume()?()),
                 });
                 Ok(Response::Prepared(start))
             }
+            Request::ConfirmCore { start, fallback } => {
+                let ready = self.prepared.as_mut().ok_or(ErrorCode::InvalidRequest)?;
+                let mut slot = self.account.lock()?;
+                ready.confirm(&mut slot, start, fallback)
+            }
             Request::StartCore(start) => {
+                let mut current = self.account.lock()?;
                 let prepared = self.prepared.take().ok_or(ErrorCode::InvalidRequest)?;
                 if prepared.request != start {
                     return Err(ErrorCode::InvalidRequest);
                 }
-                let mut current = self.account.lock()?;
                 current.reap()?;
-                if !Arc::ptr_eq(&current.admission, &prepared.admission)
-                    || current.active.is_some()
-                    || prepared.created.elapsed() >= PREPARED_TTL
-                {
+                if current.active.is_some() || !prepared.current(&current) {
                     return Err(ErrorCode::Occupied);
                 }
-                // Invalidate any other preparations, even if this process exits
-                // before those calls reacquire the slot.
-                current.admission = Arc::new(());
+                // Reserve only the immediate successor, even on launch failure.
+                if let Some(ticket) = prepared.fallback {
+                    current.check_pair(ticket, start.instance)?;
+                }
+                current.advance(prepared.fallback);
                 let process = (prepared.launch)()?;
                 let pid = process.pid();
                 let kernel = start.kernel;
