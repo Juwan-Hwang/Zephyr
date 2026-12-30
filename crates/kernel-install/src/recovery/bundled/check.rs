@@ -43,7 +43,7 @@ mod darwin;
 #[cfg(target_os = "macos")]
 use darwin::isolated;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn isolated(
     _launch: &BundledLaunch,
     _work: &Path,
@@ -54,7 +54,7 @@ fn isolated(
     Err(io::ErrorKind::Unsupported.into())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn check_args(launch: &BundledLaunch, config: &str) -> io::Result<Vec<std::ffi::OsString>> {
     let mut spec = Kernel::default()
         .launch(launch.paths(), LaunchMode::Check, &[])
@@ -277,12 +277,31 @@ impl BundledCheck {
         if !zephyr_kernel::mihomo::rollback_rule_files_valid(source.delivered, &copies) {
             return Err(invalid());
         }
+        #[cfg(windows)]
+        let sandbox = crate::windows::sandbox::Check::new(
+            work,
+            &launch.installed.executable,
+            &launch.identity().executable_sha256,
+            dependencies.keys(),
+            active,
+        )?;
+        #[cfg(windows)]
+        let isolated =
+            |launch: &BundledLaunch, _: &Path, bytes: &[u8], active: &dyn Fn() -> bool| {
+                let config = Startup::new(bytes)?.reader()?;
+                let args = check_args(launch, Startup::PATH)?;
+                launch.confirm()?;
+                sandbox.run(&args, &config, active)?;
+                launch.confirm()
+            };
         // Check both the preserved delivery and the controller-only startup
         // against the same immutable attachments before retiring any child.
         for bytes in [source.delivered, ports.closed()] {
             isolated(&launch, work, bytes, active)?;
             ProviderFile::confirm_batch(&staged, work)?;
         }
+        #[cfg(windows)]
+        sandbox.close()?;
         drop(staged);
         directory.close()?;
         let receipt = Self {

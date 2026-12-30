@@ -1,6 +1,7 @@
 //! Queries use the process token inherited by a child, even on a worker
 //! thread. An unavailable or short response cannot prove ordinary privilege.
 #![allow(unsafe_code)]
+pub(crate) mod sandbox;
 use std::{
     io,
     os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
@@ -114,9 +115,16 @@ fn user_sid() -> io::Result<String> {
     {
         return Err(io::Error::last_os_error());
     }
-    let mut text = ptr::null_mut();
     // SAFETY: TokenUser succeeded and its backing buffer is still in scope.
-    if unsafe { ConvertSidToStringSidA(user.header.User.Sid, &mut text) } == 0 {
+    unsafe { sid_text(user.header.User.Sid) }
+}
+
+/// # Safety
+/// `sid` must remain a valid SID for the duration of the conversion.
+unsafe fn sid_text(sid: windows_sys::Win32::Security::PSID) -> io::Result<String> {
+    let mut text = ptr::null_mut();
+    // SAFETY: the caller holds the SID and text receives the allocated string.
+    if unsafe { ConvertSidToStringSidA(sid, &mut text) } == 0 {
         return Err(io::Error::last_os_error());
     }
     let _owned = Local(text.cast());

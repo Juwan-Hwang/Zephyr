@@ -22,9 +22,13 @@ impl Startup {
     }
 
     pub(super) fn attach(&self, command: &mut Command, lease: Stdio) -> io::Result<()> {
-        self.confirm()?;
-        command.stdin(reader(&self.0)?).stderr(lease);
+        command.stdin(self.reader()?).stderr(lease);
         Ok(())
+    }
+
+    pub(super) fn reader(&self) -> io::Result<File> {
+        self.confirm()?;
+        reader(&self.0)
     }
 }
 

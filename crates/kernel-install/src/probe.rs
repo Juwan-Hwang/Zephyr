@@ -20,7 +20,7 @@ use std::{
 };
 use zephyr_kernel::{BuildFeatures, BuildIdentity};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OUTPUT: usize = 16 * 1024;
 
 /// The minimal check does not authorize starting a profile.
