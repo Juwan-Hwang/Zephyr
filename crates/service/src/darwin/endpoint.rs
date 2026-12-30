@@ -176,7 +176,10 @@ pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let service = Arc::clone(&account);
     let mut endpoint = Endpoint::bind(&desktop.path(), 0, uid)?;
     let result = endpoint.listen(
-        || desktop.current(),
+        || {
+            account.reap_idle();
+            desktop.current()
+        },
         |stream| desktop.accepts(stream),
         move |stream| {
             let _closed = desktop.serve_host(stream, service.connect());

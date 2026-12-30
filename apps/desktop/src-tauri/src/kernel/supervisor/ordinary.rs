@@ -40,6 +40,10 @@ struct ChildImage {
 
 impl ChildImage {
     fn capture(process: &Process) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        if !process.local() {
+            return None;
+        }
         #[cfg(windows)]
         let handle = {
             use std::os::windows::io::AsHandle as _;

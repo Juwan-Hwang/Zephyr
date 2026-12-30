@@ -108,6 +108,15 @@ impl<P> Default for Account<P> {
 }
 
 impl<P: Process> Account<P> {
+    /// Darwin clients observe process identity without waiting on the socket.
+    /// Reap exited children even if no further request arrives.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn reap_idle(&self) {
+        if let Ok(mut slot) = self.0.try_lock() {
+            let _result = slot.reap();
+        }
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Slot<P>>, ErrorCode> {
         self.0.lock().map_err(|_poison| ErrorCode::Internal)
     }

@@ -13,24 +13,38 @@ use tokio::sync::mpsc;
 use zephyr_kernel::BuildIdentity;
 use zephyr_kernel::{ExitClass, Kernel, KernelKind};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct ServiceProcess {
+    #[cfg(windows)]
     process: std::os::windows::io::OwnedHandle,
+    #[cfg(windows)]
     connection: zephyr_service::client::Connection,
+    #[cfg(target_os = "macos")]
+    connection: zephyr_service::darwin::Connection,
+    #[cfg(target_os = "macos")]
+    started_at: u64,
     request: zephyr_service::protocol::StartCore,
     pid: u32,
 }
 
 /// Closing this pipe before start discards only the staged snapshot.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct PreparedService {
+    #[cfg(windows)]
     connection: zephyr_service::client::Connection,
+    #[cfg(target_os = "macos")]
+    connection: zephyr_service::darwin::Connection,
+    #[cfg(target_os = "macos")]
+    witness: zephyr_kernel_install::recovery::HostWitness,
+    #[cfg(target_os = "macos")]
+    exe: std::path::PathBuf,
     request: zephyr_service::protocol::StartCore,
     kernels: std::path::PathBuf,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl PreparedService {
+    #[cfg(windows)]
     fn stage(&mut self, text: &str, rollback: Option<std::num::NonZeroU64>) -> std::io::Result<()> {
         use zephyr_kernel_install::ProviderFile;
         use zephyr_service::{client::ClientError, protocol::Request};
@@ -64,6 +78,10 @@ impl PreparedService {
         &mut self,
         fallback: Option<std::num::NonZeroU64>,
     ) -> Result<zephyr_service::protocol::Response, zephyr_service::client_error::ClientError> {
+        #[cfg(target_os = "macos")]
+        self.witness
+            .confirm(&self.kernels)
+            .map_err(|_io| zephyr_service::client_error::ClientError::AccessDenied)?;
         self.connection
             .request(&zephyr_service::protocol::Request::ConfirmCore {
                 start: self.request.clone(),
@@ -80,6 +98,7 @@ impl PreparedService {
         service_confirmed(&self.request, expected, fallback, &reply)
     }
 
+    #[cfg(windows)]
     fn start(mut self) -> std::io::Result<ManagedChild> {
         use zephyr_service::protocol::Request;
         let kernel = self.request.kernel;
@@ -97,16 +116,16 @@ impl PreparedService {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 enum ProcessHandle {
     Local(Child),
     Service(ServiceProcess),
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 type ProcessHandle = Child;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl ProcessHandle {
     fn id(&self) -> u32 {
         match self {
@@ -118,6 +137,9 @@ impl ProcessHandle {
     fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         match self {
             Self::Local(child) => child.try_wait(),
+            #[cfg(target_os = "macos")]
+            Self::Service(process) => process.try_wait(),
+            #[cfg(windows)]
             Self::Service(process) => {
                 use windows_sys::Win32::Foundation::STILL_ACTIVE;
                 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
@@ -154,6 +176,11 @@ impl ProcessHandle {
     fn wait(&mut self) -> std::io::Result<ExitStatus> {
         match self {
             Self::Local(child) => child.wait(),
+            #[cfg(target_os = "macos")]
+            Self::Service(process) => process
+                .try_wait()?
+                .ok_or_else(|| std::io::ErrorKind::WouldBlock.into()),
+            #[cfg(windows)]
             Self::Service(process) => {
                 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
                 use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -174,7 +201,7 @@ impl ProcessHandle {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl From<Child> for ProcessHandle {
     fn from(child: Child) -> Self {
         Self::Local(child)
@@ -188,6 +215,8 @@ pub mod bundled;
 pub(crate) mod comparison;
 #[cfg(any(test, target_os = "macos"))]
 mod darwin;
+#[cfg(target_os = "macos")]
+mod darwin_host;
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 mod delivery;
 #[cfg(all(test, target_os = "linux"))]
@@ -214,7 +243,7 @@ pub mod observe;
 mod ordinary;
 pub(crate) mod output;
 pub(crate) mod pool;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod privileged;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod receipt;
@@ -350,13 +379,13 @@ struct Process {
 }
 
 impl Process {
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     const fn local(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             matches!(self.child, ProcessHandle::Local(_))
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             true
         }
@@ -409,11 +438,15 @@ impl Process {
             self.probe = None;
         }
         if let Some(reg) = self.registration.take() {
+            let code = status.code();
+            // The Darwin host attests exit, not the child's actual wait status.
+            #[cfg(target_os = "macos")]
+            let code = code.filter(|_| self.local());
             let _ = reg.exits.send(PendingExit {
                 report: ExitReport {
                     kind: reg.kind,
                     owner: reg.owner,
-                    code: status.code(),
+                    code,
                     class: ExitClass::Unknown,
                     requested: self.requested,
                     process: self.identity,
@@ -438,8 +471,13 @@ impl Process {
         self.requested = true;
         #[cfg(windows)]
         let retired = self.delivery.tun.as_ref().and_then(tun::changes::retiring);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let signalled = graceful && unix::request_stop(&self.child);
+        #[cfg(target_os = "macos")]
+        let signalled = graceful
+            && matches!(&self.child, ProcessHandle::Local(child) if unix::request_stop(child));
         #[cfg(unix)]
-        if graceful && unix::request_stop(&self.child) {
+        if signalled {
             let deadline = std::time::Instant::now() + Duration::from_millis(500);
             #[cfg(target_os = "linux")]
             linux::wait_for_exit(
@@ -497,10 +535,10 @@ pub struct ManagedChild(Arc<Mutex<Process>>);
 
 /// A stop may block on the service pipe. Keep the published child in its
 /// slot and give the worker only the ability to stop that exact process.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) struct ChildStop(Arc<Mutex<Process>>);
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl ChildStop {
     pub(crate) fn owns(&self, child: &ManagedChild) -> bool {
         Arc::ptr_eq(&self.0, &child.0)
@@ -519,9 +557,9 @@ impl From<Child> for ManagedChild {
         let identity = macos_root::identity(child.id());
         #[cfg(target_os = "windows")]
         let identity = windows::identity(&child);
-        #[cfg(target_os = "windows")]
+        #[cfg(any(windows, target_os = "macos"))]
         let handle = ProcessHandle::from(child);
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let handle = child;
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let identity = None;
@@ -547,7 +585,7 @@ impl From<Child> for ManagedChild {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn service_prepared(
     expected: &zephyr_service::protocol::StartCore,
     reply: &zephyr_service::protocol::Response,
@@ -559,7 +597,7 @@ fn service_prepared(
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn service_confirmed(
     request: &zephyr_service::protocol::StartCore,
     expected: Option<std::num::NonZeroU64>,
@@ -577,7 +615,7 @@ fn service_confirmed(
     Err(std::io::ErrorKind::InvalidData.into())
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn service_rollback_budget(
     expected: &zephyr_service::protocol::StartCore,
     ticket: std::num::NonZeroU64,
@@ -596,7 +634,7 @@ fn service_rollback_budget(
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn service_stopped(
     expected: std::num::NonZeroU64,
     reply: &zephyr_service::protocol::Response,
@@ -609,7 +647,7 @@ fn service_stopped(
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn service_started<H>(
     expected: KernelKind,
     instance: std::num::NonZeroU64,
@@ -1029,13 +1067,13 @@ impl ManagedChild {
             .is_ok_and(|mut process| process.bundled_current(run))
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn is_local(&self) -> Option<bool> {
         self.0.try_lock().ok().map(|process| process.local())
     }
 
     /// A service launch authorizes only its sealed delivery, never a file PUT.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn local_writer(&self, run: RunRef) -> bool {
         self.0
             .try_lock()
@@ -1080,7 +1118,7 @@ impl ManagedChild {
         Ok(process.try_wait()?.is_some())
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn stop_request(&self) -> ChildStop {
         ChildStop(Arc::clone(&self.0))
     }

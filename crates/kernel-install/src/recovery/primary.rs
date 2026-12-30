@@ -80,10 +80,15 @@ impl HostWitness {
     }
 
     pub fn confirm(&self, home: &Path) -> io::Result<()> {
-        if self.0 != crate::private::identity(&host_witness(home)?)? {
+        self.reopen(home).map(drop)
+    }
+
+    pub fn reopen(&self, home: &Path) -> io::Result<File> {
+        let file = host_witness(home)?;
+        if self.0 != crate::private::identity(&file)? {
             return Err(invalid());
         }
-        Ok(())
+        Ok(file)
     }
 }
 

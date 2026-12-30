@@ -10,11 +10,27 @@ use std::{
 /// Kernel process start time in microseconds and effective user ID.
 #[must_use]
 pub fn identity(pid: u32) -> Option<(u64, u32)> {
-    if pid <= 1 {
-        return None;
+    lookup(pid).ok()
+}
+
+/// Permission loss and incomplete observations cannot certify an exit.
+pub fn root_exited(pid: u32, started: u64) -> std::io::Result<bool> {
+    match lookup(pid) {
+        Ok((current, _)) if current != started => Ok(true),
+        Ok((_, 0)) => Ok(false),
+        Ok(_) => Err(std::io::ErrorKind::PermissionDenied.into()),
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(true),
+        Err(err) => Err(err),
     }
-    let target = i32::try_from(pid).ok()?;
-    let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
+}
+
+fn lookup(pid: u32) -> std::io::Result<(u64, u32)> {
+    use std::io::ErrorKind::{InvalidData, InvalidInput};
+    if pid <= 1 {
+        return Err(InvalidInput.into());
+    }
+    let target = i32::try_from(pid).map_err(|_range| InvalidInput)?;
+    let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).map_err(|_range| InvalidData)?;
     let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
     // SAFETY: the output buffer is sized for PROC_PIDTBSDINFO.
     let count = unsafe {
@@ -26,16 +42,22 @@ pub fn identity(pid: u32) -> Option<(u64, u32)> {
             size,
         )
     };
+    if count <= 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     if count != size {
-        return None;
+        return Err(InvalidData.into());
     }
     // SAFETY: the kernel reported a complete structure.
     let data = unsafe { info.assume_init() };
     let started = data
         .pbi_start_tvsec
-        .checked_mul(1_000_000)?
-        .checked_add(data.pbi_start_tvusec)?;
-    (data.pbi_pid == pid && started != 0).then_some((started, data.pbi_uid))
+        .checked_mul(1_000_000)
+        .and_then(|s| s.checked_add(data.pbi_start_tvusec))
+        .ok_or(InvalidData)?;
+    (data.pbi_pid == pid && started != 0)
+        .then_some((started, data.pbi_uid))
+        .ok_or_else(|| InvalidData.into())
 }
 
 fn user(stream: &UnixStream) -> Option<u32> {
@@ -137,6 +159,13 @@ mod tests {
     {
         let pid = std::process::id();
         let (start, uid) = identity(pid).ok_or("current process")?;
+        assert!(root_exited(1, start).is_err());
+        assert!(root_exited(pid, start + 1)?);
+        if uid == 0 {
+            assert!(!root_exited(pid, start)?);
+        } else {
+            assert!(root_exited(pid, start).is_err());
+        }
         assert!(Desktop::verified(0, pid, start).is_none());
         assert!(Desktop::verified(uid, pid, start + 1).is_none());
         assert!(Desktop::verified(uid, 1, start).is_none());

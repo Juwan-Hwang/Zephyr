@@ -77,6 +77,26 @@ const FIRST: NonZeroU64 = NonZeroU64::MIN;
 const SECOND: NonZeroU64 = NonZeroU64::MAX;
 
 #[test]
+fn idle_reap_skips_busy_slots_and_releases_only_exited_children() -> Result<(), ErrorCode> {
+    let account = Arc::default();
+    let mut owner = open(&account);
+    let handle = Arc::default();
+    assert!(matches!(
+        launch(&mut owner, FIRST, &handle),
+        Response::Started { .. }
+    ));
+    account.reap_idle();
+    let busy = account.lock()?;
+    handle.running.store(false, Ordering::SeqCst);
+    account.reap_idle();
+    assert!(busy.active.is_some());
+    drop(busy);
+    account.reap_idle();
+    assert!(account.lock()?.active.is_none());
+    Ok(())
+}
+
+#[test]
 fn hello_is_required_exactly_once_and_old_versions_close() {
     let account = Arc::<Account<Arc<Handle>>>::default();
     let handle = Arc::default();

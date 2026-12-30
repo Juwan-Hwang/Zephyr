@@ -44,7 +44,11 @@ impl Hosted {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let (request, original) = rollback_input(delivery, instance)?;
-        Self::reserve(Supervisor::prepare_service(request, original, app)?)
+        #[cfg(windows)]
+        let prepared = Supervisor::prepare_service(request, original, app)?;
+        #[cfg(target_os = "macos")]
+        let prepared = PreparedService::darwin(request, original, root, &delivery.paths().exe)?;
+        Self::reserve(prepared)
     }
 
     pub(super) fn bundled_budget(
@@ -84,12 +88,19 @@ impl Hosted {
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Self::reserve(Supervisor::prepare_service_managed(
-            checked.identity(),
+        let instance = NonZeroU64::new(instance).ok_or(io::ErrorKind::InvalidInput)?;
+        #[cfg(windows)]
+        let prepared =
+            Supervisor::prepare_service_managed(checked.identity(), config.bytes(), instance, app)?;
+        #[cfg(target_os = "macos")]
+        let prepared = PreparedService::darwin(
+            StartCore::managed(instance, checked.identity(), config.bytes())
+                .map_err(|_request| io::ErrorKind::InvalidData)?,
             config.bytes(),
-            NonZeroU64::new(instance).ok_or(io::ErrorKind::InvalidInput)?,
-            app,
-        )?)
+            root,
+            &checked.host_executable(),
+        )?;
+        Self::reserve(prepared)
     }
 
     fn reserve(mut prepared: PreparedService) -> io::Result<Self> {
