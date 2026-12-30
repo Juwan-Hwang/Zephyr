@@ -3,6 +3,9 @@
 use crate::{singbox::render::translate, BuildFeatures, KernelKind};
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc};
 
+mod tun;
+pub use tun::TunPlan;
+
 pub use crate::singbox::{
     paths::{PathIssue, Selection, SelectionOrigin},
     post::{Host, HostIssue},

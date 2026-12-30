@@ -809,6 +809,41 @@ mod tests {
     }
 
     #[test]
+    fn private_tun_is_distinct_from_ordinary_launch_and_requires_full_capture(
+    ) -> Result<(), PathIssue> {
+        let source = SOURCE.replace("mixed-port: 17890", "tun: {enable: true, dns-hijack: ['any:53','tcp://any:53'], strict-route: true, device: utun9, stack: system}");
+        let finish = |text: &str| bound(text)?.finish(&[]).map_err(|_issue| PathIssue::Graph);
+        let config = finish(&source)?;
+        assert!(config.loopback_bindings().is_none());
+        let plan = config.private_tun().ok_or(PathIssue::Graph)?;
+        assert_eq!(plan.controller.to_string(), "127.0.0.1:19090");
+        assert_eq!(plan.interface.as_deref(), Some("utun9"));
+        assert_eq!(plan.ipv4, ([172, 19, 0, 1].into(), 30));
+        assert_eq!(
+            plan.ipv6,
+            ([0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1].into(), 126)
+        );
+        assert!(plan.strict_route);
+        let rotated = config
+            .rotate_controller("1234567890abcdef1234567890abcdef")
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert!(rotated.private_tun() == Some(plan));
+        assert!(finish(SOURCE)?.private_tun().is_none());
+        for text in [
+            format!("{source}mixed-port: 17890\n"),
+            source.replace("device: utun9", "auto-route: false"),
+            source.replace("device: utun9", "route-exclude-address: ['192.0.2.0/24']"),
+            source.replace("device: utun9", "route-address: ['10.0.0.0/8']"),
+            source.replace("device: utun9", "inet4-address: ['172.19.0.1/30']"),
+        ] {
+            let rejected = finish(&text)?;
+            assert!(rejected.private_tun().is_none());
+            assert!(rejected.loopback_bindings().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn desktop_probe_inputs_only_follow_audited_global_listeners() -> Result<(), PathIssue> {
         use crate::control::{Fact, Mode, ProxyEndpoint, RuntimeFacts};
         for (input, endpoint) in [

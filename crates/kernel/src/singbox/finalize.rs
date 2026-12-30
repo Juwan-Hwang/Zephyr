@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     control::{Fact, Mode, RuntimeFacts},
+    managed::TunPlan,
     render::{DiagKind, Severity},
     BuildFeatures, Impact, ImpactCode, RenderReport, SourceRef,
 };
@@ -42,6 +43,7 @@ struct Audit {
     build: BuildFeatures,
     modes: super::fallback::ModePolicy,
     expected: RuntimeFacts,
+    private_tun: Option<TunPlan>,
     controller_port: u16,
     remember: bool,
     profile_id: String,
@@ -88,6 +90,13 @@ impl AuditedConfig {
     #[must_use]
     pub fn expected_facts(&self) -> RuntimeFacts {
         self.audit.expected
+    }
+
+    /// The elevated host must independently verify the exact delivery and
+    /// build. An ordinary launch must still use `loopback_bindings`.
+    #[must_use]
+    pub fn private_tun(&self) -> Option<&TunPlan> {
+        self.audit.private_tun.as_ref()
     }
 
     /// Compare an authenticated, same-run source readback to the audited
@@ -403,9 +412,23 @@ impl BoundRules {
             endpoint: Fact::Expected(listeners.endpoint),
             tun_enabled: Fact::Expected(listeners.tun),
         };
+        let delivery = delivery::Delivery::encode(&translation.output, secret)?;
+        let private_tun = if listeners.tun
+            && listeners.endpoint.is_none()
+            && listeners.sockets.is_empty()
+            && self.files.is_empty()
+            && fake_ip_database.is_none()
+            && translation.build.identity.kind == crate::KernelKind::SingBox
+            && crate::KernelKind::SingBox.permits_private_tun(&delivery.bytes)
+        {
+            TunPlan::from_output(&translation.output, listeners.controller_port)
+        } else {
+            None
+        };
         let audit = AuditedConfig {
-            delivery: delivery::Delivery::encode(&translation.output, secret)?,
+            delivery,
             audit: Arc::new(Audit {
+                private_tun,
                 source_revision: translation.source_revision,
                 build: translation.build,
                 remember: super::post::remember(&translation.source)
