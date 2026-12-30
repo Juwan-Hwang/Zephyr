@@ -1,4 +1,4 @@
-//! Leave an ordinary primary running throughout preparation. Only the host
+//! Leave the bundled primary running throughout preparation. Only the host
 //! holding its exact accepted generation may seal it as the stable fallback.
 use super::{
     network,
@@ -34,6 +34,9 @@ use zephyr_kernel_install::{
     },
     AdmissionFiles,
 };
+
+#[cfg(any(windows, test))]
+mod hosted;
 
 fn stale() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -147,13 +150,6 @@ impl Capture {
         &self.profile
     }
 
-    fn matches(&self, launch: &BundledLaunch) -> bool {
-        network::awake_at(self.network)
-            && self.peer.owns_launch(launch.run(), self.args.is_empty())
-            && launch.confirm().is_ok()
-            && self.peer.current()
-    }
-
     /// Blocking build and process check on the worker, before any secret
     /// can be sent. The supplied paths must come from the desktop host.
     pub fn verify(
@@ -163,13 +159,16 @@ impl Capture {
         active: &dyn Fn() -> bool,
     ) -> io::Result<Verified> {
         let launch = BundledLaunch::verify(home, exe, &self.args, active)?;
-        if !active() || !self.matches(&launch) {
-            return Err(stale());
-        }
-        Ok(Verified {
+        let verified = Verified {
+            #[cfg(windows)]
+            hosted: hosted::Evidence::capture(&self, &launch)?,
             capture: Arc::new(self),
             launch: Arc::new(launch),
-        })
+        };
+        if !active() || !verified.matches() {
+            return Err(stale());
+        }
+        Ok(verified)
     }
 }
 
@@ -177,9 +176,35 @@ impl Capture {
 pub struct Verified {
     capture: Arc<Capture>,
     launch: Arc<BundledLaunch>,
+    #[cfg(windows)]
+    hosted: Option<Arc<hosted::Evidence>>,
 }
 
 impl Verified {
+    fn device(&self) -> Option<&zephyr_kernel::managed::TunPlan> {
+        #[cfg(windows)]
+        return self.hosted.as_ref().map(|proof| &proof.plan);
+        #[cfg(not(windows))]
+        None
+    }
+
+    fn matches(&self) -> bool {
+        let saved = &self.capture;
+        if !network::awake_at(saved.network)
+            || self.launch.confirm().is_err()
+            || !saved.peer.current()
+        {
+            return false;
+        }
+        #[cfg(windows)]
+        if let Some(proof) = &self.hosted {
+            return proof.matches(&saved.peer);
+        }
+        saved
+            .peer
+            .owns_launch(self.launch.run(), saved.args.is_empty())
+    }
+
     /// Enumerate only files reached by the accepted projection. The offline
     /// check independently re-reads and pins each exact digest.
     pub fn dependencies(
@@ -219,8 +244,7 @@ impl Verified {
         (current() && saved.peer.current()).then_some(choices)
     }
 
-    /// This path is restricted to ordinary non-TUN launches. The host must
-    /// recheck the observations, intent and ownership at admission.
+    /// The host must recheck the observations, intent and ownership at admission.
     pub async fn observe(&self, mode: Mode, deadline: Instant) -> Option<Observation> {
         self.sample(deadline, true)
             .await
@@ -253,7 +277,7 @@ impl Verified {
             let configs: serde_json::Value = serde_json::from_slice(&settings?).ok()?;
             let mut facts = RuntimeFacts::UNKNOWN.read_configs(ClashDialect::Mihomo, &configs);
             if !matches!(facts.mode, Fact::Kernel(_))
-                || facts.tun_enabled != Fact::Kernel(false)
+                || facts.tun_enabled != Fact::Kernel(serving && self.device().is_some())
                 || facts.endpoint != Fact::Kernel(serving.then_some(capture.proxy))
             {
                 return None;
@@ -274,6 +298,13 @@ impl Verified {
                 return None;
             }
             let choices = self.choices(deadline).await?;
+            #[cfg(windows)]
+            if let Some(proof) = &self.hosted {
+                proof.sample(peer, serving).await?;
+                if serving {
+                    facts.tun_enabled = Fact::Observed(true);
+                }
+            }
             (peer.current() && network::awake_at(capture.network) && Instant::now() < deadline)
                 .then_some(Observation {
                     verified: self.clone(),
@@ -289,7 +320,7 @@ impl Verified {
     /// No profile re-read or content hash while holding lifecycle locks.
     #[must_use]
     pub fn current(&self, core: &CoreData) -> bool {
-        self.owns_slot(core) && self.capture.matches(&self.launch)
+        self.owns_slot(core) && self.matches()
     }
 
     /// A failed target may already have exited. Match the exact process
@@ -341,7 +372,16 @@ impl Observation {
             mode,
             Arc::clone(&self.choices),
         )?;
-        if elevated {
+        if let Some(plan) = self.verified.device() {
+            if !elevated || self.facts.tun_enabled != Fact::Observed(true) {
+                return None;
+            }
+            bound.into_hosted_tun(
+                zephyr_kernel::Platform::current(),
+                plan,
+                saved.text.speed.as_deref().map(Speed::proof).as_ref(),
+            )
+        } else if elevated {
             bound.into_private_tun(saved.text.speed.as_deref().map(Speed::proof).as_ref())
         } else {
             Some(bound)
@@ -378,7 +418,7 @@ impl Observation {
     ) -> io::Result<(Fallback, SealedSnapshot)> {
         let launch = &self.verified.launch;
         let saved = &self.verified.capture;
-        if !active() || !saved.matches(launch) {
+        if !active() || !self.verified.matches() {
             return Err(stale());
         }
         let snapshot = Snapshot {
@@ -394,6 +434,7 @@ impl Observation {
         let binding = Binding {
             snapshot,
             host,
+            elevated: self.verified.device().is_some(),
             dependencies: dependencies.clone(),
             mode,
             port: saved.port,
@@ -414,16 +455,34 @@ impl Observation {
             effective: saved.text.effective(),
             delivered: saved.text.delivered().as_bytes(),
         };
-        let check = BundledCheck::prepare(
-            root,
-            Arc::clone(launch),
-            &source,
-            dependencies,
-            binding.speed.as_ref().map(Speed::proof).as_ref(),
-            active,
-        )?;
+        let speed = binding.speed.as_ref().map(Speed::proof);
+        let check = if let Some(plan) = self.verified.device() {
+            if self.facts.tun_enabled != Fact::Observed(true)
+                || !dependencies.is_empty()
+                || pool.is_some()
+            {
+                return Err(stale());
+            }
+            BundledCheck::prepare_hosted(
+                root,
+                Arc::clone(launch),
+                &source,
+                plan,
+                speed.as_ref(),
+                active,
+            )?
+        } else {
+            BundledCheck::prepare(
+                root,
+                Arc::clone(launch),
+                &source,
+                dependencies,
+                speed.as_ref(),
+                active,
+            )?
+        };
         let sealed = check.seal(&source, key, id)?;
-        if !active() || !saved.matches(launch) {
+        if !active() || !self.verified.matches() {
             return Err(stale());
         }
         Ok((
@@ -514,6 +573,7 @@ pub(crate) fn prepare_target(
     let binding = Binding {
         snapshot,
         host,
+        elevated: false,
         dependencies: dependencies.clone(),
         port,
         secret,
@@ -568,6 +628,8 @@ fn topology(choices: &Choices) -> io::Result<[u8; 32]> {
 pub struct Binding {
     pub snapshot: Snapshot,
     pub host: [u8; 32],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) elevated: bool,
     dependencies: BTreeMap<String, [u8; 32]>,
     pub(crate) port: u16,
     pub(crate) secret: String,
@@ -614,6 +676,11 @@ impl Binding {
         if version != "zephyr/bundled-host/v2"
             || binding.snapshot != snapshot
             || binding.host != host
+            || (binding.elevated
+                && (!cfg!(windows)
+                    || !binding.dependencies.is_empty()
+                    || binding.activation.is_some()
+                    || binding.topology.is_none()))
             || binding.port == 0
             || binding.proxy.port == 0
             || binding.proxy.port == binding.port
@@ -758,16 +825,25 @@ impl Access {
 type Sockets = std::collections::BTreeSet<(std::net::SocketAddr, zephyr_kernel::NativeTransport)>;
 
 fn listeners(text: &AcceptedText, binding: &Binding) -> io::Result<Sockets> {
-    let mut sockets = zephyr_kernel::mihomo::rollback_listeners(
+    let read = if binding.elevated {
+        zephyr_kernel::mihomo::private_tun_listeners
+    } else {
+        zephyr_kernel::mihomo::rollback_listeners
+    };
+    let sockets = read(
         text.delivered(),
         binding.port,
         &binding.secret,
         binding.proxy,
     )
     .ok_or_else(stale)?;
+    without_diagnostic(sockets, binding.speed.as_ref())
+}
+
+fn without_diagnostic(mut sockets: Sockets, speed: Option<&Speed>) -> io::Result<Sockets> {
     // BundledCheck has verified the complete listener and its hidden group.
     // This pinned build cannot restore that listener with a port PATCH.
-    if let Some(speed) = &binding.speed {
+    if let Some(speed) = speed {
         let diagnostic = (
             std::net::SocketAddr::from(([127, 0, 0, 1], speed.port)),
             zephyr_kernel::NativeTransport::Tcp,
@@ -831,14 +907,32 @@ impl RecoveryIntent<'_> {
         if replay.source().original != self.profile.original.as_bytes() || !active() {
             return Err(stale());
         }
-        let check = BundledCheck::replay(
-            self.root,
-            self.launch,
-            &replay,
-            &binding.dependencies,
-            binding.speed.as_ref().map(Speed::proof).as_ref(),
-            active,
-        )?;
+        let speed = binding.speed.as_ref().map(Speed::proof);
+        let check = if binding.elevated {
+            let (device, _) = zephyr_kernel::managed::TunPlan::from_bundled(
+                replay.source().delivered,
+                zephyr_kernel::Platform::current(),
+                speed.as_ref(),
+            )
+            .ok_or_else(stale)?;
+            BundledCheck::replay_hosted(
+                self.root,
+                self.launch,
+                &replay,
+                &device,
+                speed.as_ref(),
+                active,
+            )?
+        } else {
+            BundledCheck::replay(
+                self.root,
+                self.launch,
+                &replay,
+                &binding.dependencies,
+                speed.as_ref(),
+                active,
+            )?
+        };
         let source = replay.source();
         let mut text = AcceptedText::new(source.base);
         text.speed = binding.speed.clone().map(Arc::new);
@@ -911,6 +1005,10 @@ impl Standby {
     }
 
     pub(crate) fn admit(&self, retiring: Option<super::OwnedPid>) -> io::Result<()> {
+        // A validated device image alone is not an authorization to start it.
+        if self.binding.elevated {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         super::native::check_listeners(&self.sockets, retiring)?;
         self.confirm()
     }
@@ -1093,22 +1191,21 @@ impl Standby {
             proxy: self.binding.proxy,
             overlay: self.binding.overlay,
         };
-        if !capture.matches(launch) {
-            return Err(stale());
-        }
         let verified = Verified {
+            #[cfg(windows)]
+            hosted: None,
             capture: Arc::new(capture),
             launch: Arc::clone(launch),
         };
+        if !verified.matches() {
+            return Err(stale());
+        }
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         let permitted = || closed.confirm().is_ok() && matches!(store.stop_requested(), Ok(false));
         let observation = runtime.block_on(self.replay(&verified, &permitted, deadline))?;
         self.confirm()?;
         let owner_pid = child.identity().ok_or_else(stale)?;
-        if !super::owns_listeners(owner_pid, &self.sockets)
-            || !verified.capture.matches(launch)
-            || !active()
-        {
+        if !super::owns_listeners(owner_pid, &self.sockets) || !verified.matches() || !active() {
             return Err(stale());
         }
         runtime.spawn(super::monitor(Arc::downgrade(&child.0)));

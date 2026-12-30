@@ -1,0 +1,197 @@
+//! The authenticated pipe pins the build and startup. Controller data is
+//! useful only after matching that receipt against the accepted delivery.
+use std::num::NonZeroU64;
+use zephyr_kernel::BuildIdentity;
+use zephyr_service::protocol::{StartCore, Startup};
+
+fn accepts(
+    receipt: &StartCore,
+    instance: u64,
+    build: &BuildIdentity,
+    delivered: &[u8],
+    closed: &[u8],
+) -> bool {
+    let Some(instance) = NonZeroU64::new(instance) else {
+        return false;
+    };
+    let expected = match receipt.startup {
+        Startup::Delivered => StartCore::managed(instance, build, delivered),
+        Startup::ControllerOnly(_) => {
+            StartCore::bundled_rollback(instance, build, delivered, closed)
+        }
+    };
+    build.kind == zephyr_kernel::Kernel::default().kind() && expected.as_ref() == Ok(receipt)
+}
+
+#[cfg(windows)]
+use super::super::{delivery::Tunnel, tun, windows, OwnedPid, Process, ProcessHandle, ProcessRole};
+#[cfg(windows)]
+use super::{stale, BundledLaunch, Capture, PrimaryPeer, Sockets, Speed};
+#[cfg(windows)]
+use std::{io, os::windows::io::AsRawHandle as _, sync::Arc};
+
+#[cfg(windows)]
+pub(super) struct Evidence {
+    pub(super) plan: zephyr_kernel::managed::TunPlan,
+    request: StartCore,
+    sockets: Sockets,
+    identity: OwnedPid,
+}
+
+#[cfg(windows)]
+impl Evidence {
+    pub(super) fn capture(
+        saved: &Capture,
+        launch: &BundledLaunch,
+    ) -> io::Result<Option<Arc<Self>>> {
+        let (identity, request) = {
+            let child = saved.peer.process.upgrade().ok_or_else(stale)?;
+            let process = child.lock().map_err(|_lock| stale())?;
+            let ProcessHandle::Service(service) = &process.child else {
+                return Ok(None);
+            };
+            (process.identity.ok_or_else(stale)?, service.request.clone())
+        };
+        if !saved.args.is_empty() || saved.tun_patch.is_some() {
+            return Err(stale());
+        }
+        let delivered = saved.text.delivered();
+        let speed = saved.text.speed.as_deref();
+        let (plan, ports) = zephyr_kernel::managed::TunPlan::from_bundled(
+            delivered.as_bytes(),
+            zephyr_kernel::Platform::current(),
+            speed.map(Speed::proof).as_ref(),
+        )
+        .ok_or_else(stale)?;
+        if !accepts(
+            &request,
+            saved.peer.run.instance,
+            launch.identity(),
+            delivered.as_bytes(),
+            ports.closed(),
+        ) {
+            return Err(stale());
+        }
+        let mut sockets = zephyr_kernel::mihomo::private_tun_listeners(
+            delivered,
+            saved.port,
+            &saved.secret,
+            saved.proxy,
+        )
+        .ok_or_else(stale)?;
+        if matches!(request.startup, Startup::ControllerOnly(_)) {
+            sockets = super::without_diagnostic(sockets, speed)?;
+        }
+        Ok(Some(Arc::new(Self {
+            plan,
+            request,
+            sockets,
+            identity,
+        })))
+    }
+
+    fn owns(&self, peer: &PrimaryPeer, process: &Process) -> bool {
+        let ProcessHandle::Service(service) = &process.child else {
+            return false;
+        };
+        !process.requested
+            && process.checked.is_none()
+            && process.identity == Some(self.identity)
+            && service.request == self.request
+            && service.request.instance.get() == peer.run.instance
+            && process.registration.as_ref().is_some_and(|r| {
+                r.owner.run == peer.run
+                    && r.owner.role == ProcessRole::Primary
+                    && r.kind == self.request.kernel
+            })
+            && windows::identity_handle(service.process.as_raw_handle(), service.pid)
+                == Some(self.identity)
+    }
+
+    pub(super) fn matches(&self, peer: &PrimaryPeer) -> bool {
+        peer.process.upgrade().is_some_and(|child| {
+            child
+                .try_lock()
+                .is_ok_and(|process| self.owns(peer, &process))
+        })
+    }
+
+    pub(super) async fn sample(self: &Arc<Self>, peer: &PrimaryPeer, serving: bool) -> Option<()> {
+        let child = peer.process.upgrade()?;
+        let handle = {
+            let process = child.try_lock().ok()?;
+            if !self.owns(peer, &process)
+                || (!serving
+                    && (!matches!(self.request.startup, Startup::ControllerOnly(_))
+                        || process.delivery.tun.is_some()))
+            {
+                return None;
+            }
+            let ProcessHandle::Service(service) = &process.child else {
+                return None;
+            };
+            service.process.try_clone().ok()?
+        };
+        let proof = Arc::clone(self);
+        let device = tokio::task::spawn_blocking(move || {
+            let controller = [(proof.plan.controller, zephyr_kernel::NativeTransport::Tcp)].into();
+            let required = if serving { &proof.sockets } else { &controller };
+            let device = serving.then(|| tun::observe(&proof.plan));
+            windows::owns_listeners_handle(&handle, proof.identity, required).then_some(device)
+        })
+        .await
+        .ok()??;
+        let mut process = child.try_lock().ok()?;
+        if !self.owns(peer, &process) {
+            return None;
+        }
+        let Some(sample) = device else {
+            return process.delivery.tun.is_none().then_some(());
+        };
+        let observed = sample?;
+        // A second preview cannot replace a previous observation for this child.
+        let owner = process.registration.as_ref()?.owner;
+        let pinned = process.delivery.tun.get_or_insert_with(|| Tunnel {
+            owner,
+            plan: self.plan.clone(),
+            device: Some(observed),
+        });
+        (pinned.owner == owner && pinned.plan == self.plan && pinned.device == Some(observed))
+            .then_some(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn receipt_binds_live_generation_original_and_startup() {
+    let build = BuildIdentity {
+        kind: zephyr_kernel::Kernel::default().kind(),
+        version: zephyr_kernel::KernelVersion::parse_token("1.19.35").unwrap(),
+        platform: zephyr_kernel::Platform::current(),
+        executable_sha256: "ab".repeat(32),
+        archive_sha256: "cd".repeat(32),
+    };
+    let instance = NonZeroU64::new(9).unwrap();
+    let full = b"delivered";
+    let closed = b"controller";
+    let recovered = StartCore::bundled_rollback(instance, &build, full, closed).unwrap();
+    assert!(!accepts(&recovered, 9, &build, full, b"other"));
+    for receipt in [
+        StartCore::managed(instance, &build, full).unwrap(),
+        recovered,
+    ] {
+        assert!(accepts(&receipt, 9, &build, full, closed));
+        assert!(!accepts(&receipt, 8, &build, full, closed));
+        assert!(!accepts(&receipt, 9, &build, b"other", closed));
+        assert!(!accepts(
+            &StartCore {
+                build: [1; 32],
+                ..receipt
+            },
+            9,
+            &build,
+            full,
+            closed
+        ));
+    }
+}
