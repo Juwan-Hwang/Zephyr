@@ -13,6 +13,74 @@ use std::time::Duration;
 use tauri::Manager as _;
 use zephyr_kernel::recovery::{Change, Health};
 
+#[cfg(windows)]
+use super::super::cold::activation::Return;
+
+struct Fallback {
+    standby: Option<Standby>,
+    #[cfg(windows)]
+    budget: Budget,
+}
+
+#[cfg(windows)]
+enum Budget {
+    Unchecked,
+    Direct,
+    Reversing(Box<Return>),
+}
+
+#[cfg(windows)]
+impl Budget {
+    fn prepare(
+        app: &AppHandle,
+        window: &StabilityWindow,
+        access: Option<&RecoveryAccess>,
+        standby: &Standby,
+        prior: &crate::kernel::providers::recovery::Binding,
+        stopping: &dyn Fn() -> bool,
+    ) -> Result<Self, Failure> {
+        super::admission::desktop(app).map_err(|_guard| Failure::Frozen)?;
+        let binding = match (window.ordinary(), access) {
+            (Some((_, binding)), None) => binding,
+            (None, Some(RecoveryAccess::Managed { binding, .. })) => binding.as_ref(),
+            _ => return Err(Failure::Stale),
+        };
+        let active = || !stopping() && window.evidence_current();
+        let owner = ProcessOwner::rollback(window.change())?;
+        if binding.activation.is_some() || binding.preference.is_some() {
+            let projection =
+                Return::prepare(app, binding, prior, &active).map_err(|_host| Failure::Frozen)?;
+            standby
+                .prepare_rollback(owner, Some(&|saved| projection.confirm(app, saved)))
+                .map_err(|_budget| Failure::Frozen)?;
+            Ok(Self::Reversing(Box::new(projection)))
+        } else {
+            standby
+                .prepare_rollback(owner, None)
+                .map_err(|_budget| Failure::Frozen)?;
+            Ok(Self::Direct)
+        }
+    }
+
+    fn confirm(&self, app: &AppHandle, state: &CoreState, standby: &Standby) -> Result<(), Issue> {
+        super::admission::desktop(app)?;
+        let retiring = state
+            .0
+            .lock()
+            .map_err(|_lock| Issue::Unavailable)?
+            .process()
+            .and_then(crate::kernel::supervisor::ManagedChild::identity);
+        match self {
+            Self::Unchecked => return Err(Issue::Recovery),
+            Self::Direct => standby.confirm(retiring),
+            Self::Reversing(projection) => {
+                standby.confirm_with(retiring, Some(&|saved| projection.confirm(app, saved)))
+            }
+        }
+        .map_err(|_budget| Issue::Recovery)
+    }
+}
+
 enum Action {
     Retry,
     Recheck,
@@ -37,11 +105,16 @@ pub(in crate::kernel::prepared) fn schedule(
     app: AppHandle,
     mut window: StabilityWindow,
     stop_epoch: u64,
-    mut standby: Option<Standby>,
+    standby: Option<Standby>,
 ) {
     event(&app, window.change(), Code::Observing);
     tauri::async_runtime::spawn(async move {
         let change = window.change();
+        let mut fallback = Fallback {
+            standby,
+            #[cfg(windows)]
+            budget: Budget::Unchecked,
+        };
         'observe: loop {
             let Some(decision) = window.wait().await else {
                 event(&app, change, Code::Stale);
@@ -67,13 +140,13 @@ pub(in crate::kernel::prepared) fn schedule(
                 let result = tokio::task::spawn_blocking(move || {
                     let action = finish(
                         &handle,
-                        &lifecycle,
+                        lifecycle,
                         &window,
                         stop_epoch,
                         decision,
-                        &mut standby,
+                        &mut fallback,
                     );
-                    (window, standby, action)
+                    (window, fallback, action)
                 })
                 .await;
                 let Ok((returned, saved, action)) = result else {
@@ -81,10 +154,14 @@ pub(in crate::kernel::prepared) fn schedule(
                     return;
                 };
                 window = returned;
-                standby = saved;
+                fallback = saved;
                 match action {
                     Ok(Action::Done) => return,
                     Ok(Action::Recheck) => {
+                        #[cfg(windows)]
+                        {
+                            fallback.budget = Budget::Unchecked;
+                        }
                         window.restart_observation();
                         continue 'observe;
                     }
@@ -118,11 +195,11 @@ pub(in crate::kernel::prepared) fn schedule(
 
 fn finish(
     app: &AppHandle,
-    lifecycle: &Lifecycle,
+    lifecycle: Lifecycle,
     window: &StabilityWindow,
     stop_epoch: u64,
     decision: Health,
-    standby: &mut Option<Standby>,
+    fallback: &mut Fallback,
 ) -> Result<Action, Failure> {
     let change = window.change();
     let home = install::root(app).map_err(|_paths| Failure::Frozen)?;
@@ -184,7 +261,7 @@ fn finish(
                 let result = window.promote(&mut store);
                 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 if result.is_ok() && access.is_some() && !stopping() {
-                    if let Some(old) = standby.as_ref() {
+                    if let Some(old) = fallback.standby.as_ref() {
                         old.release_bundled_file();
                     }
                 }
@@ -210,6 +287,32 @@ fn finish(
             }
         }
         Health::Restore => {
+            #[cfg(windows)]
+            let hosted = {
+                let expected = journal.active().ok_or(Failure::Stale)?.fallback;
+                match fallback.standby.as_ref() {
+                    Some(old) => old.hosted_binding(expected)?.map(|prior| (old, prior)),
+                    None if expected.is_none() => None,
+                    None => return Err(Failure::Frozen),
+                }
+            };
+            #[cfg(windows)]
+            if let (Some((old, prior)), Budget::Unchecked) = (hosted, &fallback.budget) {
+                // The service may have to reverify the entire build. Never
+                // hold the journal or lifecycle over that request. Retry
+                // admission from scratch, including the health epoch.
+                drop(store);
+                drop(lifecycle);
+                let checked = Budget::prepare(app, window, access.as_ref(), old, prior, &stopping);
+                if stopping() {
+                    return Err(Failure::Stopped);
+                }
+                if !window.evidence_current() {
+                    return Ok(Action::Recheck);
+                }
+                fallback.budget = checked?;
+                return Ok(Action::Retry);
+            }
             let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
             let owner = ProcessOwner::rollback(change)?;
             let rollback = Rollback {
@@ -244,7 +347,12 @@ fn finish(
             let captured = extension();
             let mut host = captured.map_err(|_owner| Failure::Stale)?;
             let claim = match lifecycle.with_config(|| {
-                if !window.evidence_current() {
+                #[cfg(windows)]
+                if let Some((old, _)) = hosted {
+                    fallback.budget.confirm(app, &state, old)?;
+                    current(&state, window).map_err(|_slot| Issue::Recovery)?;
+                }
+                if stopping() || !window.evidence_current() {
                     return Err(Issue::Stale.into());
                 }
                 event(app, change, Code::VerificationFailed);
@@ -255,12 +363,12 @@ fn finish(
                 Err(managed::Error::State(Issue::Stale)) => return Ok(Action::Recheck),
                 Err(_) => return Err(Failure::Frozen),
             };
-            let restored = super::restore(app, standby.take(), claim, host, || {
+            let restored = super::restore(app, fallback.standby.take(), claim, host, || {
                 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 if let Some((_, binding)) = window.ordinary() {
-                    super::super::cold::preference::rollback(app, lifecycle, binding)?;
+                    super::super::cold::preference::rollback(app, &lifecycle, binding)?;
                 } else if let Some(RecoveryAccess::Managed { binding, .. }) = &access {
-                    super::super::cold::preference::rollback(app, lifecycle, binding)?;
+                    super::super::cold::preference::rollback(app, &lifecycle, binding)?;
                 }
                 Ok(())
             })?;
@@ -268,6 +376,7 @@ fn finish(
             notify(app, change, Code::RolledBack);
         }
     }
+    drop(lifecycle);
     Ok(Action::Done)
 }
 

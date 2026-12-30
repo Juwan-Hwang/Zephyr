@@ -785,6 +785,46 @@ impl FallbackCheck<'_> {
 
 impl Standby {
     #[cfg(windows)]
+    pub(crate) fn hosted_binding(
+        &self,
+        expected: Option<Snapshot>,
+    ) -> Result<Option<&Binding>, Failure> {
+        if expected != Some(self.snapshot) {
+            return Err(Failure::Stale);
+        }
+        match &self.delivery {
+            StandbyDelivery::Managed(plan, _) => {
+                if plan.binding.elevated != plan.files.host.is_some() {
+                    return Err(Failure::Frozen);
+                }
+                Ok(plan.binding.elevated.then_some(&plan.binding))
+            }
+            StandbyDelivery::Native(_) | StandbyDelivery::Bundled(..) => Ok(None),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn prepare_rollback(
+        &self,
+        owner: ProcessOwner,
+        projection: Option<Projection<'_>>,
+    ) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        let StandbyDelivery::Managed(plan, access) = &self.delivery else {
+            return Err(ErrorKind::InvalidData.into());
+        };
+        let host = plan.files.host.as_ref().ok_or(ErrorKind::InvalidData)?;
+        match projection {
+            Some(check) => check(&plan.binding)?,
+            None => (access.authorize)(&plan.binding)?,
+        }
+        plan.files.confirm_files()?;
+        plan.checked.verify_policy()?;
+        let Delivery::Clash(clash) = &plan.checked;
+        host.rollback_budget(&clash.checked, &clash.audited, owner.run.instance)
+    }
+
+    #[cfg(windows)]
     pub(super) fn host(&self) -> Option<&super::privileged::Hosted> {
         match &self.delivery {
             StandbyDelivery::Managed(plan, _) => plan.files.host.as_ref(),

@@ -30,18 +30,57 @@ struct PreparedService {
 
 #[cfg(windows)]
 impl PreparedService {
+    fn stage(
+        &mut self,
+        kernels: &Path,
+        text: &str,
+        rollback: Option<std::num::NonZeroU64>,
+    ) -> std::io::Result<()> {
+        use zephyr_kernel_install::ProviderFile;
+        use zephyr_service::{client::ClientError, protocol::Request};
+        let home = kernels.join(self.request.kernel.id()).join("host");
+        let name = self.request.instance.to_string();
+        std::fs::create_dir_all(&home)?;
+        crate::core_manager::core::secure_io::write_file_secure_atomic(&home.join(&name), text)
+            .map_err(std::io::Error::other)?;
+        let file = ProviderFile::verify(&home, &name, self.request.delivery, &|| true)?;
+        let request = match rollback {
+            Some(ticket) => Request::ReprepareRollback {
+                start: self.request.clone(),
+                ticket,
+            },
+            None => Request::PrepareCore(self.request.clone()),
+        };
+        let response = self.connection.request(&request);
+        if matches!(response, Ok(_) | Err(ClientError::Service { .. })) {
+            file.retire_private(&home)?;
+        }
+        let reply = response.map_err(std::io::Error::other)?;
+        if rollback.is_some() {
+            service_confirmed(&self.request, rollback, None, &reply)?;
+            Ok(())
+        } else {
+            service_prepared(&self.request, &reply)
+        }
+    }
+
+    fn confirmation(
+        &mut self,
+        fallback: Option<std::num::NonZeroU64>,
+    ) -> Result<zephyr_service::protocol::Response, zephyr_service::client_error::ClientError> {
+        self.connection
+            .request(&zephyr_service::protocol::Request::ConfirmCore {
+                start: self.request.clone(),
+                fallback,
+            })
+    }
+
     fn confirm(
         &mut self,
         expected: Option<std::num::NonZeroU64>,
         fallback: Option<std::num::NonZeroU64>,
     ) -> std::io::Result<std::num::NonZeroU64> {
-        let reply = self
-            .connection
-            .request(&zephyr_service::protocol::Request::ConfirmCore {
-                start: self.request.clone(),
-                fallback,
-            })
-            .map_err(std::io::Error::other)?;
+        let reply = self.confirmation(fallback).map_err(std::io::Error::other)?;
         service_confirmed(&self.request, expected, fallback, &reply)
     }
 
@@ -496,6 +535,25 @@ fn service_confirmed(
 }
 
 #[cfg(any(windows, test))]
+fn service_rollback_budget(
+    expected: &zephyr_service::protocol::StartCore,
+    ticket: std::num::NonZeroU64,
+    reply: Result<zephyr_service::protocol::Response, zephyr_service::client_error::ClientError>,
+    restage: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use zephyr_service::{client_error::ClientError, protocol::ErrorCode};
+    match reply {
+        Ok(response) => service_confirmed(expected, Some(ticket), None, &response).map(|_| ()),
+        // Only the original service can distinguish a short budget from a
+        // revoked admission. Never reconnect or retry a transport error.
+        Err(ClientError::Service {
+            code: ErrorCode::Occupied,
+        }) => restage(),
+        Err(error) => Err(std::io::Error::other(error)),
+    }
+}
+
+#[cfg(any(windows, test))]
 fn service_stopped(
     expected: std::num::NonZeroU64,
     reply: &zephyr_service::protocol::Response,
@@ -634,6 +692,58 @@ fn service_preparation_requires_the_exact_build_and_delivery() {
         assert!(service_prepared(&expected, &Response::Prepared(changed)).is_err());
     }
     assert!(service_prepared(&expected, &Response::Status { running: None }).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn service_rollback_only_restages_an_explicit_budget_refusal() {
+    use std::num::NonZeroU64;
+    use zephyr_service::{
+        client_error::ClientError,
+        protocol::{ErrorCode, Response, StartCore},
+    };
+    let ticket = NonZeroU64::MIN;
+    let request = StartCore {
+        kernel: KernelKind::SingBox,
+        instance: NonZeroU64::MAX,
+        build: [1; 32],
+        delivery: [2; 32],
+    };
+    let calls = std::cell::Cell::new(0);
+    let check = |reply| {
+        service_rollback_budget(&request, ticket, reply, || {
+            calls.set(calls.get() + 1);
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        })
+    };
+    let confirmed = |ticket| {
+        Ok(Response::Confirmed {
+            start: request.clone(),
+            ticket,
+        })
+    };
+    assert!(check(confirmed(ticket)).is_ok());
+    assert!(check(confirmed(NonZeroU64::MAX)).is_err());
+    for error in [
+        ClientError::TimedOut {
+            step: "confirm_core",
+        },
+        ClientError::Io("broken pipe".into()),
+        ClientError::Service {
+            code: ErrorCode::NotAuthorized,
+        },
+        ClientError::Service {
+            code: ErrorCode::InvalidRequest,
+        },
+    ] {
+        assert!(check(Err(error)).is_err());
+    }
+    assert_eq!(calls.get(), 0);
+    assert!(check(Err(ClientError::Service {
+        code: ErrorCode::Occupied
+    }))
+    .is_err());
+    assert_eq!(calls.get(), 1);
 }
 
 #[cfg(test)]
@@ -1098,9 +1208,8 @@ impl Supervisor {
         instance: std::num::NonZeroU64,
         app_data_dir: &Path,
     ) -> std::io::Result<Option<PreparedService>> {
-        use zephyr_kernel_install::ProviderFile;
         use zephyr_service::client::{ClientError, Connection};
-        use zephyr_service::protocol::{Request, StartCore, APP_IDENTIFIER};
+        use zephyr_service::protocol::{StartCore, APP_IDENTIFIER};
 
         let Some(roaming) = std::env::var_os("APPDATA") else {
             return Ok(None);
@@ -1129,27 +1238,15 @@ impl Supervisor {
             }
             other => other,
         };
-        service_attempt(connection, |mut connection| {
+        service_attempt(connection, |connection| {
             let request = StartCore::managed(instance, identity, config)
                 .map_err(|error| std::io::Error::other(error.as_str()))?;
-            let home = app_data_dir
-                .join("kernels")
-                .join(identity.kind.id())
-                .join("host");
-            let name = instance.to_string();
-            std::fs::create_dir_all(&home)?;
-            crate::core_manager::core::secure_io::write_file_secure_atomic(&home.join(&name), text)
-                .map_err(std::io::Error::other)?;
-            let file = ProviderFile::verify(&home, &name, request.delivery, &|| true)?;
-            let response = connection.request(&Request::PrepareCore(request.clone()));
-            if matches!(response, Ok(_) | Err(ClientError::Service { .. })) {
-                file.retire_private(&home)?;
-            }
-            service_prepared(&request, &response.map_err(std::io::Error::other)?)?;
-            Ok(PreparedService {
+            let mut prepared = PreparedService {
                 connection,
                 request,
-            })
+            };
+            prepared.stage(&app_data_dir.join("kernels"), text, None)?;
+            Ok(prepared)
         })
     }
 

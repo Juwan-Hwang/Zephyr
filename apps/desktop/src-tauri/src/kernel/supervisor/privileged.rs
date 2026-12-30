@@ -55,6 +55,32 @@ impl Hosted {
         Ok(())
     }
 
+    pub(super) fn rollback_budget(
+        &self,
+        checked: &CheckedConfig,
+        config: &AuditedConfig,
+        instance: u64,
+    ) -> io::Result<()> {
+        let instance = NonZeroU64::new(instance).ok_or(io::ErrorKind::InvalidInput)?;
+        let expected = StartCore::managed(instance, checked.identity(), config.bytes())
+            .map_err(|_request| io::ErrorKind::InvalidData)?;
+        let mut pipe = self
+            .pipe
+            .lock()
+            .map_err(|_lock| io::ErrorKind::Interrupted)?;
+        if pipe.request != expected
+            || !checked.checked_managed(config)
+            || hosted_tun(config).is_none()
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        super::service_rollback_budget(&expected, self.ticket, pipe.confirmation(None), || {
+            let text =
+                std::str::from_utf8(config.bytes()).map_err(|_utf8| io::ErrorKind::InvalidData)?;
+            pipe.stage(checked.installation_root(), text, Some(self.ticket))
+        })
+    }
+
     pub(super) fn start(
         self,
         supervisor: &Supervisor,
