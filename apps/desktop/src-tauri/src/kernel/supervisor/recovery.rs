@@ -747,6 +747,7 @@ impl ClaimedRollback<'_> {
         let result = if retired
             && !host.stopping()
             && !store.stop_requested().map_err(|_io| Failure::Frozen)?
+            && store.read().map_err(|_io| Failure::Frozen)? == claimed
         {
             restore(store, supervisor, owner, snapshot, host)
         } else {

@@ -2686,7 +2686,7 @@ impl StartBasis {
         let mut core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
         // Both direct and forced starts enter with the ordinary start guard.
         // An exited service must not make the new basis look like a live TUN.
-        poll_foreground_exit(&mut core, true).map_err(|_| CORE_START_SUPERSEDED)?;
+        poll_foreground_exit(&mut core, true).map_err(|_poll| CORE_START_SUPERSEDED)?;
         Self::snapshot(&core)
     }
 
@@ -2711,6 +2711,7 @@ impl StartBasis {
         {
             return Err(CORE_START_SUPERSEDED.to_owned());
         }
+        drop(core);
         Ok(())
     }
 }

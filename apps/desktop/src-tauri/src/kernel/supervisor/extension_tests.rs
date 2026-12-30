@@ -2798,6 +2798,9 @@ fn restore_failed_window(
     }
     .claim(&mut retiring, false)
     .unwrap();
+    // The network can change even after observation revalidated the old
+    // listener and the writer committed the restore claim.
+    super::network::invalidate();
     let published = Standby::restore(
         Some(standby),
         claim,

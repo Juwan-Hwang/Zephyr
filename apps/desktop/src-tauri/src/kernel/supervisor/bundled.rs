@@ -1301,6 +1301,28 @@ impl Standby {
         active: &dyn Fn() -> bool,
     ) -> io::Result<()> {
         let revision = network::awake_revision().ok_or_else(stale)?;
+        if !self.check_rollback(
+            #[cfg(windows)]
+            owner,
+            retiring,
+            active,
+            revision,
+        )? {
+            return Err(stale());
+        }
+        self.network = revision;
+        Ok(())
+    }
+
+    // Only a concurrent network notification can request another pass. A
+    // failed file, socket or authenticated pipe check is always terminal.
+    fn check_rollback(
+        &self,
+        #[cfg(windows)] owner: ProcessOwner,
+        retiring: Option<super::OwnedPid>,
+        active: &dyn Fn() -> bool,
+        revision: u64,
+    ) -> io::Result<bool> {
         if !active() || listeners(&self.text, &self.binding)? != self.sockets {
             return Err(stale());
         }
@@ -1308,8 +1330,11 @@ impl Standby {
         super::native::check_listeners(&self.sockets, retiring)?;
         #[cfg(windows)]
         if let Some(host) = &self.host {
-            if !self.binding.elevated || !active() || !network::awake_at(revision) {
+            if !self.binding.elevated || !active() {
                 return Err(stale());
+            }
+            if !network::awake_at(revision) {
+                return Ok(false);
             }
             host.bundled_budget(&self.delivery, owner.run.instance)?;
         } else if self.binding.elevated {
@@ -1319,11 +1344,41 @@ impl Standby {
         if self.binding.elevated {
             return Err(stale());
         }
-        if !active() || !network::awake_at(revision) {
+        if !active() {
             return Err(stale());
         }
-        self.network = revision;
-        Ok(())
+        Ok(network::awake_at(revision))
+    }
+
+    fn admit_rollback(
+        &mut self,
+        #[cfg(windows)] owner: ProcessOwner,
+        lifecycle: &dyn SessionHost<Binding, Restored>,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
+        // A failed device check replays address adds; retiring that child can
+        // also deliver late deletes. Never repeat installation or spawn.
+        for _ in 0..3 {
+            let revision = network::awake_revision().ok_or_else(stale)?;
+            if !self.check_rollback(
+                #[cfg(windows)]
+                owner,
+                None,
+                active,
+                revision,
+            )? {
+                continue;
+            }
+            lifecycle.authorize(&self.binding)?;
+            if !active() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if network::awake_at(revision) {
+                self.network = revision;
+                return Ok(());
+            }
+        }
+        Err(stale())
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -1511,13 +1566,14 @@ impl Standby {
         Ok(confirmed)
     }
 
-    pub(crate) fn launch(
+    fn launch(
         mut self,
         supervisor: &Supervisor,
         owner: ProcessOwner,
         snapshot: Snapshot,
         store: &Store,
         active: &dyn Fn() -> bool,
+        rollback: Option<&dyn SessionHost<Binding, Restored>>,
     ) -> io::Result<Restored> {
         // Called only after execute_with retires the failed primary and
         // the host reauthorizes the original binding. Keep admission strict.
@@ -1526,7 +1582,16 @@ impl Standby {
             return Err(stale());
         }
         self.delivery.after_retirement()?;
-        self.admit(None)?;
+        if let Some(lifecycle) = rollback {
+            self.admit_rollback(
+                #[cfg(windows)]
+                owner,
+                lifecycle,
+                active,
+            )?;
+        } else {
+            self.admit(None)?;
+        }
         let local_lease = (!self.binding.elevated)
             .then(|| store.bundled_input())
             .transpose()?;
@@ -1670,12 +1735,12 @@ impl ClaimedRollback<'_> {
         }
         self.execute_with(host, |store, supervisor, owner, snapshot, lifecycle| {
             lifecycle.authorize(&standby.binding)?;
-            let live = standby.launch(supervisor, owner, snapshot, store, &|| {
-                !lifecycle.stopping() && matches!(store.stop_requested(), Ok(false))
-            })?;
+            let active = || !lifecycle.stopping() && matches!(store.stop_requested(), Ok(false));
+            let live =
+                standby.launch(supervisor, owner, snapshot, store, &active, Some(lifecycle))?;
             lifecycle.authorize(&live.binding)?;
             lifecycle.commit(&live)?;
-            if live.child.try_wait()?.is_some() {
+            if !live.current() || live.child.try_wait()?.is_some() {
                 return Err(stale());
             }
             Ok((live.snapshot, live))
@@ -1711,9 +1776,8 @@ impl super::Supervisor {
         if host.stopping() || store.stop_requested()? {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let live = standby.launch(self, owner, snapshot, store, &|| {
-            !host.stopping() && matches!(store.stop_requested(), Ok(false))
-        })?;
+        let active = || !host.stopping() && matches!(store.stop_requested(), Ok(false));
+        let live = standby.launch(self, owner, snapshot, store, &active, None)?;
         host.authorize(&live.binding)?;
         host.commit(&live)?;
         if !live.current() || live.child.try_wait()?.is_some() {
@@ -2531,7 +2595,7 @@ pub(crate) mod tests {
         assert!(missing.confirm().is_err());
         assert_eq!(fs::read(&local)?, b"new draft");
         fs::remove_file(&local)?;
-        let standby = reopen([1; 32], source())?;
+        let mut standby = reopen([1; 32], source())?;
         assert!(!local.try_exists()?);
         assert_eq!(standby.text.delivered(), config);
         let restored = tokio::task::spawn_blocking(move || {
@@ -2546,8 +2610,37 @@ pub(crate) mod tests {
                 supervisor: &supervisor,
             };
             let slot = std::sync::Mutex::new(CoreData::new());
-            let allowed =
-                |binding: &Binding| (binding.host == [1; 32]).then_some(()).ok_or_else(stale);
+            let checks = std::cell::Cell::new(0);
+            let changing = |_: &Binding| {
+                checks.set(checks.get() + 1);
+                network::invalidate();
+                Ok(())
+            };
+            let busy = crate::core_manager::core::session::SessionOwner::<Restored>::capture(
+                &slot,
+                0,
+                &|| false,
+                &changing,
+            )?;
+            let original = standby.network;
+            assert!(standby.admit_rollback(&busy, &|| false).is_err());
+            assert_eq!(checks.get(), 0);
+            assert!(standby.admit_rollback(&busy, &|| true).is_err());
+            assert_eq!(checks.get(), 3);
+            assert_eq!(standby.network, original);
+            assert!(slot.lock().map_err(|_lock| stale())?.process().is_none());
+            standby.revalidate_rollback(None, &|| true)?;
+            checks.set(0);
+            let allowed = |binding: &Binding| {
+                assert_eq!(binding.snapshot, snapshot);
+                checks.set(checks.get() + 1);
+                // After the initial authorization, replay the failed device
+                // add, then a late delete during the first revalidation.
+                if matches!(checks.get(), 2 | 3) {
+                    network::invalidate();
+                }
+                (binding.host == [1; 32]).then_some(()).ok_or_else(stale)
+            };
             let mut host = crate::core_manager::core::session::SessionOwner::<Restored>::capture(
                 &slot,
                 0,
@@ -2557,6 +2650,10 @@ pub(crate) mod tests {
             let live = rollback
                 .bundled(standby, &mut host, false)
                 .map_err(|_failure| stale())?;
+            assert!(checks.get() >= 4);
+            assert_eq!(live.snapshot.id, snapshot.id);
+            assert_ne!(live.snapshot.run, snapshot.run);
+            assert_eq!(live.network, network::revision());
             assert_eq!(live.facts.mode, Fact::Kernel(Mode::Global));
             assert!(reopened.require_retired().is_err());
             assert_eq!(
