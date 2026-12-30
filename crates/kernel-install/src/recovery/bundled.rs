@@ -3,14 +3,14 @@
 //! Ordinary startup only binds its installed executable and home to a check.
 #[cfg(target_os = "linux")]
 mod anonymous;
-#[cfg(target_os = "linux")]
 mod check;
 #[cfg(all(target_os = "linux", feature = "singbox"))]
 pub use check::ProbeLaunch;
-#[cfg(target_os = "linux")]
 pub use check::{BundledCheck, BundledDelivery};
 mod image;
 mod missing;
+#[cfg(any(not(target_os = "linux"), test))]
+mod portable;
 mod run_file;
 pub use image::{BundledImage, BundledReplay, BundledSource};
 pub use run_file::BundledRunFile;

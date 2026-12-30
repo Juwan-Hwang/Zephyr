@@ -4,10 +4,9 @@
 mod bundled;
 #[cfg(all(target_os = "linux", feature = "singbox"))]
 pub use bundled::ProbeLaunch;
-#[cfg(target_os = "linux")]
-pub use bundled::{BundledCheck, BundledDelivery};
 pub use bundled::{
-    BundledImage, BundledLaunch, BundledReplay, BundledRunFile, BundledSource, OrdinaryLaunch,
+    BundledCheck, BundledDelivery, BundledImage, BundledLaunch, BundledReplay, BundledRunFile,
+    BundledSource, OrdinaryLaunch,
 };
 pub(crate) mod codec;
 #[cfg(feature = "singbox")]

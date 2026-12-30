@@ -983,7 +983,6 @@ impl Standby {
         store: &Store,
         active: &dyn Fn() -> bool,
     ) -> io::Result<Restored> {
-        use std::process::Stdio;
         // Called only after execute_with retires the failed primary and
         // the host reauthorizes the original binding. Keep admission strict.
         store.require_retired()?;
@@ -1005,10 +1004,7 @@ impl Standby {
         let closed = self.delivery.controller_only(active)?;
         let filename = closed.command().args.last().ok_or_else(stale)?.clone();
         let mut command = crate::kernel::launch::command(closed.command());
-        command
-            .stdin(lease)
-            .stdout(Stdio::null())
-            .stderr(closed.startup_stderr()?);
+        closed.attach(&mut command, lease)?;
         if !active() || !network::awake_at(self.network) {
             return Err(stale());
         }

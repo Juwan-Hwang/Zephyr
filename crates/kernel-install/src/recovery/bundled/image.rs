@@ -2,15 +2,11 @@
 //! independently verified launch and current host intent before replay.
 use super::BundledLaunch;
 use crate::probe::{MAX_DEPENDENCIES, MAX_TOTAL};
-#[cfg(any(target_os = "linux", test))]
-use crate::recovery::codec::put;
-#[cfg(target_os = "linux")]
-use crate::recovery::SealedSnapshot;
 use crate::{
     invalid,
     recovery::{
-        codec::{take, CONTEXT, DOCUMENT},
-        Store,
+        codec::{put, take, CONTEXT, DOCUMENT},
+        SealedSnapshot, Store,
     },
 };
 use std::{collections::BTreeMap, io};
@@ -48,7 +44,6 @@ impl BundledSource<'_> {
         Ok(rendered.report().clone())
     }
 
-    #[cfg(any(target_os = "linux", test))]
     fn encode(&self, command: &[u8], copies: &BTreeMap<String, Vec<u8>>) -> io::Result<Vec<u8>> {
         let fields = [
             (command, CONTEXT),
@@ -89,7 +84,6 @@ impl BundledSource<'_> {
         Ok(bytes)
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn seal(
         &self,
         launch: &BundledLaunch,

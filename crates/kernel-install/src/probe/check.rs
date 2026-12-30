@@ -85,16 +85,19 @@ impl BoundFile {
     }
 }
 
-struct Workspace {
+pub(crate) struct Workspace {
     #[cfg(windows)]
     protected: crate::windows::PrivateDirectory,
-    #[cfg_attr(windows, allow(dead_code))] // Drop the guard after the directory handle.
     outer: TempDir,
 }
 
 impl Workspace {
     fn new(parent: &Path) -> io::Result<Self> {
-        let outer = private_workspace(parent, ".candidate-")?;
+        Self::with_prefix(parent, ".candidate-")
+    }
+
+    pub(crate) fn with_prefix(parent: &Path, prefix: &str) -> io::Result<Self> {
+        let outer = private_workspace(parent, prefix)?;
         Ok(Self {
             #[cfg(windows)]
             protected: crate::windows::PrivateDirectory::create(outer.path())?,
@@ -102,13 +105,19 @@ impl Workspace {
         })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         #[cfg(windows)]
         {
             self.protected.path()
         }
         #[cfg(not(windows))]
         self.outer.path()
+    }
+
+    pub(crate) fn close(self) -> io::Result<()> {
+        #[cfg(windows)]
+        drop(self.protected);
+        self.outer.close()
     }
 }
 

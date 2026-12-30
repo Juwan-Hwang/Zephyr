@@ -1,26 +1,31 @@
 //! Linux rollback checks use the pinned static executable, an empty root
 //! and a private network namespace. No mutable state from the live home is
 //! mounted. Never retry without isolation when user namespaces are disabled.
-use super::{
-    anonymous::Startup, missing::Leaf, BundledLaunch, BundledReplay, BundledRunFile, BundledSource,
-};
+#[cfg(target_os = "linux")]
+use super::anonymous::Startup;
+#[cfg(not(target_os = "linux"))]
+use super::portable::Startup;
+use super::{missing::Leaf, BundledLaunch, BundledReplay, BundledRunFile, BundledSource};
 use crate::{
-    invalid, private_workspace,
-    probe::{isolated_check, MAX_DEPENDENCIES, MAX_TOTAL},
+    invalid,
+    probe::{Workspace, MAX_DEPENDENCIES, MAX_TOTAL},
     read_provider_file,
     recovery::codec::DOCUMENT,
     write_new_private_file, ProviderFile,
 };
 use sha2::Digest as _;
 use std::{
-    collections::BTreeMap, fs, io, os::unix::fs::MetadataExt as _, path::Path, process::Command,
+    collections::BTreeMap,
+    fs, io,
+    path::Path,
+    process::{Command, Stdio},
     sync::Arc,
 };
 use zephyr_kernel::{mihomo::RollbackPorts, Kernel, LaunchMode};
 
-#[cfg(feature = "singbox")]
+#[cfg(all(target_os = "linux", feature = "singbox"))]
 mod comparison;
-#[cfg(feature = "singbox")]
+#[cfg(all(target_os = "linux", feature = "singbox"))]
 pub use comparison::ProbeLaunch;
 
 /// Non-serializable. Only this delivery and the files checked with it may
@@ -34,12 +39,25 @@ pub struct BundledCheck {
     copies: BTreeMap<String, Vec<u8>>,
 }
 
+#[cfg(not(target_os = "linux"))]
+fn isolated(
+    _launch: &BundledLaunch,
+    _work: &Path,
+    _bytes: &[u8],
+    _active: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    // A private staging directory alone cannot deny network access.
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(target_os = "linux")]
 fn isolated(
     launch: &BundledLaunch,
     work: &Path,
     bytes: &[u8],
     active: &dyn Fn() -> bool,
 ) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
     const CONFIG: &str = "/check.yaml";
     let wrapper = Path::new("/usr/bin/bwrap");
     let meta = wrapper.symlink_metadata()?;
@@ -91,7 +109,7 @@ fn isolated(
         ])
         .args(spec.args);
     launch.confirm()?;
-    isolated_check(&mut child, config, active)
+    crate::probe::isolated_check(&mut child, config, active)
 }
 
 impl BundledLaunch {
@@ -240,7 +258,7 @@ impl BundledCheck {
             return Err(invalid());
         }
         launch.confirm()?;
-        let directory = private_workspace(root, ".rollback-")?;
+        let directory = Workspace::with_prefix(root, ".rollback-")?;
         let work = directory.path();
         let Staging {
             live: files,
@@ -467,8 +485,19 @@ impl ControllerOnly {
         self.startup.confirm()
     }
 
-    /// stdin holds the primary lease. The other inherited descriptor is
-    /// sealed against writes, including any attempted diagnostic output.
+    /// Both streams are read-only. Linux reads the sealed file via fd 2;
+    /// other hosts use mihomo's stdin mode and hold the lease on fd 2.
+    pub fn attach(&self, command: &mut Command, lease: Stdio) -> io::Result<()> {
+        self.confirm()?;
+        command.stdout(Stdio::null());
+        #[cfg(target_os = "linux")]
+        command.stdin(lease).stderr(self.startup_stderr()?);
+        #[cfg(not(target_os = "linux"))]
+        self.startup.attach(command, lease)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn startup_stderr(&self) -> io::Result<fs::File> {
         self.file.confirm()?;
         self.startup.reader()

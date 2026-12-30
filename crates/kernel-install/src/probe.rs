@@ -7,7 +7,7 @@ pub(crate) use check::CacheGuard;
 pub use check::{check_native_privileges, CheckedConfig, LaunchCheck, RuntimeLease};
 #[cfg(feature = "singbox")]
 pub use check::{BundledPool, BundledWriter};
-pub(crate) use check::{MAX_DEPENDENCIES, MAX_TOTAL};
+pub(crate) use check::{Workspace, MAX_DEPENDENCIES, MAX_TOTAL};
 
 use crate::{invalid, OpenedBuild, StagedBuild, VerifiedBuild};
 use std::{

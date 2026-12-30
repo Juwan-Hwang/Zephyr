@@ -1,6 +1,6 @@
 //! A process can outlive the GUI, including after a parent-death signal.
-//! Pass a private, empty, read-only file as stdin. These builds take their
-//! configuration from a file and see EOF on stdin. The child's open file
+//! Pass a private, empty, read-only file as stdin (stderr for bundled
+//! processes reading configuration from stdin). The child's open file
 //! description owns the Unix flock or the Windows deny-share reservation.
 //! Never explicitly unlock it from the parent or pass it to checks/helpers.
 use super::{invalid, write_new_private_file, Store, DIRECTORY, RECORD};
@@ -96,7 +96,7 @@ fn exclusive(path: &Path) -> io::Result<File> {
 
 impl Store {
     /// Reserve the same primary slot for a restored bundled process as for
-    /// extensions. Pass directly to stdin, never keep a parent-side copy.
+    /// extensions. Pass directly to the launch plan, never keep a parent-side copy.
     pub fn bundled_input(&self) -> io::Result<std::process::Stdio> {
         self.verify()?;
         Ok(exclusive(&self.root.join(PRIMARY))?.into())
