@@ -2220,6 +2220,9 @@ impl Drop for ModeRestoreGuard {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct FailMetadataOnce(pub std::sync::atomic::AtomicBool);
+
 #[derive(serde::Serialize)]
 pub struct DownloadSubResult {
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -4493,6 +4496,12 @@ async fn download_sub_inner_raw(
                     &clean_name,
                     preserved_raw,
                 )?;
+                #[cfg(all(test, target_os = "linux"))]
+                if save_app.try_state::<FailMetadataOnce>().is_some_and(|fault| {
+                    fault.0.swap(false, std::sync::atomic::Ordering::SeqCst)
+                }) {
+                    return Err("Injected metadata publication failure".into());
+                }
                 super::secure_io::write_file_secure_atomic(
                     &paths.profiles_dir.join("metadata.json"),
                     &content,

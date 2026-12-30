@@ -1,4 +1,5 @@
 use super::*;
+use crate::core_manager::core::subscription::FailMetadataOnce;
 use crate::{
     core_manager::core::subscription_scheduler::{trigger_auto_update, SchedulerState},
     kernel::{
@@ -11,6 +12,61 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 mod recovery;
 mod selection;
+
+async fn fail_metadata(host: &tauri::AppHandle, next: &str) -> TestResult {
+    use std::{os::unix::fs::MetadataExt as _, sync::atomic::Ordering};
+    let profiles = resolve_app_paths(host)?.profiles_dir;
+    let profile = profiles.join("test.yaml");
+    let bytes = fs::read(&profile)?;
+    let inode = fs::metadata(&profile)?.ino();
+    let old = refresh::Target::capture(host, "test.yaml").await?.unwrap();
+    let grant = refresh::ScheduledSave::new(Some(&old));
+    assert!(host.manage(FailMetadataOnce(true.into())));
+    download_expect(host, next, 0).await?;
+    assert!(!host.state::<FailMetadataOnce>().0.load(Ordering::SeqCst));
+    assert_eq!(fs::read(&profile)?, bytes);
+    assert_ne!(fs::metadata(&profile)?.ino(), inode);
+    assert!(grant
+        .prepare(host, &profiles, "test.yaml", [7; 32])
+        .is_err());
+    assert!(refresh::Target::capture(host, "test.yaml").await?.is_some());
+    for entry in fs::read_dir(profiles)? {
+        assert!(!entry?.file_name().as_encoded_bytes().starts_with(b".sub-"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux kernels"]
+async fn official_metadata_rollback_allows_retry_but_not_external_replacement() -> TestResult {
+    let (dir, app) = fixture(KernelKind::SingBox)?;
+    let host = app.handle();
+    let (receivers, original) = start_source(host, KernelKind::SingBox).await?;
+    let home = dir.path().join("kernels");
+    wait_for_stable(&home).await?;
+    assert!(host.manage(Arc::new(SchedulerState::new())));
+    let tunnel = source_stream(&receivers).await?;
+    let profiles = resolve_app_paths(host)?.profiles_dir;
+    let profile = profiles.join("test.yaml");
+    let next = fs::read_to_string(&profile)?
+        .replace("'MATCH,Pick'", "'DOMAIN,two.invalid,aa','MATCH,Pick'");
+    fail_metadata(host, &next).await?;
+    let run = serde_json::from_value(serde_json::to_value(original)?)?;
+    assert!(refresh::control(host.clone(), &run, RefreshRequest::Status)
+        .await
+        .unwrap()
+        .is_none());
+    download(host, &next).await?;
+    let first = pending(host, &run).await?;
+    download(host, &next.replace("[a, aa]", "[aa, a]")).await?;
+    assert_ne!(pending(host, &run).await?.operation, first.operation);
+    let external = profiles.join("external");
+    fs::copy(&profile, &external)?;
+    fs::rename(external, profile)?;
+    assert!(refresh::Target::capture(host, "test.yaml").await.is_err());
+    prove_stream(tunnel).await?;
+    stop_extension(host, &home)
+}
 
 #[tokio::test]
 #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux kernels"]
@@ -62,6 +118,8 @@ async fn official_subscription_deferral_survives_primary_restart() -> TestResult
     download(host, &next).await?;
     let first = pending(host, &old).await?;
     defer(host, &old, &first).await;
+    fail_metadata(host, &next.replace("[a, aa]", "[aa, a]")).await?;
+    assert_eq!(pending(host, &old).await?.operation, first.operation);
     tokio::time::sleep(Duration::from_secs(2)).await;
     let state = host.state::<CoreState>();
     crash_extension(&state.0, original)?;
@@ -192,6 +250,10 @@ async fn official_subscription_preserves_temporary_switch() -> TestResult {
 }
 
 async fn download(host: &tauri::AppHandle, text: &str) -> TestResult {
+    download_expect(host, text, 1).await
+}
+
+async fn download_expect(host: &tauri::AppHandle, text: &str, count: usize) -> TestResult {
     let paths = resolve_app_paths(host)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/profile", listener.local_addr()?);
@@ -220,9 +282,7 @@ async fn download(host: &tauri::AppHandle, text: &str) -> TestResult {
         ))
         .await
         .map_err(io::Error::other)?;
-        if result != 1 {
-            return Err(io::Error::other("scheduler did not save the subscription"));
-        }
+        assert_eq!(result, count, "unexpected scheduled save count");
         Ok(())
     };
     tokio::time::timeout(Duration::from_secs(25), async {
