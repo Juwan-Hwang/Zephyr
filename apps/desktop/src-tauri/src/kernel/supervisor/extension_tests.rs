@@ -2737,10 +2737,91 @@ enum WindowEvent {
     Wake,
 }
 
+impl WindowEvent {
+    fn fail_and_recheck(
+        self,
+        window: &mut super::observe::StabilityWindow,
+        standby: &mut super::retry::Standby,
+        journal: &zephyr_kernel::recovery::Journal,
+        retiring: Option<super::OwnedPid>,
+        still_serving: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        use super::network;
+        match self {
+            Self::Unchanged => assert!(window.evidence_current()),
+            Self::Routes(count) => {
+                for _ in 0..count {
+                    network::invalidate();
+                }
+                assert!(!window.evidence_current());
+            }
+            Self::Wake => {
+                network::power(true);
+                assert!(!window.evidence_current());
+                network::power(false);
+                assert!(!window.evidence_current());
+            }
+        }
+        if !window.evidence_current() {
+            assert!(standby.confirm(retiring).is_err());
+            window.restart_observation();
+        }
+        window.fail_local_probes();
+        assert!(standby.needs_rollback_check(None).is_err());
+        assert!(standby
+            .needs_rollback_check(journal.active().unwrap().fallback)
+            .unwrap());
+        let plan = standby.project_bundled(None)?;
+        let active = || window.evidence_current();
+        // A conflict or cancellation must leave the live target serving.
+        assert!(plan.revalidate_rollback(None, &active).is_err());
+        let stop = std::cell::Cell::new(false);
+        assert!(plan
+            .revalidate_rollback(retiring, &|| !stop.replace(true))
+            .is_err());
+        assert!(stop.get());
+        still_serving()?;
+        plan.revalidate_rollback(retiring, &active)
+    }
+}
+
+fn restore_failed_window(
+    rollback: super::recovery::Rollback<'_, '_>,
+    mut retiring: crate::core_manager::core::session::NativeOwner<'_>,
+    standby: super::retry::Standby,
+    stable: zephyr_kernel::recovery::Snapshot,
+) -> std::io::Result<()> {
+    use super::{recovery::Rollback, retry::Standby};
+    let claim = Rollback {
+        store: &mut *rollback.store,
+        ..rollback
+    }
+    .claim(&mut retiring, false)
+    .unwrap();
+    let published = Standby::restore(
+        Some(standby),
+        claim,
+        retiring,
+        &|_| panic!("native target cannot be the fallback"),
+        &|elevated| {
+            assert!(!elevated);
+            Ok(())
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(published.id, stable.id);
+    assert_eq!(published.run, rollback.owner.run.durable().unwrap());
+    let store = rollback.store;
+    let released = store.update(&store.read()?, |j| j.release_restored(published))?;
+    assert!(released.active().is_none());
+    assert_eq!(released.resume(), zephyr_kernel::recovery::Resume::Normal);
+    Ok(())
+}
+
 async fn bundled_chain(fail_native: Option<WindowEvent>) -> TestResult {
     use super::{
         bundled::tests::{exercise_local_rule, prior, start},
-        network,
         observe::StabilityWindow,
         recovery::{managed::ManagedCandidate, Rollback},
         retry::{RetryRequest, Standby},
@@ -2818,45 +2899,15 @@ async fn bundled_chain(fail_native: Option<WindowEvent>) -> TestResult {
         let journal = store.read()?;
         if let Some(event) = fail_native {
             drop(store);
-            match event {
-                WindowEvent::Unchanged => (),
-                WindowEvent::Routes(count) => {
-                    for _ in 0..count {
-                        network::invalidate();
-                    }
-                }
-                WindowEvent::Wake => {
-                    network::power(true);
-                    assert!(!early.evidence_current());
-                    network::power(false);
-                }
-            }
-            if !early.evidence_current() {
-                assert!(first_standby.confirm(next_pid).is_err());
-                early.restart_observation();
-            }
-            early.fail_local_probes();
-            assert!(first_standby.needs_rollback_check(None).is_err());
-            assert!(first_standby
-                .needs_rollback_check(journal.active().unwrap().fallback)
-                .unwrap());
-            let plan = first_standby.project_bundled(None)?;
-            let active = || early.evidence_current();
-            // The live mixed listener must not be attributed to a stranger.
-            assert!(plan.revalidate_rollback(None, &active).is_err());
-            let stop = std::cell::Cell::new(false);
-            assert!(plan
-                .revalidate_rollback(next_pid, &|| !stop.replace(true))
-                .is_err());
-            assert!(stop.get());
-            assert_eq!(state.lock().unwrap().run_ref(), Some(middle.run));
-            runtime.block_on(check_destination(mixed, &protected, true))?;
-            plan.revalidate_rollback(next_pid, &active)?;
+            event.fail_and_recheck(&mut early, &mut first_standby, &journal, next_pid, || {
+                assert_eq!(state.lock().unwrap().run_ref(), Some(middle.run));
+                runtime.block_on(check_destination(mixed, &protected, true))
+            })?;
             let mut writer = Store::acquire(root.path())?;
             assert_eq!(writer.read()?, journal);
             assert!(early.evidence_current());
             first_standby.project_bundled(None)?.admit(next_pid)?;
-            let mut retiring = NativeOwner::capture_for(
+            let retiring = NativeOwner::capture_for(
                 &state,
                 middle.run.instance,
                 &|| false,
@@ -2864,31 +2915,17 @@ async fn bundled_chain(fail_native: Option<WindowEvent>) -> TestResult {
                 Some(second),
             )?;
             let owner = ProcessOwner::rollback(early.change()).unwrap();
-            let claim = Rollback {
-                store: &mut writer,
-                expected: &journal,
-                owner,
-                supervisor: &supervisor,
-            }
-            .claim(&mut retiring, false)
-            .unwrap();
-            let published = Standby::restore(
-                Some(first_standby),
-                claim,
-                retiring,
-                &|_| panic!("native target cannot be the fallback"),
-                &|elevated| {
-                    assert!(!elevated);
-                    Ok(())
+            restore_failed_window(
+                Rollback {
+                    store: &mut writer,
+                    expected: &journal,
+                    owner,
+                    supervisor: &supervisor,
                 },
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(published.id, stable.id);
-            assert_eq!(published.run, owner.run.durable().unwrap());
-            let released = writer.update(&writer.read()?, |j| j.release_restored(published))?;
-            assert!(released.active().is_none());
-            assert_eq!(released.resume(), zephyr_kernel::recovery::Resume::Normal);
+                retiring,
+                first_standby,
+                stable,
+            )?;
             let mut current = state.into_inner().unwrap();
             assert_eq!(current.run_ref(), Some(owner.run));
             runtime.block_on(exercise_local_rule(proxy))?;

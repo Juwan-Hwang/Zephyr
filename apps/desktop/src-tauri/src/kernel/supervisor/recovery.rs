@@ -376,26 +376,60 @@ impl Reservation<super::bundled::Binding, super::bundled::Fallback> {
         retiring: Option<super::OwnedPid>,
         check: &FallbackCheck<'_>,
     ) -> io::Result<Ready<super::bundled::Binding, super::bundled::Standby>> {
-        // Pin the actual run file (or its absence) while the old primary is
-        // still serving. A conflicting draft must never trigger retirement.
-        let target = match self.checked.bind(store, check.key, &|| {
-            matches!(store.stop_requested(), Ok(false))
-        }) {
-            Ok(target) => target,
-            Err(error) => {
-                store.cancel_reserved(&self.expected, self.change)?;
-                return Err(error);
+        // Prepare the real fallback first. A same-kernel device switch must
+        // share its run-file pin, not accept an unrelated draft or empty slot.
+        let Ready {
+            mut standby,
+            files,
+            pending,
+        } = self.preflight_with(store, check, |_| Ok(None))?;
+        let prepare = || {
+            let previous = if pending.binding.device_switch() {
+                let old = standby.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+                let plan = old.project_bundled(None)?;
+                if retiring.is_none() || pending.base != Some(plan.binding.snapshot) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Some(&*plan)
+            } else {
+                None
+            };
+            let active = || matches!(store.stop_requested(), Ok(false));
+            let target = pending
+                .checked
+                .bind_with(store, check.key, &active, previous)?;
+            if target.binding != pending.binding || !active() {
+                return Err(io::ErrorKind::InvalidData.into());
             }
+            #[cfg(windows)]
+            let target = {
+                let mut staged = target;
+                staged.reserve_host(check.root, pending.owner.run.instance)?;
+                staged
+            };
+            target.admit(retiring)?;
+            Ok(target)
         };
-        Reservation {
-            expected: self.expected,
-            change: self.change,
-            owner: self.owner,
-            checked: target,
-            binding: self.binding,
-            base: self.base,
+        match prepare() {
+            Ok(checked) => Ok(Ready {
+                standby,
+                files,
+                pending: Reservation {
+                    expected: pending.expected,
+                    change: pending.change,
+                    owner: pending.owner,
+                    checked,
+                    binding: pending.binding,
+                    base: pending.base,
+                },
+            }),
+            Err(error) => {
+                drop(files);
+                drop(standby);
+                store.cancel_reserved(&pending.expected, pending.change)?;
+                Err(error)
+            }
         }
-        .preflight_with(store, check, |plan| plan.admit(retiring).map(|()| None))
     }
 }
 

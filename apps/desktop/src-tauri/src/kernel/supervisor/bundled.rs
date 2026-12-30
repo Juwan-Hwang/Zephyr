@@ -654,6 +654,12 @@ pub struct Binding {
 }
 
 impl Binding {
+    // A profile activation has no observed topology. A recovery snapshot
+    // has no activation. Only a live device switch must have both.
+    pub(super) const fn device_switch(&self) -> bool {
+        self.topology.is_some() && self.activation.is_some()
+    }
+
     /// A target is never a fallback grant. Only recover its conditional
     /// settings edit after matching the independently resolved launch.
     pub(crate) fn interrupted_edit(
@@ -706,6 +712,42 @@ impl Binding {
     fn encode(&self) -> io::Result<Vec<u8>> {
         serde_json::to_vec(&("zephyr/bundled-host/v2", self)).map_err(|_json| stale())
     }
+}
+
+/// Only an explicit full-device request may supply missing protection
+/// defaults. Never silently replace a profile's own routing or DNS policy.
+fn device_document(original: &str, enable: bool) -> io::Result<String> {
+    use serde_yaml::Value;
+    let mut document: Value = serde_yaml::from_str(original).map_err(|_yaml| stale())?;
+    let mut resolved = document.clone();
+    resolved.apply_merge().map_err(|_merge| stale())?;
+    let mut tun = resolved
+        .get("tun")
+        .cloned()
+        .unwrap_or_else(|| Value::Mapping(serde_yaml::Mapping::new()));
+    let fields = tun.as_mapping_mut().ok_or_else(stale)?;
+    let before = fields.get("enable").map_or(Some(false), Value::as_bool);
+    if before != Some(!enable) {
+        return Err(stale());
+    }
+    fields.insert(Value::from("enable"), Value::Bool(enable));
+    if enable {
+        fields
+            .entry(Value::from("strict-route"))
+            .or_insert(Value::Bool(true));
+        fields.entry(Value::from("dns-hijack")).or_insert_with(|| {
+            Value::Sequence(vec![Value::from("any:53"), Value::from("tcp://any:53")])
+        });
+    }
+    document
+        .as_mapping_mut()
+        .ok_or_else(stale)?
+        .insert(Value::from("tun"), tun);
+    let result = serde_yaml::to_string(&document).map_err(|_yaml| stale())?;
+    if serde_yaml::from_str::<Value>(&result).ok().as_ref() != Some(&document) {
+        return Err(stale());
+    }
+    Ok(result)
 }
 
 /// The receipt is separate from the ciphertext consumed by reservation.
@@ -771,8 +813,67 @@ impl Fallback {
         key: &[u8; 32],
         active: &dyn Fn() -> bool,
     ) -> io::Result<Standby> {
+        self.bind_with(store, key, active, None)
+    }
+
+    fn switch_delivery(&self, old: &Standby) -> io::Result<()> {
+        let edit = self.binding.activation.as_ref().ok_or_else(stale)?;
+        let profile = self.text.profile.as_ref().ok_or_else(stale)?;
+        let prior = &old.binding;
+        if !cfg!(windows)
+            || !self.binding.device_switch()
+            || prior.activation.is_some()
+            || prior.elevated == self.binding.elevated
+            || prior.snapshot.run.session != self.binding.snapshot.run.session
+            || prior.snapshot.run.instance.checked_add(2) != Some(self.snapshot().run.instance)
+            || self.network != old.network
+            || self.text.profile != old.text.profile
+            || self.pool.is_some()
+            || !self.binding.dependencies.is_empty()
+            || edit.elevated != self.binding.elevated
+            || edit.activation.is_some()
+            || edit.preference.is_some()
+            || edit.profile != profile.name
+            || edit.host_revision != Some(self.binding.host)
+            || edit.build.as_ref() != self.check.launch().identity()
+            || edit.source_revision != <[u8; 32]>::from(Sha256::digest(profile.original.as_bytes()))
+            || edit.scope != <[u8; 32]>::from(Sha256::digest(self.check.delivered()))
+        {
+            return Err(stale());
+        }
+        // Keep all live choices, controller credentials, speed proof, mode
+        // and listener intent. A device grant cannot also change these.
+        let mut expected = prior.clone();
+        expected.snapshot = self.snapshot();
+        expected.host = self.binding.host;
+        expected.elevated = self.binding.elevated;
+        expected.activation.clone_from(&self.binding.activation);
+        if expected != self.binding
+            || self.text.delivered()
+                != device_document(old.text.delivered(), self.binding.elevated)?
+        {
+            return Err(stale());
+        }
+        old.confirm()
+    }
+
+    pub(super) fn bind_with(
+        self,
+        store: &Store,
+        key: &[u8; 32],
+        active: &dyn Fn() -> bool,
+        previous: Option<&Standby>,
+    ) -> io::Result<Standby> {
         let files = self.verify_reserved(store, key)?;
-        let delivery = self.check.bind(active)?;
+        let delivery = if let Some(old) = previous {
+            self.switch_delivery(old)?;
+            self.check.bind_switch(&old.delivery)?
+        } else {
+            if self.binding.device_switch() {
+                return Err(stale());
+            }
+            self.check.bind(active)?
+        };
         if self.binding.activation.is_some() {
             delivery.require_trial_slot()?;
         }
@@ -1016,7 +1117,9 @@ impl Standby {
             return Err(stale());
         }
         if self.binding.elevated {
-            if self.pool.is_some() || self.binding.activation.is_some() {
+            if self.pool.is_some()
+                || (self.binding.activation.is_some() && !self.binding.device_switch())
+            {
                 return Err(stale());
             }
             self.confirm()?;
@@ -1443,6 +1546,33 @@ pub(crate) mod tests {
     use super::*;
     use std::{fs, net::TcpListener, path::PathBuf, process::Stdio, time::Duration};
     use zephyr_kernel::Platform;
+
+    #[test]
+    fn device_projection_preserves_policy_and_refuses_weaker_explicit_settings() -> io::Result<()> {
+        let original = "external-controller: 127.0.0.1:9090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nmixed-port: 7890\nrules: ['MATCH,REJECT']\n";
+        let enabled = device_document(original, true)?;
+        let valid = |yaml: &str| {
+            zephyr_kernel::managed::TunPlan::from_bundled(yaml.as_bytes(), Platform::Windows, None)
+                .is_some()
+        };
+        assert!(valid(&enabled));
+        assert!(device_document(&enabled, true).is_err());
+        assert!(device_document(original, false).is_err());
+        let off = device_document(&enabled, false)?;
+        assert!(!valid(&off));
+        assert_eq!(device_document(&off, true)?, enabled);
+        for explicit in ["strict-route: false", "dns-hijack: ['any:53']"] {
+            let source = format!("{original}tun: {{enable: false, {explicit}}}\n");
+            assert!(!valid(&device_document(&source, true)?));
+        }
+        let mut parsed: serde_yaml::Value = serde_yaml::from_str(&enabled).unwrap();
+        parsed.as_mapping_mut().unwrap().remove("tun");
+        assert_eq!(
+            parsed,
+            serde_yaml::from_str::<serde_yaml::Value>(original).unwrap()
+        );
+        Ok(())
+    }
 
     pub(in crate::kernel::supervisor) async fn select(
         verified: &Verified,
