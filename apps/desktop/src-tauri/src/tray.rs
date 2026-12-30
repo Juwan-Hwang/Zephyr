@@ -543,6 +543,11 @@ impl TrayTun {
                 return Self::Delivered(tun);
             }
         }
+        // A service device was checked independently of the desktop token.
+        // Never let ordinary launch suppression mask a running tunnel.
+        if let zephyr_kernel::control::Fact::Observed(tun) = core.runtime_facts().tun_enabled {
+            return Self::Delivered(tun);
+        }
         Self::Running
     }
 
@@ -574,10 +579,8 @@ impl TrayTun {
 ///
 /// Windows: an unelevated process starts the core without TUN whatever
 /// the preference says (see `Settings::to_global_prefs`), so it reports
-/// TUN off and keeps the preference for the next elevated start. Reporting
-/// the preference instead would show TUN on while it is off, the sync
-/// would copy that into the in-app switches, and a tray click would turn
-/// TUN "off" instead of offering the administrator relaunch.
+/// TUN off without a confirmed service device. A saved preference alone
+/// never authorizes starting the service.
 fn applicable_tun_preference(app: &AppHandle) -> Option<bool> {
     #[cfg(target_os = "windows")]
     if !crate::elevation::is_elevated() {
@@ -1005,8 +1008,10 @@ fn toggle_sys_proxy(app: &AppHandle) {
 }
 
 fn toggle_tun(app: &AppHandle) {
-    // Rate limit: prevent concurrent TUN toggles (same protection as main UI)
-    if !crate::core_manager::try_acquire_tun_toggle() {
+    // The Windows handoff uses the same renderer guard and single-use
+    // admission ticket as the main switch. A legacy PATCH lock would
+    // disqualify its own request at desktop admission.
+    if !cfg!(windows) && !crate::core_manager::try_acquire_tun_toggle() {
         // TUN is already being toggled, ignore duplicate click
         return;
     }
@@ -1033,8 +1038,7 @@ fn toggle_tun(app: &AppHandle) {
         return;
     }
 
-    // Emit event to frontend to handle TUN toggle
-    // The lock will be released by the frontend via release_tun_toggle command
+    // The frontend releases the legacy lock where applicable.
     crate::backend_event::emit_to_main(app, "tray-tun-changed", !current);
 }
 

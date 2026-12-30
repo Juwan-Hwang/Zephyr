@@ -5,7 +5,7 @@
  */
 
 import { invoke, attachStartedCore, getCurrentWindow, whileCoreReplaced, coreReplacements, coreReplacementInProgress, bundledWriteRun, ownsWriteRun, refreshKernelSession } from '../api.js';
-import { restartCore, getConfig } from '../kernel-client.js';
+import { restartCore, getConfig, switchBundledTun } from '../kernel-client.js';
 import { tunLogger } from '../utils/logger.js';
 import { showNotification, showConfirmModal } from './notifications.js';
 import { translations, currentLang } from '../i18n.js';
@@ -139,57 +139,6 @@ async function revealMainWindow() {
 }
 
 /**
- * Windows: TUN needs an elevated process (the core inherits the app's token).
- * Offer to relaunch Zephyr as administrator, the counterpart of the macOS root
- * restart and the Linux permission grant. When the process is already
- * elevated it reports the failure itself (relaunching would not help).
- *
- * @param {Record<string, string>} t
- * @returns {Promise<boolean>} Whether the failure was reported here: true
- *   once this told the user something (or the relaunch ran); false when
- *   elevation could not be checked, the window could not be shown for the
- *   prompt, or the user declined, so the caller reports the original failure.
- */
-async function offerWindowsAdminRelaunch(t) {
-    const elevated = await invoke(COMMANDS.IS_PROCESS_ELEVATED).catch(() => null);
-    if (elevated === true) {
-        // Already administrator: "run as administrator" would be wrong advice.
-        showNotification(t.tunFailedElevated || "Couldn't turn on TUN mode. Check the core log for details", 'error');
-        return true;
-    }
-    if (elevated !== false) return false;
-    // A standard account can't elevate as itself: say so instead of offering a restart that fails.
-    if (await invoke(COMMANDS.CAN_ELEVATE_AS_SELF).catch(() => null) === false) {
-        showNotification(t.tunWindowsNotAdmin || 'TUN mode needs administrator rights, and this Windows account is not an administrator', 'error');
-        return true;
-    }
-    // A prompt in a window that stayed hidden would hold the switch forever.
-    if (!(await revealMainWindow())) return false;
-    const relaunch = await showConfirmModal(
-        'TUN',
-        t.tunWindowsAdminPrompt || 'TUN mode needs administrator rights. Restart Zephyr as administrator?'
-    );
-    // Declined: the failure may not be about rights at all, so report it as is.
-    if (!relaunch) return false;
-    try {
-        // On success the app exits and the elevated instance starts with TUN on.
-        await invoke(COMMANDS.RESTART_AS_ADMIN, { enableTun: true });
-    } catch (err) {
-        tunLogger.error('Windows elevated relaunch failed', err);
-        if (err === 'canceled') {
-            showNotification(t.tunAuthCanceled || 'Authorization canceled', 'error');
-        } else if (err === 'not_admin_user') {
-            showNotification(t.tunWindowsNotAdmin || 'TUN mode needs administrator rights, and this Windows account is not an administrator', 'error');
-        } else if (typeof err === 'string' && err.startsWith('pref_save_failed')) {
-            showNotification(t.tunPrefSaveFailedNotEnabled, 'warning');
-        } else {
-            showNotification(t.tunWindowsRelaunchFailed || 'Could not restart as administrator', 'error');
-        }
-    }
-    return true;
-}
-
-/**
  * Restart the core on the profile it is running, as the other restarts do:
  * when that file fails to load and the core falls back to another profile
  * (or the minimal config), keep and report the fallback, and run recovery
@@ -270,6 +219,7 @@ export function initTunToggle() {
             }
         };
         const isMac = navigator.platform.toLowerCase().includes('mac');
+        const isWindows = navigator.userAgent.toLowerCase().includes('windows') || /^win/i.test(navigator.platform);
         appStore.set('isNetworkUpdating', true);
 
         // Show loading state
@@ -296,6 +246,44 @@ export function initTunToggle() {
             || (tunWriteGeneration === coreReplacements() && !coreReplacementInProgress());
 
         const initialRun = bundledWriteRun();
+        const switchWindows = async () => {
+            const controller = new AbortController();
+            const cancel = () => controller.abort();
+            window.addEventListener('pagehide', cancel, { once: true });
+            let submitted = false;
+            try {
+                if (!initialRun || !await revealMainWindow() || !ownsWriteRun(initialRun) || controller.signal.aborted) {
+                    throw new Error('TUN prompt unavailable');
+                }
+                submitted = true;
+                const result = await switchBundledTun(initialRun, enable, controller.signal);
+                if (!ownsWriteRun(result.run)) throw new Error('Superseded TUN handoff');
+                toggle.checked = result.actual;
+                toggle.indeterminate = false;
+                delete toggle.dataset.tunUnknown;
+                appStore.set('isTunEnabled', result.actual);
+                renderTunStatus(statusText, result.actual);
+                Bus.emit(Events.CORE_RESTARTED, { activeConfig: result.activeConfig, trafficUpdated: true, prepared: true, dnsOverlay: false });
+                if (result.actual !== enable) showNotification(t.kernelRolledBack, 'warning');
+                else showNotification(enable ? t.tunEnabled : t.tunDisabled, 'success');
+            } catch (err) {
+                const blocked = err && typeof err === 'object' && 'status' in err && err.status === 'blocked';
+                if (statusText?.dataset.i18n === 'configuringTun') {
+                    if ((!submitted || blocked) && initialRun && ownsWriteRun(initialRun) && !wasUnknown) {
+                        toggle.checked = priorValue;
+                        toggle.indeterminate = false;
+                        renderTunStatus(statusText, priorValue);
+                    } else showUnknown();
+                }
+                const state = blocked && /** @type {any} */ (err).reason?.state;
+                if (state === 'cancelled') showNotification(t.tunAuthCanceled, 'info');
+                else if (state === 'rebuild_profile') showNotification(t.kernelReapplyProfile, 'warning');
+                else if (submitted && !blocked) showNotification(t.kernelRecoveryWarning, 'warning');
+                else showNotification(t.tunWindowsServiceFailed, 'error');
+            } finally {
+                window.removeEventListener('pagehide', cancel);
+            }
+        };
         /** @param {import('../kernel-client/session.js').RunRef|null} run */
         const applyLiveTun = async run => {
             // Share the native config lock with full DNS overlay reloads.
@@ -345,6 +333,10 @@ export function initTunToggle() {
         };
 
         try {
+            if (isWindows) {
+                await switchWindows();
+                return;
+            }
             // On macOS, handle TUN mode with root privileges
             if (isMac) {
                 if (enable) {
@@ -599,7 +591,6 @@ export function initTunToggle() {
 
             const ua = navigator.userAgent.toLowerCase();
             const isLinux = ua.includes('linux');
-            const isWindows = ua.includes('windows');
             // Window still hidden: report the failure below instead of a prompt nobody sees.
             if (isLinux && enable && await revealMainWindow()) {
                 const grantPermission = await showConfirmModal(
@@ -659,12 +650,7 @@ export function initTunToggle() {
                         }
                     }
                 }
-            } else if (!(isWindows && enable && await offerWindowsAdminRelaunch(t).catch((e) => {
-                // The prompt itself failed (window or modal error): still
-                // tell the user TUN did not start.
-                tunLogger.warn('Windows admin relaunch prompt failed', e);
-                return false;
-            }))) {
+            } else {
                 // Both messages are about turning TUN on (and the advice
                 // in them about rights); a failed disable gets its own.
                 if (enable) showNotification(isMac ? t.tunFailedMac : t.tunFailed, 'error');

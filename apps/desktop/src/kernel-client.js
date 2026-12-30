@@ -9,6 +9,7 @@ import { confirmedStopped, validRun, covers } from './kernel-client/session.js';
 import {
     invoke, invokeWithStartTicket, refreshKernelSession, currentKernelSession,
     readingKernelSession, coreReplacementInProgress, canFollowRun, replaceControllerSession,
+    ownsWriteRun, whileCoreReplaced, attachStartedCore,
 } from './api.js';
 
 export const transport = 'direct-clash';
@@ -290,6 +291,46 @@ export async function activateExtensionProfile(profile, signal, preparing) {
 
 export function listKernels() {
     return invoke(COMMANDS.LIST_KERNELS);
+}
+
+/** A device grant belongs to one bundled run, never to the desktop process.
+ * @param {import('./kernel-client/session.js').RunRef} run
+ * @param {boolean} enable
+ * @param {AbortSignal} signal
+ */
+export async function switchBundledTun(run, enable, signal) {
+    const previous = currentKernelSession();
+    if (!previous?.activeConfig || !ownsWriteRun(run) || signal.aborted) throw new Error('Stale TUN request');
+    let cancel = () => {};
+    const abort = () => cancel();
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+        const { receipt, started } = await whileCoreReplaced(async () => {
+            const receipt = await invokeWithStartTicket(COMMANDS.SWITCH_BUNDLED_TUN, { run, enable }, id => {
+                cancel = () => { void discardPreflight(id); };
+                if (signal.aborted) cancel();
+            });
+            if (!validRun(receipt?.run) || receipt.run.session !== run.session || receipt.run.instance <= run.instance
+                || !['observing', 'rolled_back'].includes(receipt.status)) throw new Error('Invalid TUN receipt');
+            return { receipt, started: await attachStartedCore(receipt) };
+        });
+        const actual = receipt.status === 'observing' ? enable : !enable;
+        const fact = currentKernelSession()?.facts.tunEnabled;
+        if (!ownsWriteRun(receipt.run) || started.active_config !== previous.activeConfig
+            || fact?.value !== actual || fact.source !== (actual ? 'observed' : 'kernel')) {
+            throw new Error('Unconfirmed TUN handoff');
+        }
+        return { run: receipt.run, activeConfig: started.active_config, actual };
+    } catch (error) {
+        // A rejected preparation cannot have retired the previous process.
+        if (!(error && typeof error === 'object' && 'status' in error && error.status === 'blocked')
+            && currentKernelSession() === previous) {
+            await refreshKernelSession({ invalidate: true, notify: true });
+        }
+        throw error;
+    } finally {
+        signal.removeEventListener('abort', abort);
+    }
 }
 
 /** A connection attempt can start an installed Windows service. Only call

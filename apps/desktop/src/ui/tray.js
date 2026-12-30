@@ -645,8 +645,7 @@ async function alignStoreWithStoppedTunPreference() {
     let shown = settings.tun_enabled;
     // Windows: an unelevated process starts the core without TUN whatever the
     // preference says, and the backend reports TUN off (see
-    // `applicable_tun_preference`): show the same, so the switch offers the
-    // administrator relaunch instead of claiming TUN is on.
+    // `applicable_tun_preference`). A stopped core has no service device.
     if (navigator.userAgent.toLowerCase().includes('windows')
         && await invoke(COMMANDS.IS_PROCESS_ELEVATED).catch(() => null) === false) {
         shown = false;

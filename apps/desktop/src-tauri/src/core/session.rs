@@ -297,7 +297,10 @@ impl ForegroundRun for crate::kernel::supervisor::bundled::Restored {
 
     fn into_state(self, (): ()) -> CoreData {
         #[cfg(windows)]
-        super::tun_manager::set_tun_mode(self.binding.elevated);
+        {
+            super::tun_manager::clear_live_tun_override();
+            super::tun_manager::set_tun_mode(self.binding.elevated);
+        }
         CoreData {
             instance_revision: self.owner.run.instance,
             process: Some(self.child),

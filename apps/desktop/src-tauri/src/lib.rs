@@ -536,7 +536,7 @@ impl Settings {
     /// Without administrator rights the core cannot create the adapter, so a
     /// normal launch after an elevated session (autostart, Start menu) would
     /// otherwise try TUN again and fail; it starts without TUN instead, keeps
-    /// the preference, and the switch offers the administrator relaunch.
+    /// the preference, and the switch requires a separate service grant.
     pub fn to_global_prefs(&self) -> crate::core_manager::core::core_process::GlobalPreferences {
         #[cfg(target_os = "windows")]
         // Off, not unset, when unelevated: an unset preference would let the

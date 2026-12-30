@@ -1130,6 +1130,22 @@ mod tests {
     }
 
     #[test]
+    fn observed_device_precedes_ordinary_launch_suppression_only_while_running() {
+        use crate::tray::TrayTun;
+        use zephyr_kernel::control::{Fact, RuntimeFacts};
+        let mut core = super::super::CoreData::new();
+        for (fact, shown) in [(Fact::Expected(true), false), (Fact::Observed(true), true)] {
+            core.set_runtime_facts(RuntimeFacts {
+                tun_enabled: fact,
+                ..RuntimeFacts::UNKNOWN
+            });
+            let status = |running| TrayTun::snapshot(&core, running).resolve(|| None, || false);
+            assert_eq!(status(true), Some(shown));
+            assert_eq!(status(false), Some(false));
+        }
+    }
+
+    #[test]
     fn acknowledged_tun_hides_prior_facts_until_native_readback() {
         use crate::tray::TrayTun;
         use zephyr_kernel::control::{Fact, RuntimeFacts};

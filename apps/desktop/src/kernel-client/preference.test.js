@@ -28,6 +28,31 @@ afterEach(() => {
     vi.restoreAllMocks();
 });
 
+it.each(['observing', 'rolled_back'])('reattaches the exact bundled TUN run after %s', async status => {
+    const { client, invoke } = await setup();
+    const next = live({ ...run, instance: 4, apply: 0 });
+    const actual = status === 'observing';
+    next.facts = { tunEnabled: { source: actual ? 'observed' : 'kernel', value: actual } };
+    invoke.mockResolvedValueOnce({ status, run: next.info.run }).mockResolvedValueOnce(next);
+    await expect(client.switchBundledTun(run, true, new AbortController().signal)).resolves.toEqual({
+        run: next.info.run, activeConfig: next.activeConfig, actual,
+    });
+    expect(invoke.mock.calls).toEqual([
+        ['switch_bundled_tun', { run, enable: true, onStarted: '__CHANNEL__:19' }],
+        ['get_kernel_session', undefined],
+    ]);
+});
+
+it('refuses a later application of the same replacement instance', async () => {
+    const { client, invoke } = await setup();
+    const receipt = { ...run, instance: 4, apply: 0 };
+    const next = live({ ...receipt, apply: 1 });
+    next.facts = { tunEnabled: { source: 'observed', value: true } };
+    invoke.mockResolvedValueOnce({ status: 'observing', run: receipt }).mockResolvedValueOnce(next);
+    await expect(client.switchBundledTun(run, true, new AbortController().signal)).rejects.toThrow();
+    expect(client.currentKernelSession().info.run).toEqual(next.info.run);
+});
+
 it('requests a localized host decision without supplying the warning or consent', async () => {
     const { client, invoke } = await setup();
     invoke.mockResolvedValueOnce('true').mockResolvedValueOnce(true);
