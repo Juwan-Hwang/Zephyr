@@ -62,7 +62,10 @@ impl Hosted {
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        prepared.start()
+        let supervisor = Supervisor::installed()?;
+        let child = prepared.start()?;
+        supervisor.track(&child);
+        Ok(child)
     }
 
     pub(super) fn rollback(

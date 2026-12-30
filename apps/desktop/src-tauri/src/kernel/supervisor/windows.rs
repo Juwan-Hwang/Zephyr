@@ -1,5 +1,5 @@
 use std::mem::size_of;
-use std::os::windows::io::{AsRawHandle as _, RawHandle};
+use std::os::windows::io::{AsRawHandle as _, OwnedHandle, RawHandle};
 use windows_sys::Win32::{
     Foundation::FILETIME,
     System::Threading::{GetProcessId, GetProcessTimes},
@@ -35,14 +35,53 @@ pub(super) fn owns_peer(owner: super::OwnedPid, server: u16, client: u16) -> boo
         .is_some_and(|words| matches_peer(&words, owner.pid, server, client))
 }
 
+/// A service process may deny OpenProcess to its ordinary desktop. Match
+/// the original generation without locking unrelated processes or holding
+/// the registry across process queries. A failed match must not reopen it.
+fn service_handle(owner: super::OwnedPid) -> std::io::Result<Option<OwnedHandle>> {
+    use std::io::ErrorKind;
+    let Some(supervisor) = super::SUPERVISOR.get() else {
+        return Ok(None);
+    };
+    let entry = super::lock(&supervisor.children)
+        .iter()
+        .find(|child| child.service == Some(owner))
+        .map(|child| child.process.clone());
+    let Some(tracked) = entry else {
+        return Ok(None);
+    };
+    let child = tracked.upgrade().ok_or(ErrorKind::NotFound)?;
+    let process = child.try_lock().map_err(|_lock| ErrorKind::WouldBlock)?;
+    let super::ProcessHandle::Service(service) = &process.child else {
+        return Err(ErrorKind::InvalidData.into());
+    };
+    if process.requested
+        || process.identity != Some(owner)
+        || service.pid != owner.pid
+        || !process.registration.as_ref().is_some_and(|reg| {
+            reg.owner.role == super::ProcessRole::Primary
+                && reg.owner.run.instance == service.request.instance.get()
+                && reg.kind == service.request.kernel
+        })
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    service.process.try_clone().map(Some)
+}
+
 pub(super) fn owns_listeners(
     owner: super::OwnedPid,
     required: &super::listeners::Bindings,
 ) -> bool {
-    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+    use std::os::windows::io::FromRawHandle as _;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
+    match service_handle(owner) {
+        Ok(Some(process)) => return owns_listeners_handle(&process, owner, required),
+        Err(_) => return false,
+        Ok(None) => (),
+    }
     // SAFETY: only query and wait rights; no pointers are provided.
     let raw = unsafe {
         OpenProcess(
@@ -60,7 +99,7 @@ pub(super) fn owns_listeners(
 }
 
 pub(super) fn owns_listeners_handle(
-    process: &std::os::windows::io::OwnedHandle,
+    process: &OwnedHandle,
     owner: super::OwnedPid,
     required: &super::listeners::Bindings,
 ) -> bool {

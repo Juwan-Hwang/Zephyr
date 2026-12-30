@@ -1052,7 +1052,13 @@ fn lock<T>(state: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-type ChildRegistry = Mutex<Vec<Weak<Mutex<Process>>>>;
+struct TrackedChild {
+    process: Weak<Mutex<Process>>,
+    #[cfg(windows)]
+    service: Option<OwnedPid>,
+}
+
+type ChildRegistry = Mutex<Vec<TrackedChild>>;
 
 #[derive(Clone)]
 pub struct Supervisor {
@@ -1323,9 +1329,21 @@ impl Supervisor {
     }
 
     fn track(&self, child: &ManagedChild) {
+        #[cfg(windows)]
+        let service = {
+            let process = lock(&child.0);
+            match &process.child {
+                ProcessHandle::Service(_) => process.identity,
+                ProcessHandle::Local(_) => None,
+            }
+        };
         let mut children = lock(&self.children);
-        children.retain(|entry| entry.strong_count() != 0);
-        children.push(Arc::downgrade(&child.0));
+        children.retain(|entry| entry.process.strong_count() != 0);
+        children.push(TrackedChild {
+            process: Arc::downgrade(&child.0),
+            #[cfg(windows)]
+            service,
+        });
     }
 
     /// Panic/quit cleanup never blocks on a lock held by the panicking thread.
@@ -1341,7 +1359,7 @@ impl Supervisor {
         };
         let live = children
             .iter()
-            .filter_map(Weak::upgrade)
+            .filter_map(|entry| entry.process.upgrade())
             .collect::<Vec<_>>();
         drop(children);
         for child in live {
