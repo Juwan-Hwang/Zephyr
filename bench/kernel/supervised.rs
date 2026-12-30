@@ -143,7 +143,7 @@ async fn sampled_hit(
 fn helpers(supervisor: &Supervisor) -> Vec<ManagedChild> {
     lock(&supervisor.children)
         .iter()
-        .filter_map(std::sync::Weak::upgrade)
+        .filter_map(|entry| entry.process.upgrade())
         .filter(|child| {
             lock(child)
                 .registration
