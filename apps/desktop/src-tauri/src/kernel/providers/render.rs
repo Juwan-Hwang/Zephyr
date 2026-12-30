@@ -146,6 +146,8 @@ impl KeyInputs {
         let bound = pending.bind(rules.contents()).map_err(Issue::Rule)?;
         let (template, choices) = match &self.input.selections {
             #[cfg(target_os = "linux")]
+            super::Selections::Routed(_) => return Err(Issue::Check),
+            #[cfg(target_os = "linux")]
             super::Selections::Profile(saved) => {
                 let pair = saved
                     .as_ref()

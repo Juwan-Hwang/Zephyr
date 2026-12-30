@@ -155,10 +155,11 @@ impl ManagedPlan {
             ManagedCandidate::from_pending(original, pending, &key, owner, binding.clone())
                 .map_err(|_check| Issue::Check)?;
         ticket.check().map_err(Issue::from)?;
-        let source = if matches!(
-            request.input.selections,
-            super::providers::Selections::Profile(_)
-        ) {
+        let source = if request.intent == Intent::Restart
+            || matches!(
+                request.input.selections,
+                super::providers::Selections::Profile(_)
+            ) {
             let refresh = request.intent == Intent::Restart;
             if base.run.is_some() != (request.activation.is_some() || refresh)
                 || (refresh && request.activation.is_some())
@@ -322,10 +323,12 @@ impl ManagedPlan {
         };
         let (origin, sealed) = Origin::prepare(app, base, &home, &key)
             .map_err(|issue| HandoffError::Admission(issue.into()))?;
-        if let Source::Bundled { request, .. } = &self.source {
-            origin
-                .require_selections(request)
-                .map_err(|issue| HandoffError::Admission(issue.into()))?;
+        if let Source::Bundled { request, .. } | Source::Profile { request, .. } = &self.source {
+            if request.intent == Intent::Restart || matches!(self.source, Source::Bundled { .. }) {
+                origin
+                    .require_selections(request)
+                    .map_err(|issue| HandoffError::Admission(issue.into()))?;
+            }
         }
         let mut store = Store::acquire(&home).map_err(|_disk| Failure::Frozen)?;
         let journal_before = store.read().map_err(|_disk| Failure::Frozen)?;

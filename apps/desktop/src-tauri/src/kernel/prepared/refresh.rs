@@ -370,10 +370,10 @@ impl Target {
         notify(
             &app,
             self.owner.run,
-            if result.is_ok() {
-                "observing"
-            } else {
-                "failed"
+            match result {
+                Ok(()) => "observing",
+                Err(Issue::Selection) => "reselect",
+                Err(_) => "failed",
             },
         );
         result

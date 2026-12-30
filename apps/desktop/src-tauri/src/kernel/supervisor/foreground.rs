@@ -6,7 +6,10 @@ use crate::{
         core::session::{ManagedAccess, Mode},
         CoreData,
     },
-    kernel::{control::ready, providers::recovery::Binding},
+    kernel::{
+        control::ready,
+        providers::{recovery::Binding, Selections},
+    },
 };
 use std::sync::Arc;
 use tokio::time::{timeout_at, Instant};
@@ -114,6 +117,14 @@ impl Capture {
                 .process()
                 .is_some_and(|child| self.peer.process.ptr_eq(&Arc::downgrade(&child.0)))
             && self.live()
+    }
+
+    pub(crate) fn selections(&self, deadline: Instant) -> Option<Selections> {
+        let choices = self.delivered(deadline)?;
+        Some(match &self.config {
+            Receipt::Clash(_) => Selections::Managed(choices.into()),
+            Receipt::Routed(doc) => Selections::Routed(doc.static_paths()),
+        })
     }
 
     /// Blocking worker, first before reservation and again under mode

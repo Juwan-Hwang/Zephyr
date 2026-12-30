@@ -59,4 +59,8 @@ it('ignores old-generation notices and late replies after a switch', async () =>
     expect(client.showNotification).not.toHaveBeenCalled();
     event({ payload: { state: 'warning', run: { ...run, apply: 1 } } });
     expect(client.showNotification).toHaveBeenCalledWith('kernelRefreshWarning', 'warning');
+    event({ payload: { state: 'reselect', run } });
+    expect(client.showNotification).toHaveBeenCalledTimes(1);
+    event({ payload: { state: 'reselect', run: { ...run, apply: 1 } } });
+    expect(client.showNotification).toHaveBeenCalledWith('kernelRefreshReselect', 'warning');
 });

@@ -221,7 +221,7 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
         super::providers::Selections::Bundled(_) => {
             switch_to(&settings, &request.profile, choice, request.target)
         }
-        super::providers::Selections::Profile(_)
+        super::providers::Selections::Managed(_) | super::providers::Selections::Routed(_)
             if request.intent == super::managed::Intent::Restart =>
         {
             running_revision(
@@ -232,6 +232,7 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
                 request.selection_revision,
             )
         }
+        super::providers::Selections::Routed(_) => return None,
         super::providers::Selections::Managed(_) | super::providers::Selections::Profile(_) => {
             host_revision(&settings, &request.profile, choice, request.target)
         }

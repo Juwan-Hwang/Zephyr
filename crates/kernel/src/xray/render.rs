@@ -1,6 +1,7 @@
 //! Isolated, offline conversion for an ordinary local Xray process. Preserve
 //! the document and keep credentials and the control socket out of diagnostics.
 mod menu;
+mod paths;
 pub(crate) mod profile;
 use super::{
     control::Group,
@@ -12,6 +13,7 @@ use crate::{
     BuildFeatures, KernelKind,
 };
 pub use menu::Menu;
+pub use paths::StaticPaths;
 pub use profile::profile_input;
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
@@ -42,6 +44,7 @@ pub struct Audited {
     controls: BTreeMap<usize, Group>,
     projection: Projection,
     menu: Menu,
+    paths: std::sync::Arc<StaticPaths>,
     private_control: bool,
     source_revision: [u8; 32],
     ranges: Vec<(usize, usize)>,
@@ -49,6 +52,11 @@ pub struct Audited {
 }
 
 impl Audited {
+    #[must_use]
+    pub fn static_paths(&self) -> std::sync::Arc<StaticPaths> {
+        std::sync::Arc::clone(&self.paths)
+    }
+
     /// For the owning session only. Never include labels in diagnostics.
     #[must_use]
     pub const fn menu(&self) -> &Menu {
@@ -139,7 +147,7 @@ impl Audited {
     }
 }
 
-fn decode(text: &str, mixed: u16) -> Result<Config, Failure> {
+fn decode(text: &str, mixed: u16) -> Result<(Config, Yaml), Failure> {
     if text.len() > submorph::ParseOptions::default().max_bytes {
         return Err(Failure::Source);
     }
@@ -210,7 +218,7 @@ fn decode(text: &str, mixed: u16) -> Result<Config, Failure> {
     }
     config.general.mixed_port = Some(mixed);
     config.general.log_level = Some("silent".into());
-    Ok(config)
+    Ok((config, doc))
 }
 
 fn endpoint(proxy: &Proxy, emitted: &Value) -> bool {
@@ -361,7 +369,9 @@ pub fn prepare(
     {
         return Err(Failure::Host);
     }
-    let mut config = decode(text, mixed)?;
+    let (mut config, doc) = decode(text, mixed)?;
+    let paths = StaticPaths::capture(&config, &doc, choices).ok_or(Failure::Source)?;
+    drop(doc);
     let mut menu = Menu::source(&config)?;
     let projection = Projection::project(&mut config, choices).map_err(Failure::Policy)?;
     let mut options = ConvertOptions::default();
@@ -410,6 +420,7 @@ pub fn prepare(
         bytes,
         controls,
         menu,
+        paths: paths.into(),
         projection,
         ranges,
         mixed,
@@ -449,6 +460,48 @@ rules:
             identity,
             advertised: None,
         })
+    }
+
+    #[test]
+    fn refresh_remaps_static_paths_and_rechecks_dialers() -> Result<(), Failure> {
+        let source = "mixed-port: 7891
+mode: rule
+proxies:
+  - {name: a, type: socks5, server: 192.0.2.1, port: 1080}
+  - {name: aa, type: socks5, server: 192.0.2.2, port: 1081, dialer-proxy: via}
+  - {name: via, type: socks5, server: 192.0.2.3, port: 1082}
+proxy-groups:
+  - {name: Pick, type: select, proxies: [a, aa]}
+rules: ['MATCH,Pick']";
+        let build = build()?;
+        let prior = prepare(source, &build, 7891, None, &BTreeMap::from([(0, 1)]))?.static_paths();
+        let changed = source
+            .replace("[a, aa]", "[aa, a]")
+            .replace(
+                "  - {name: Pick",
+                "  - {name: Other, type: select, proxies: [a]}\n  - {name: Pick",
+            )
+            .replace("'MATCH,Pick'", "'DOMAIN,deny.invalid,REJECT','MATCH,Pick'");
+        let refresh = |text: &str| {
+            let (input, mixed, pins) = prior.refresh_input(text, None).ok_or(Failure::Source)?;
+            let next = prepare(&input, &build, mixed, None, &pins)?;
+            Ok::<_, Failure>((prior.retained_by(&next.static_paths()), next))
+        };
+        let (retained, next) = refresh(&changed)?;
+        assert!(retained);
+        assert_eq!(next.choices(), BTreeMap::from([(0, 0), (1, 0)]));
+        assert_eq!(next.projection().rules, [Target::Reject, Target::Node(1)]);
+        for port in ["1081", "1082"] {
+            assert!(!refresh(&changed.replace(port, "1099"))?.0);
+        }
+        assert!(refresh(&source.replace("1080", "1099"))?.0);
+        assert!(prior
+            .refresh_input(&source.replace("aa", "bb"), None)
+            .is_none());
+        assert!(prior
+            .refresh_input(&source.replace("Pick", "Other"), None)
+            .is_none());
+        Ok(())
     }
 
     #[test]

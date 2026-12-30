@@ -372,7 +372,11 @@ fn prepare(
     } else {
         authorized(&settings, &profile, family)?
     };
-    let selections = selections(&settings, &profile)?;
+    let selections = if refresh.is_some() {
+        super::previous::Origin::refresh_selections(app, base)?
+    } else {
+        selections(&settings, &profile)?
+    };
     let prefs = settings.to_global_prefs();
     drop(settings);
     plain_profile(app, &profile)?;
@@ -430,6 +434,11 @@ fn prepare(
 const fn preparation_issue(error: managed::Error) -> Issue {
     match error {
         managed::Error::State(issue) => issue,
+        managed::Error::Prepare(providers::Issue::Audit(
+            zephyr_kernel::managed::AuditIssue::Path(zephyr_kernel::managed::PathIssue::Selection(
+                ..,
+            )),
+        )) => Issue::Selection,
         managed::Error::Prepare(_) => Issue::Check,
     }
 }

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 mod recovery;
+mod selection;
 
 #[tokio::test]
 #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux kernels"]
@@ -72,13 +73,17 @@ async fn official_subscription_preserves_temporary_switch() -> TestResult {
     wait_for_stable(&home).await?;
     assert!(host.manage(Arc::new(SchedulerState::new())));
     let expected = serde_json::from_value(serde_json::to_value(run)?)?;
-    let next = selector_source(
-        mixed,
-        first.local_addr()?.port(),
-        second.local_addr()?.port(),
-    )
-    .replace("[a, aa]", "[aa, a]")
-    .replace("'MATCH,Pick'", "'NETWORK,UDP,REJECT','MATCH,Pick'");
+    let next = source
+        .original
+        .replacen(
+            "proxies: [",
+            &format!(
+                "proxies: [{{name: Extra, type: socks5, server: 127.0.0.1, port: {}}},",
+                second.local_addr()?.port()
+            ),
+            1,
+        )
+        .replace("'MATCH,Route'", "'DOMAIN,one.invalid,Extra','MATCH,Route'");
     download(host, &next).await?;
     let actual = pending(host, &expected).await?;
     refresh::control(
@@ -164,7 +169,9 @@ async fn repeat_update(
     expected: &ExpectedRun,
 ) -> TestResult {
     let profile = resolve_app_paths(host)?.profiles_dir.join("test.yaml");
-    let next = fs::read_to_string(profile)?.replace("[a, aa]", "[aa, a]");
+    let next = fs::read_to_string(profile)?
+        .replace("[a, aa]", "[aa, a]")
+        .replace("'MATCH,Pick'", "'DOMAIN,two.invalid,aa','MATCH,Pick'");
     download(host, &next).await?;
     let first = pending(host, expected).await?;
     assert!(!first.deferred);
@@ -215,7 +222,10 @@ async fn scheduled(host: &tauri::AppHandle, kind: KernelKind, dir: &Path) -> Tes
     )
     .await
     .is_err());
-    delivered(receivers.mixed, b"one.invalid", &receivers.second)
+    delivered(receivers.mixed, b"one.invalid", &receivers.first)
+        .await
+        .map_err(io::Error::other)?;
+    delivered(receivers.mixed, b"two.invalid", &receivers.second)
         .await
         .map_err(io::Error::other)?;
     stop_extension(host, &home)

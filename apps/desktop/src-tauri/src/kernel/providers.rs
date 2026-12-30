@@ -294,6 +294,8 @@ pub enum Selections {
     /// A new profile can name a remembered path but cannot supply a receipt.
     #[cfg(target_os = "linux")]
     Profile(Option<(Option<String>, String)>),
+    #[cfg(target_os = "linux")]
+    Routed(Arc<zephyr_kernel::xray::render::StaticPaths>),
     Managed(Arc<[managed::VerifiedSelection]>),
     Bundled(Arc<managed::BundledSelections>),
 }

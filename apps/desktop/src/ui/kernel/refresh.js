@@ -60,6 +60,7 @@ export function initKernelRefresh() {
         if (disposed || !validRun(run) || !validRun(payload?.run)
             || !covers(run, payload.run) || !covers(payload.run, run)) return;
         if (payload.state === 'warning') showNotification(t('kernelRefreshWarning'), 'warning');
+        if (payload.state === 'reselect') showNotification(t('kernelRefreshReselect'), 'warning');
         if (payload.state === 'failed') showNotification(t('kernelExtOperationError'), 'error');
         void read();
     });

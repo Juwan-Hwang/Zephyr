@@ -19,7 +19,7 @@ use crate::kernel::supervisor::{bundled, foreground};
 #[cfg(target_os = "linux")]
 enum Evidence {
     Ordinary(bundled::Observation, Arc<RecoverySource>),
-    Managed(Box<foreground::Capture>),
+    Managed(Box<foreground::Capture>, super::providers::Selections),
 }
 
 #[cfg(target_os = "linux")]
@@ -41,6 +41,20 @@ pub(super) struct Previous<'a> {
 }
 
 impl Origin {
+    #[cfg(target_os = "linux")]
+    pub(super) fn refresh_selections(
+        app: &AppHandle,
+        base: Base,
+    ) -> Result<super::providers::Selections, Issue> {
+        use tauri::Manager as _;
+        let slot = app.state::<super::CoreState>();
+        let state = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
+        base.require(Base::capture(&state)?)?;
+        let capture = foreground::Capture::read(&state, base.network).ok_or(Issue::Stale)?;
+        drop(state);
+        capture.selections(deadline()).ok_or(Issue::Selection)
+    }
+
     /// Before obtaining the installation writer or any lifecycle guards.
     pub fn prepare(
         app: &AppHandle,
@@ -77,11 +91,11 @@ impl Origin {
                 let managed =
                     foreground::Capture::read(&state, base.network).ok_or(Issue::Stale)?;
                 drop(state);
-                managed.delivered(deadline()).ok_or(Issue::Unconfirmed)?;
+                let selections = managed.selections(deadline()).ok_or(Issue::Unconfirmed)?;
                 return Ok((
                     Self {
                         base,
-                        evidence: Some(Evidence::Managed(Box::new(managed))),
+                        evidence: Some(Evidence::Managed(Box::new(managed), selections)),
                     },
                     None,
                 ));
@@ -105,6 +119,12 @@ impl Origin {
     #[cfg(target_os = "linux")]
     pub fn require_selections(&self, request: &super::managed::Request) -> Result<(), Issue> {
         use super::providers::Selections;
+        if request.intent == super::managed::Intent::Restart {
+            return match &self.evidence {
+                Some(Evidence::Managed(_, live)) if *live == request.input.selections => Ok(()),
+                _ => Err(Issue::Stale),
+            };
+        }
         match (&self.evidence, &request.input.selections) {
             (Some(Evidence::Ordinary(live, _)), Selections::Bundled(expected)) => {
                 if request.selection_revision != Some(expected.revision())
@@ -165,7 +185,9 @@ impl Origin {
                 Evidence::Ordinary(observation, _) => {
                     tokio::runtime::Handle::current().block_on(observation.reconfirm(deadline()))
                 }
-                Evidence::Managed(capture) => capture.delivered(deadline()).is_some(),
+                Evidence::Managed(capture, prior) => {
+                    capture.selections(deadline()).as_ref() == Some(prior)
+                }
             };
             if !confirmed {
                 return Err(Issue::Stale);
@@ -185,7 +207,7 @@ impl Origin {
                 .ok_or(Issue::Stale);
         }
         #[cfg(target_os = "linux")]
-        if let Some(Evidence::Managed(capture)) = &self.evidence {
+        if let Some(Evidence::Managed(capture, _)) = &self.evidence {
             return state
                 .extension_session()
                 .filter(|_| capture.current(state))
