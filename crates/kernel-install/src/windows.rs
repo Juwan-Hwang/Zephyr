@@ -340,6 +340,7 @@ pub(super) fn create_for_delivery(path: &Path) -> io::Result<File> {
         Storage::FileSystem::{DELETE, WRITE_DAC},
     };
     File::options()
+        .write(true)
         .access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | DELETE)
         .share_mode(0)
         .create_new(true)

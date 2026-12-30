@@ -109,6 +109,13 @@ fn permissions_with(
     inspect_permissions(crate::verify_files_with(dir, plan, pass)?)
 }
 
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "only Linux reads file capabilities"
+    )
+)]
 fn inspect_permissions(file: fs::File) -> io::Result<Permissions> {
     #[cfg(target_os = "linux")]
     let capabilities = crate::linux::inspect(&file)?;

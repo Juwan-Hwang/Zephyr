@@ -278,6 +278,52 @@ impl Version {
 }
 
 impl ProviderFile {
+    /// Keep the original file index live while trading the provider's
+    /// deny-delete reservation for a handle that can retire this exact name.
+    #[cfg(windows)]
+    pub(crate) fn retire_private(self, home: &Path) -> io::Result<()> {
+        use crate::windows;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::{
+            Foundation::GENERIC_READ,
+            Storage::FileSystem::{
+                DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+                FILE_SHARE_READ,
+            },
+        };
+        let name = self.source.relative.as_str();
+        if components(name)?.len() != 1 {
+            return Err(invalid());
+        }
+        self.require_private()?;
+        let target = held_path(home, name)?;
+        let witness = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&target.path)?;
+        if !self.same_file(&witness)? {
+            return Err(invalid());
+        }
+        drop(self.source.held);
+        let mut file = File::options()
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&target.path)?;
+        windows::verify_file(&file)?;
+        if Version::read(&file)? != self.source.version
+            || <[u8; 32]>::from(Sha256::digest(read_snapshot(&mut file, LIMIT, &|| true)?))
+                != self.digest
+            || Version::read(&witness)? != self.source.version
+        {
+            return Err(invalid());
+        }
+        target.confirm()?;
+        windows::verify_file(&file)?;
+        windows::dispose(&file)
+    }
+
     /// The caller holds the configuration writer and has proved retirement.
     /// Move first, then check the displaced object before unlinking anything.
     #[cfg(unix)]
@@ -403,6 +449,30 @@ impl ProviderFile {
 mod tests {
     use super::*;
     use std::{cell::Cell, fs};
+
+    #[cfg(windows)]
+    #[test]
+    fn retire_requires_exclusive_private_delivery() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let name = "run_config.yaml";
+        let path = home.join(name);
+        let bytes = b"accepted";
+        let pin = || ProviderFile::verify(home, name, Sha256::digest(bytes).into(), &|| true);
+        crate::write_new_private_file(&path, bytes)?;
+        let other = pin()?;
+        assert!(pin()?.retire_private(home).is_err());
+        assert_eq!(fs::read(&path)?, bytes);
+        other.retire_private(home)?;
+        assert!(!path.try_exists()?);
+        fs::create_dir(home.join("nested"))?;
+        let nested = "nested/run_config.yaml";
+        crate::write_new_private_file(&home.join(nested), bytes)?;
+        let wrong = ProviderFile::verify(home, nested, Sha256::digest(bytes).into(), &|| true)?;
+        assert!(wrong.retire_private(home).is_err());
+        assert_eq!(fs::read(home.join(nested))?, bytes);
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]
