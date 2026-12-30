@@ -420,13 +420,14 @@ fn unstarted(
     let dir = tempfile::Builder::new()
         .prefix("org.zephyr.test.")
         .tempdir_in(data)?;
+    let app = application(dir.path())?;
+    install(&dir.path().join("kernels"), kind)?;
+    Ok((dir, app))
+}
+
+fn application(dir: &Path) -> Result<tauri::App, Box<dyn std::error::Error>> {
     let mut context = tauri::generate_context!();
-    context.config_mut().identifier = dir
-        .path()
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    context.config_mut().identifier = dir.file_name().unwrap().to_string_lossy().into_owned();
     context.config_mut().app.windows.clear();
     let settings = Settings {
         last_config: Some("test.yaml".to_owned()),
@@ -437,15 +438,15 @@ fn unstarted(
         .manage(CoreState(Mutex::new(CoreData::new())))
         .manage(SettingsState(Mutex::new(settings).into()))
         .manage(Previews::default())
+        .manage(crate::kernel::install::Installations::default())
         .manage(startup::Startup::default())
         .build(context)?;
     let paths = resolve_app_paths(app.handle())?;
-    assert_eq!(paths.app_data_dir, dir.path());
+    assert_eq!(paths.app_data_dir, dir);
     fs::create_dir_all(&paths.core_dir)?;
     fs::create_dir_all(&paths.profiles_dir)?;
-    install(&dir.path().join("kernels"), kind)?;
     Supervisor::install(app.handle());
-    Ok((dir, app))
+    Ok(app)
 }
 
 async fn init_prism(app: &tauri::AppHandle) -> TestResult {
@@ -875,6 +876,7 @@ mod bundled_cases {
     use tokio::net::TcpListener;
 
     mod scheduled;
+    mod versions;
 
     #[tokio::test]
     #[ignore = "requires Xvfb and pinned Linux Xray and Mihomo builds"]
