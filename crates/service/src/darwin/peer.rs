@@ -70,9 +70,14 @@ fn client_pid(stream: &UnixStream) -> Option<u32> {
 /// independently of all socket traffic. No grant survives desktop restart.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Desktop {
-    uid: u32,
-    pid: u32,
-    started: u64,
+    pub(super) uid: u32,
+    pub(super) pid: u32,
+    pub(super) started: u64,
+}
+
+pub(super) fn elevated() -> bool {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { libc::geteuid() == 0 }
 }
 
 impl Desktop {
@@ -87,9 +92,16 @@ impl Desktop {
         self.uid != 0 && identity(self.pid) == Some((self.started, self.uid))
     }
 
+    pub(super) fn accepts(self, stream: &UnixStream) -> bool {
+        elevated()
+            && user(stream) == Some(self.uid)
+            && client_pid(stream) == Some(self.pid)
+            && self.current()
+    }
+
     /// Check both the accepted peer and the exact still-live desktop before
     /// touching the session. The identity is checked again at launch.
-    pub fn serve<P, F>(
+    pub(super) fn serve<P, F>(
         self,
         stream: UnixStream,
         session: Session<P>,
@@ -99,12 +111,7 @@ impl Desktop {
         P: Process,
         F: FnOnce(std::fs::File) -> Result<P, ErrorCode> + Send + 'static,
     {
-        // SAFETY: geteuid takes no arguments and cannot fail.
-        if unsafe { libc::geteuid() } != 0
-            || user(&stream) != Some(self.uid)
-            || client_pid(&stream) != Some(self.pid)
-            || !self.current()
-        {
+        if !self.accepts(&stream) {
             return Err(FrameError::Io(std::io::ErrorKind::PermissionDenied.into()));
         }
         super::serve(stream, session, self.uid, move || self.current(), prepare)

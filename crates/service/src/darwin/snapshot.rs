@@ -101,7 +101,7 @@ pub struct Hosted {
 
 #[cfg(target_os = "macos")]
 impl super::peer::Desktop {
-    pub fn serve_host(
+    pub(super) fn serve_host(
         self,
         stream: super::UnixStream,
         session: super::Session<Hosted>,

@@ -14,6 +14,9 @@ use std::{
     time::Duration,
 };
 
+mod endpoint;
+#[cfg(target_os = "macos")]
+pub use endpoint::run;
 mod lease;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
