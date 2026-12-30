@@ -454,7 +454,7 @@ impl Candidate {
         self.providers.0.len()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn checked_mut(
         &mut self,
         accepted_stale: bool,

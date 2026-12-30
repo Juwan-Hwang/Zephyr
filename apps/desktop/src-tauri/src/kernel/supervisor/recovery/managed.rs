@@ -5,26 +5,27 @@ use super::{
     Applying, Candidate, Failure, ProcessOwner, ProcessRole, Rollback, RunRef, SessionHost,
     Snapshot, Store, Supervisor, VerifiedBuild,
 };
+#[cfg(target_os = "linux")]
+use crate::kernel::supervisor::routed;
 use crate::kernel::{
     providers::{
         self,
         recovery::{Binding, Delivery, Saved},
         Effective,
     },
-    supervisor::{native::check_listeners, routed, ManagedChild, OwnedPid},
+    supervisor::{native::check_listeners, ManagedChild, OwnedPid},
 };
 use std::{collections::BTreeSet, io, net::SocketAddr, sync::Arc, time::Duration};
-use zephyr_kernel::{
-    control::{Fact, ProxyEndpoint, RuntimeFacts},
-    managed::AuditedConfig,
-    NativeTransport,
-};
+#[cfg(target_os = "linux")]
+use zephyr_kernel::control::{Fact, ProxyEndpoint};
+use zephyr_kernel::{control::RuntimeFacts, managed::AuditedConfig, NativeTransport};
 
 pub enum Protocol {
     Clash {
         audited: Arc<AuditedConfig>,
         effective: Arc<Effective>,
     },
+    #[cfg(target_os = "linux")]
     Routed(Arc<zephyr_kernel::xray::render::Audited>),
 }
 
@@ -41,6 +42,7 @@ pub struct ManagedRun {
 
 pub enum Pending {
     Clash(Box<providers::Candidate>),
+    #[cfg(target_os = "linux")]
     Routed(Box<routed::Candidate>),
 }
 
@@ -59,12 +61,14 @@ impl Delivery {
     pub(in crate::kernel::supervisor) fn sockets(&self) -> io::Result<Sockets> {
         match self {
             Self::Clash(delivery) => sockets(&delivery.audited),
+            #[cfg(target_os = "linux")]
             Self::Routed(candidate) => Ok(candidate.bindings()),
         }
     }
     pub(in crate::kernel::supervisor) fn verify_policy(&self) -> io::Result<()> {
         match self {
             Self::Clash(delivery) => delivery.checked.verify_cache_policy(),
+            #[cfg(target_os = "linux")]
             Self::Routed(candidate) => candidate.check_endpoint(),
         }
     }
@@ -73,6 +77,7 @@ impl Delivery {
     ) -> io::Result<zephyr_kernel_install::LaunchCheck> {
         match self {
             Self::Clash(delivery) => delivery.checked.verify_for_admission(),
+            #[cfg(target_os = "linux")]
             Self::Routed(candidate) => candidate.receipt_mut()?.verify_for_admission(),
         }
     }
@@ -82,6 +87,7 @@ impl Pending {
     fn into_delivery(self) -> Delivery {
         match self {
             Self::Clash(candidate) => candidate.into_delivery(),
+            #[cfg(target_os = "linux")]
             Self::Routed(candidate) => Delivery::Routed(candidate),
         }
     }
@@ -94,6 +100,7 @@ impl Pending {
                     .verify_cache_policy()?;
                 sockets(candidate.audited())?
             }
+            #[cfg(target_os = "linux")]
             Self::Routed(candidate) => {
                 candidate.check_endpoint()?;
                 candidate.bindings()
@@ -130,15 +137,16 @@ impl ManagedCandidate {
         owner: ProcessOwner,
         binding: Binding,
     ) -> io::Result<Self> {
-        if let Pending::Clash(checked) = &pending {
-            sockets(checked.audited())?;
-        }
         Self::prepare_with(
             owner,
             binding,
             pending,
             |metadata, candidate, id| match candidate {
-                Pending::Clash(clash) => clash.seal(original, metadata, key, id),
+                Pending::Clash(clash) => {
+                    sockets(clash.audited())?;
+                    clash.seal(original, metadata, key, id)
+                }
+                #[cfg(target_os = "linux")]
                 Pending::Routed(routed) => routed.seal(original, metadata, key, id),
             },
         )
@@ -158,6 +166,7 @@ impl super::Reservation<Binding, Pending> {
                 .map_err(|_stale| io::Error::from(io::ErrorKind::InvalidData))?
                 .verify_for_admission()
                 .map(Some),
+            #[cfg(target_os = "linux")]
             Pending::Routed(routed) => routed.receipt_mut()?.verify_for_admission().map(Some),
         })
     }
@@ -306,6 +315,7 @@ impl Supervisor {
                 };
                 (child, receipt, protocol, facts)
             }
+            #[cfg(target_os = "linux")]
             Delivery::Routed(candidate) => {
                 use crate::core_manager::core::core_process::{
                     user_stop_count, user_stopped_since,
@@ -354,7 +364,7 @@ impl Supervisor {
 }
 
 impl ManagedRun {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(in crate::kernel::supervisor) fn clash(&self) -> (&Arc<AuditedConfig>, &Arc<Effective>) {
         let Protocol::Clash { audited, effective } = &self.protocol else {
             panic!("expected a managed Clash session")
@@ -367,6 +377,7 @@ impl ManagedRun {
         self.owner.run.durable().ok() == Some(self.snapshot.run)
             && match &self.protocol {
                 Protocol::Clash { audited, .. } => self.child.managed_current(self.owner, audited),
+                #[cfg(target_os = "linux")]
                 Protocol::Routed(document) => self.child.routed_current(self.owner, document),
             }
     }

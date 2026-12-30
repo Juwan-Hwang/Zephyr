@@ -1,7 +1,7 @@
 //! One blocking worker owns the journal from admission to a verified result.
 //! A retired process, an authenticated snapshot and a conditional host commit
 //! are all required. A successful check alone cannot yield a restored run.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub mod managed;
 use super::{
     native::NativeObservation,

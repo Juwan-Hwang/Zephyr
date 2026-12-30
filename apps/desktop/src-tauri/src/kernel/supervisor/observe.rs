@@ -5,7 +5,7 @@ use crate::core_manager::{
     core::session::{Mode, RecoveryAccess},
     CoreData,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 use crate::kernel::control::ready::Start;
 use std::{sync::Arc, time::Duration};
 use tokio::time::{sleep, Instant};
@@ -23,7 +23,7 @@ enum Evidence {
     Native(NativeObservation),
     #[cfg(target_os = "linux")]
     Routed(std::sync::Weak<zephyr_kernel::xray::render::Audited>),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     Managed {
         config: std::sync::Weak<zephyr_kernel::managed::AuditedConfig>,
         facts: zephyr_kernel::control::RuntimeFacts,
@@ -40,7 +40,7 @@ impl Evidence {
             Self::Routed(config) => config
                 .upgrade()
                 .is_some_and(|document| child.routed_current(owner, &document)),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Self::Managed { config, .. } => config
                 .upgrade()
                 .is_some_and(|audit| child.managed_current(owner, &audit)),
@@ -56,7 +56,7 @@ impl Evidence {
             Self::Native(expected) => {
                 child.confirm_native(owner, deadline).await == Some(*expected)
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Self::Managed { config, facts } => {
                 let Some(audit) = config.upgrade() else {
                     return false;
@@ -130,7 +130,7 @@ impl ExtensionWake {
             return false;
         }
         let healthy = match &self.evidence {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Evidence::Managed { config, facts } => {
                 let Some(audit) = config.upgrade() else {
                     return false;
@@ -175,7 +175,7 @@ impl StabilityWindow {
         match &self.evidence {
             Evidence::Bundled(proof) => Some(&proof.2),
             #[cfg(not(target_os = "linux"))]
-            Evidence::Native(_) => None,
+            Evidence::Native(_) | Evidence::Managed { .. } => None,
             #[cfg(target_os = "linux")]
             Evidence::Native(_) | Evidence::Routed(_) | Evidence::Managed { .. } => None,
         }
@@ -191,7 +191,7 @@ impl StabilityWindow {
         match &self.evidence {
             Evidence::Bundled(proof) => Some((proof.0.verified(), &proof.1)),
             #[cfg(not(target_os = "linux"))]
-            Evidence::Native(_) => None,
+            Evidence::Native(_) | Evidence::Managed { .. } => None,
             #[cfg(target_os = "linux")]
             Evidence::Native(_) | Evidence::Routed(_) | Evidence::Managed { .. } => None,
         }
@@ -207,7 +207,7 @@ impl StabilityWindow {
         )
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[must_use]
     pub fn managed(live: &super::recovery::managed::ManagedRun) -> Option<Self> {
         Self::begin(
@@ -219,6 +219,7 @@ impl StabilityWindow {
                     config: Arc::downgrade(audited),
                     facts: live.facts,
                 },
+                #[cfg(target_os = "linux")]
                 super::recovery::managed::Protocol::Routed(document) => {
                     Evidence::Routed(Arc::downgrade(document))
                 }
