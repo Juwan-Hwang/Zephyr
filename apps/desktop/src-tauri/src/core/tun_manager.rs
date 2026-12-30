@@ -1337,9 +1337,9 @@ mod tests {
             helper,
         )
         .unwrap();
-        let script = format!("do shell script \"{command}\" with administrator privileges");
+        let script = stop_script(&command);
         assert_applescript_quotes_escaped(&script);
-        let before = command.split_once("kill -9 42").unwrap().0;
+        let before = command.split_once("kill -TERM 42").unwrap().0;
         assert!(before.contains("/usr/sbin/lsof -a -p 42 -d cwd"));
         assert!(before.contains("/bin/ps -ww -p 42 -o comm="));
         assert!(before.contains("--kernel-process-time 42"));
@@ -1373,6 +1373,71 @@ mod tests {
         assert!(wrapper.contains("/private/var/run/zephyr-501.kernel"));
         assert!(wrapper.contains("/bin/mv -f"));
         assert!(wrapper.contains("exec "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn privileged_stop_waits_for_exit_without_modifying_other_routes() {
+        let exe = std::path::Path::new("/managed/core");
+        let target = OwnedPid {
+            pid: 42,
+            started_at: 123,
+        };
+        let body = stop_command(target, exe, 501, std::path::Path::new("/helper")).unwrap();
+        let script = stop_script(&body);
+        let shell = script
+            .strip_prefix("do shell script \"")
+            .unwrap()
+            .strip_suffix("\" with administrator privileges")
+            .unwrap()
+            .replace("\\\"", "\"")
+            .replace("/bin/ps -ww -p 42 -o comm=", "printf /managed/core")
+            .replace("/usr/sbin/lsof -a -p 42 -d cwd -Fn", "printf n/managed")
+            .replace(
+                "/usr/bin/sudo -n -u '#501' -- '/helper' --kernel-process-time 42",
+                "printf %s \"$birth\"",
+            )
+            .replace("/bin/ps -p 42 -o stat=", "printf %s \"$state\"")
+            .replace("/bin/sleep 0.1", ":")
+            .replace("kill -", "mock_signal -");
+        assert!(!shell.contains("route"));
+        assert!(!shell.contains("kill "));
+        assert!(!shell.contains("sudo"));
+        // Normal shutdown and failed-start cleanup share the same script.
+        // Neither a route that predates startup nor a new VPN taking over a
+        // prefix can be inferred to belong to the process being stopped.
+        let run = |birth: &str, state: &str| {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    r#"mock_signal() {{
+                        case "$1:$2" in
+                            -0:42) [ "$state" != gone ] ;;
+                            -TERM:42) echo TERM; if [ "$state" = clean ]; then state=gone; fi ;;
+                            *) echo unexpected; exit 1 ;;
+                        esac
+                    }}
+                    {shell}"#
+                ))
+                .env("birth", birth)
+                .env("state", state)
+                .output()
+                .unwrap()
+        };
+        for (birth, state, success, signalled) in [
+            ("123", "clean", true, true),
+            ("123", "gone", true, false),
+            ("123", "Z", true, true),
+            ("123", "S", false, true),
+            ("456", "clean", false, false),
+        ] {
+            let output = run(birth, state);
+            assert_eq!(output.status.success(), success, "{state}: {output:?}");
+            assert_eq!(
+                output.stdout,
+                if signalled { "TERM\n" } else { "" }.as_bytes()
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1765,8 +1830,11 @@ fn stop_command(
         .ok_or("Invalid kernel home")?;
     let directory = shell_escape_single(home);
     let image = shell_escape_single(exe.to_str().ok_or("Invalid kernel executable")?);
+    // Let the kernel release its TUN device. A tracked child can remain a
+    // zombie until its parent reaps it; it no longer holds any descriptors.
+    // A timeout blocks replacement without signalling the PID a second time.
     Ok(format!(
-        r#"if kill -0 {pid} 2>/dev/null; then [ \"$(/bin/ps -ww -p {pid} -o comm=)\" = '{image}' ] && [ \"$(/usr/sbin/lsof -a -p {pid} -d cwd -Fn 2>/dev/null | /usr/bin/sed -n 's/^n//p')\" = '{directory}' ] && [ \"$(/usr/bin/sudo -n -u '#{uid}' -- '{binary}' --kernel-process-time {pid})\" = '{started}' ] && kill -9 {pid} || exit 1; killed=1; fi; "#
+        r#"if kill -0 {pid} 2>/dev/null; then [ \"$(/bin/ps -ww -p {pid} -o comm=)\" = '{image}' ] && [ \"$(/usr/sbin/lsof -a -p {pid} -d cwd -Fn 2>/dev/null | /usr/bin/sed -n 's/^n//p')\" = '{directory}' ] && [ \"$(/usr/bin/sudo -n -u '#{uid}' -- '{binary}' --kernel-process-time {pid})\" = '{started}' ] && kill -TERM {pid} || exit 1; n=0; while kill -0 {pid} 2>/dev/null; do case \"$(/bin/ps -p {pid} -o stat=)\" in Z*) break;; esac; [ $n -lt 50 ] || exit 1; /bin/sleep 0.1; n=$((n+1)); done; fi; "#
     ))
 }
 
@@ -1803,10 +1871,14 @@ pub(super) fn stop_failed_launch(
 fn stop_owned_root(exe: &std::path::Path, owned: OwnedPid) -> Result<(), String> {
     let helper = std::env::current_exe().map_err(|error| error.to_string())?;
     let body = stop_command(owned, exe, macos_root::uid(), &helper)?;
-    let script = format!(
-        r#"do shell script "killed=0; {body}sleep 0.3; if [ \"$killed\" = 1 ]; then route delete 0.0.0.0/1 2>/dev/null; route delete 128.0.0.0/1 2>/dev/null; fi; true" with administrator privileges"#
-    );
-    run_privileged_shell_script(&script)
+    run_privileged_shell_script(&stop_script(&body))
+}
+
+/// The host installed no routes. A process receipt never authorizes deleting
+/// system routes, even if the profile requested automatic routing.
+#[cfg(any(test, target_os = "macos"))]
+fn stop_script(body: &str) -> String {
+    format!(r#"do shell script "{body}" with administrator privileges"#)
 }
 
 #[cfg(not(target_os = "macos"))]
