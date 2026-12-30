@@ -1,11 +1,12 @@
 use super::*;
 use crate::session::Account;
+use std::os::unix::fs::MetadataExt as _;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 
-struct Child(Arc<AtomicBool>);
+struct Child(Arc<AtomicBool>, File);
 
 impl Process for Child {
     fn pid(&self) -> u32 {
@@ -13,6 +14,7 @@ impl Process for Child {
     }
 
     fn running(&self) -> Result<bool, ErrorCode> {
+        assert!(self.1.metadata().is_ok());
         Ok(self.0.load(Ordering::SeqCst))
     }
 
@@ -30,12 +32,19 @@ pub(crate) fn round_trip(start: &StartCore, inputs: &VerifiedInputs) -> Result<(
     let (tx, rx) = UnixStream::pair().map_err(|_io| ErrorCode::Internal)?;
     let live = Arc::<AtomicBool>::default();
     let flag = Arc::clone(&live);
+    let primary = tempfile::NamedTempFile::new().map_err(|_io| ErrorCode::Internal)?;
+    let uid = primary
+        .as_file()
+        .metadata()
+        .map_err(|_io| ErrorCode::Internal)?
+        .uid();
     std::thread::scope(|scope| {
         let server = scope.spawn(move || {
             let session = Arc::<Account<Child>>::default().connect();
             serve(
                 rx,
                 session,
+                uid,
                 || true,
                 |request, copy| {
                     assert_eq!(request, start);
@@ -43,19 +52,20 @@ pub(crate) fn round_trip(start: &StartCore, inputs: &VerifiedInputs) -> Result<(
                     assert!(inputs.delivered() == copy.delivered());
                     assert!(inputs.startup() == copy.startup());
                     let running = Arc::clone(&flag);
-                    Ok(move || {
+                    Ok(move |lease| {
                         running.store(true, Ordering::SeqCst);
-                        Ok(Child(running))
+                        Ok(Child(running, lease))
                     })
                 },
             )
         });
-        exercise(tx, start, inputs, &live).map_err(|_client| ErrorCode::Internal)?;
+        exercise(tx, start, inputs, &live, &primary).map_err(|_client| ErrorCode::Internal)?;
         server
             .join()
             .map_err(|_panic| ErrorCode::Internal)?
             .map_err(|_frame| ErrorCode::Internal)?;
         assert!(!live.load(Ordering::SeqCst));
+        assert!(primary.as_file().try_lock().is_ok());
         Ok(())
     })
 }
@@ -65,22 +75,30 @@ fn exercise(
     start: &StartCore,
     inputs: &VerifiedInputs,
     live: &AtomicBool,
+    primary: &tempfile::NamedTempFile,
 ) -> Result<(), ClientError> {
     let mut client = Connection::handshake(stream)?;
     let prepare = Request::PrepareCore(start.clone());
     assert!(client.request(&prepare).is_err());
+    let witness = File::open(primary.path()).map_err(|_io| ClientError::AccessDenied)?;
+    assert!(primary.as_file().try_lock().is_ok());
     assert_eq!(
-        client.stage(&prepare, inputs)?,
+        client.stage(&prepare, inputs, witness)?,
         Response::Prepared(start.clone())
     );
     assert!(
         matches!(client.request(&Request::ConfirmCore { start: start.clone(), fallback: None })?, Response::Confirmed { start: accepted, .. } if &accepted == start)
     );
     assert!(!live.load(Ordering::SeqCst));
+    assert!(primary.as_file().unlock().is_ok());
     assert!(
         matches!(client.request(&Request::StartCore(start.clone()))?, Response::Started { pid: 42, instance, .. } if instance == start.instance)
     );
     assert!(live.load(Ordering::SeqCst));
+    assert!(matches!(
+        primary.as_file().try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
     Ok(())
 }
 
@@ -92,8 +110,9 @@ fn revoked_desktop_is_disconnected_before_dispatch() -> Result<(), Box<dyn std::
         serve(
             rx,
             session,
+            1,
             || false,
-            |_, _| Ok(|| Err(ErrorCode::Internal)),
+            |_, _| Ok(|_| Err(ErrorCode::Internal)),
         )
     });
     assert!(Connection::handshake(tx).is_err());
@@ -104,14 +123,23 @@ fn revoked_desktop_is_disconnected_before_dispatch() -> Result<(), Box<dyn std::
 #[test]
 fn truncated_snapshot_closes_the_session_before_staging() -> Result<(), Box<dyn std::error::Error>>
 {
-    let (mut tx, rx) = UnixStream::pair()?;
+    let (tx, rx) = UnixStream::pair()?;
+    let file = tempfile::NamedTempFile::new()?;
+    let uid = file.as_file().metadata()?.uid();
     let session = Arc::<Account<Child>>::default().connect();
     let server = std::thread::spawn(move || {
-        serve(rx, session, || true, |_, _| Ok(|| Err(ErrorCode::Internal)))
+        serve(
+            rx,
+            session,
+            uid,
+            || true,
+            |_, _| Ok(|_| Err(ErrorCode::Internal)),
+        )
     });
-    tx.write_all(&protocol::encode(&Request::Hello {
-        protocol: PROTOCOL_VERSION,
-    })?)?;
+    let mut client = Connection::handshake(tx)?;
+    let mut reader = client.pipe.take().ok_or("missing connection")?;
+    let tx = reader.get_mut();
+    lease::send(tx, Some(&File::open(file.path())?))?;
     tx.write_all(&protocol::encode(&Request::PrepareCore(StartCore {
         kernel: zephyr_kernel::KernelKind::SingBox,
         instance: std::num::NonZeroU64::MIN,
@@ -120,14 +148,10 @@ fn truncated_snapshot_closes_the_session_before_staging() -> Result<(), Box<dyn 
         startup: protocol::Startup::Delivered,
     }))?)?;
     tx.write_all(&[0, 0, 0, 2, 1])?;
-    tx.shutdown(std::net::Shutdown::Write)?;
-    let mut reader = BufReader::new(tx);
-    let mut reply = || -> Result<Response, FrameError> {
-        protocol::decode_response(&protocol::read_frame(&mut reader)?.ok_or(FrameError::Malformed)?)
-    };
-    assert!(matches!(reply()?, Response::Hello { .. }));
+    tx.stream.shutdown(std::net::Shutdown::Write)?;
+    let reply = protocol::read_frame(&mut reader)?.ok_or(FrameError::Malformed)?;
     assert_eq!(
-        reply()?,
+        protocol::decode_response(&reply)?,
         Response::Error {
             code: ErrorCode::InvalidRequest
         }

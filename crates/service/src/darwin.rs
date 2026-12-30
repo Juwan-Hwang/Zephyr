@@ -8,11 +8,13 @@ use crate::{
     timeouts::{request_timeout, Deadline, REQUEST_TIMEOUT},
 };
 use std::{
-    io::{self, BufRead as _, BufReader, Read, Write},
+    fs::File,
+    io::{self, BufReader, Read, Write},
     os::unix::net::UnixStream,
     time::Duration,
 };
 
+mod lease;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub mod peer;
@@ -75,36 +77,46 @@ const fn prepares(request: &Request) -> bool {
 fn serve<P, F>(
     stream: UnixStream,
     mut session: Session<P>,
+    uid: u32,
     authorized: impl Fn() -> bool + Send + Copy + 'static,
     mut prepare: impl FnMut(&StartCore, VerifiedInputs) -> Result<F, ErrorCode>,
 ) -> Result<(), FrameError>
 where
     P: Process,
-    F: FnOnce() -> Result<P, ErrorCode> + Send + 'static,
+    F: FnOnce(File) -> Result<P, ErrorCode> + Send + 'static,
 {
     let mut pipe = BufReader::new(Socket::new(stream));
     while !session.closed() {
         // No idle timeout between complete frames. The session independently
         // expires unconsumed tickets without expiring a healthy running core.
-        if pipe.fill_buf().map_err(FrameError::Io)?.is_empty() {
-            break;
+        // Requests cannot be pipelined: a buffered read would discard
+        // ancillary data belonging to the next frame.
+        if !pipe.buffer().is_empty() {
+            return Err(FrameError::Malformed);
         }
+        let Some(prefix) = lease::receive(pipe.get_ref()).map_err(FrameError::Io)? else {
+            break;
+        };
         pipe.get_mut().deadline = Some(Deadline::after(REQUEST_TIMEOUT));
         let line = protocol::read_frame(&mut pipe)?.ok_or(FrameError::Malformed)?;
         let request = protocol::decode_request(&line)?;
         let body = prepares(&request);
+        if body != matches!(prefix, lease::Prefix::Prepare(_)) {
+            return Err(FrameError::Malformed);
+        }
         pipe.get_mut().deadline = Some(Deadline::after(request_timeout(&request)));
         if !authorized() {
             break;
         }
         let response = session.handle(request, |start| {
+            let witness = lease::Witness::new(prefix, uid)?;
             let inputs = VerifiedInputs::receive_snapshot(start, &mut pipe)?;
             let launch = prepare(start, inputs)?;
             Ok(move || {
                 if !authorized() {
                     return Err(ErrorCode::NotAuthorized);
                 }
-                launch()
+                witness.launch(launch)
             })
         });
         let reply = protocol::encode(&response).map_err(|_encode| FrameError::Malformed)?;
@@ -171,14 +183,15 @@ impl Connection {
         &mut self,
         request: &Request,
         inputs: &VerifiedInputs,
+        witness: File,
     ) -> Result<Response, ClientError> {
-        self.exchange(request, Some(inputs))
+        self.exchange(request, Some((inputs, witness)))
     }
 
     fn exchange(
         &mut self,
         request: &Request,
-        inputs: Option<&VerifiedInputs>,
+        inputs: Option<(&VerifiedInputs, File)>,
     ) -> Result<Response, ClientError> {
         if prepares(request) != inputs.is_some() {
             return Err(ClientError::Service {
@@ -189,10 +202,14 @@ impl Connection {
         let socket = pipe.get_mut();
         socket.deadline = Some(Deadline::after(request_timeout(request)));
         let line = protocol::encode(request).map_err(|_encode| transport(FrameError::Malformed))?;
+        lease::send(socket, inputs.as_ref().map(|(_, file)| file))
+            .map_err(|io| transport(FrameError::Io(io)))?;
         socket
             .write_all(&line)
             .map_err(|io| transport(FrameError::Io(io)))?;
-        if let Some(snapshot) = inputs {
+        let body = inputs.is_some();
+        if let Some((snapshot, witness)) = inputs {
+            drop(witness);
             snapshot
                 .send_snapshot(socket)
                 .map_err(|io| transport(FrameError::Io(io)))?;
@@ -201,7 +218,7 @@ impl Connection {
             .map_err(transport)?
             .ok_or(ClientError::NotRunning)?;
         let reply = protocol::decode_response(&frame).map_err(transport)?;
-        if inputs.is_none() || !matches!(reply, Response::Error { .. }) {
+        if !body || !matches!(reply, Response::Error { .. }) {
             self.pipe = Some(pipe);
         }
         match reply {

@@ -97,7 +97,7 @@ impl Desktop {
     ) -> Result<(), FrameError>
     where
         P: Process,
-        F: FnOnce() -> Result<P, ErrorCode> + Send + 'static,
+        F: FnOnce(std::fs::File) -> Result<P, ErrorCode> + Send + 'static,
     {
         // SAFETY: geteuid takes no arguments and cannot fail.
         if unsafe { libc::geteuid() } != 0
@@ -107,7 +107,7 @@ impl Desktop {
         {
             return Err(FrameError::Io(std::io::ErrorKind::PermissionDenied.into()));
         }
-        super::serve(stream, session, move || self.current(), prepare)
+        super::serve(stream, session, self.uid, move || self.current(), prepare)
     }
 }
 

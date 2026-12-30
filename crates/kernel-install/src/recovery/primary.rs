@@ -48,11 +48,29 @@ fn slot_input(home: &Path, directory_name: &str) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-fn lock_primary(path: &Path, mut pause: impl FnMut(std::time::Duration)) -> io::Result<File> {
-    use crate::private::{identity, open_private};
+fn open_input(path: &Path) -> io::Result<File> {
     use rustix::fs::{open, Mode, OFlags};
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    let file = File::from(open(path, flags, Mode::empty())?);
+    Ok(File::from(open(path, flags, Mode::empty())?))
+}
+
+/// Transfer an unlocked read-only descriptor during host preparation.
+/// Never recreate a missing slot or contend with a serving predecessor.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub fn host_witness(home: &Path) -> io::Result<File> {
+    use crate::private::{identity, open_private, private_directory};
+    let path = private_directory(home, DIRECTORY)?.join(PRIMARY);
+    let file = open_input(&path)?;
+    if file.metadata()?.len() != 0 || identity(&file)? != identity(&open_private(&path)?)? {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn lock_primary(path: &Path, mut pause: impl FnMut(std::time::Duration)) -> io::Result<File> {
+    use crate::private::{identity, open_private};
+    let file = open_input(path)?;
     // An unrelated fork can retain a CLOEXEC duplicate until exec even
     // after wait() reaped the primary. Never unlock a transferred lease.
     // Retry only contention, on this descriptor, with a 15 ms sleep budget.
@@ -164,6 +182,25 @@ mod tests {
         std::fs::remove_file(path)?;
         assert!(Store::startup(home.path()).is_err());
         assert!(primary_input(home.path()).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_preparation_witness_is_unlocked_and_never_recreates_the_slot() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        assert!(host_witness(home.path()).is_err());
+        let serving = primary_input(home.path())?;
+        let witness = host_witness(home.path())?;
+        assert!(matches!(
+            witness.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(serving);
+        let next = primary_input(home.path())?;
+        drop(next);
+        std::fs::remove_file(home.path().join(DIRECTORY).join(PRIMARY))?;
+        assert!(host_witness(home.path()).is_err());
         Ok(())
     }
 
