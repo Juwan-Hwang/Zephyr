@@ -1,5 +1,6 @@
 //! The window owns neither the process nor the writer. A concurrent change
 //! may supersede this entire task, including a queued blocking callback.
+use super::super::diagnostics::{event, Code};
 use super::{
     authorize, install, managed, user_stopped_since, AppHandle, CoreState, Failure, Issue,
     Lifecycle, NativeOwner, ProcessOwner, Resume, Rollback, StabilityWindow, Store, Supervisor,
@@ -20,7 +21,8 @@ enum Action {
 
 /// Only publish an invalidation for the exact operation that caused it. The
 /// UI must reacquire current state, never install a session from this event.
-fn notify(app: &AppHandle, change: Change, status: &'static str) {
+fn notify(app: &AppHandle, change: Change, status: Code) {
+    event(app, change, status);
     let run = RunRef::new(change.target.run.instance, 0);
     if run.durable().ok() == Some(change.target.run) {
         crate::backend_event::emit_to_main(
@@ -37,14 +39,17 @@ pub(in crate::kernel::prepared) fn schedule(
     stop_epoch: u64,
     mut standby: Option<Standby>,
 ) {
+    event(&app, window.change(), Code::Observing);
     tauri::async_runtime::spawn(async move {
         let change = window.change();
         'observe: loop {
             let Some(decision) = window.wait().await else {
+                event(&app, change, Code::Stale);
                 return;
             };
             loop {
                 if user_stopped_since(stop_epoch) {
+                    event(&app, change, Code::Stopped);
                     return;
                 }
                 let lifecycle = match Lifecycle::acquire(&app).await {
@@ -54,7 +59,7 @@ pub(in crate::kernel::prepared) fn schedule(
                         continue;
                     }
                     Err(_) => {
-                        notify(&app, change, "frozen");
+                        notify(&app, change, Code::Frozen);
                         return;
                     }
                 };
@@ -72,7 +77,7 @@ pub(in crate::kernel::prepared) fn schedule(
                 })
                 .await;
                 let Ok((returned, saved, action)) = result else {
-                    notify(&app, change, "frozen");
+                    notify(&app, change, Code::Frozen);
                     return;
                 };
                 window = returned;
@@ -86,10 +91,21 @@ pub(in crate::kernel::prepared) fn schedule(
                     Ok(Action::Retry) => tokio::time::sleep(Duration::from_millis(250)).await,
                     Err(failure) => {
                         let status = match failure {
-                            Failure::StartFailed => "start_failed",
-                            Failure::RecoveryFailed => "recovery_failed",
-                            Failure::Busy | Failure::Frozen => "frozen",
-                            Failure::Stopped | Failure::Stale => return,
+                            Failure::StartFailed => Code::StartFailed,
+                            Failure::RecoveryFailed => Code::RecoveryFailed,
+                            Failure::Busy | Failure::Frozen => Code::Frozen,
+                            Failure::Stopped | Failure::Stale => {
+                                event(
+                                    &app,
+                                    change,
+                                    if failure == Failure::Stopped {
+                                        Code::Stopped
+                                    } else {
+                                        Code::Stale
+                                    },
+                                );
+                                return;
+                            }
                         };
                         notify(&app, change, status);
                         return;
@@ -184,7 +200,7 @@ fn finish(
                 }
                 Ok(result)
             }) {
-                Ok(Ok(())) => notify(app, change, "stable"),
+                Ok(Ok(())) => notify(app, change, Code::Stable),
                 Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => {
                     return Ok(Action::Recheck)
                 }
@@ -236,6 +252,7 @@ fn finish(
                 if !window.evidence_current() {
                     return Err(Issue::Stale.into());
                 }
+                event(app, change, Code::VerificationFailed);
                 Ok(rollback.claim(&mut host, false))
             }) {
                 Ok(result) => result?,
@@ -253,7 +270,7 @@ fn finish(
                 Ok(())
             })?;
             super::startup::released(app, &mut store, restored)?;
-            notify(app, change, "rolled_back");
+            notify(app, change, Code::RolledBack);
         }
     }
     Ok(Action::Done)

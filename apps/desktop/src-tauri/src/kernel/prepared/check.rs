@@ -85,7 +85,7 @@ enum Section {
 #[derive(Serialize)]
 pub(crate) struct AuditLocation {
     section: Section,
-    code: ImpactCode,
+    pub(super) code: ImpactCode,
     #[serde(skip_serializing_if = "Option::is_none")]
     index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -397,6 +397,29 @@ pub(super) async fn preflight(
         _ => return Err(Blocked::UnsupportedTarget),
     };
     let operation = managed::Operation::begin(&app, expected)?;
+    let target = match &intent {
+        #[cfg(not(target_os = "linux"))]
+        Intent::Check { kind } => Some(*kind),
+        #[cfg(target_os = "linux")]
+        Intent::Check { kind } | Intent::Switch { kind, .. } => Some(*kind),
+        #[cfg(target_os = "linux")]
+        Intent::Preference { .. } | Intent::Select { .. } => None,
+    };
+    let trace = super::diagnostics::Trace::begin(&app, operation.plan, target);
+    let result = prepare(app, intent, on_started, operation).await;
+    if let Err(reason) = &result {
+        trace.audit(reason);
+    }
+    trace.prepared(&result);
+    result
+}
+
+async fn prepare(
+    app: AppHandle,
+    intent: Intent,
+    on_started: tauri::ipc::Channel<String>,
+    operation: managed::Operation,
+) -> Result<Ready, Blocked> {
     on_started
         .send(operation.ticket().to_string())
         .map_err(|_error| Issue::Cancelled)?;

@@ -4,6 +4,7 @@
 use super::{
     admission::{HandoffError, HandoffResult},
     cold,
+    diagnostics::Trace,
     handoff::ManagedPlan,
     managed, native, providers, AppHandle, Base, Delivery, Issue, PreparedChange, Previews, Uuid,
     NATIVE,
@@ -815,6 +816,7 @@ impl BundledPlan {
         startup::handoff(app);
         let standby = applying.take_standby();
         let change = applying.change();
+        super::diagnostics::admitted(app, change);
         let file = applying.run_file();
         let started = applying
             .launch_bundled(&mut store, supervisor, &mut host)
@@ -890,6 +892,7 @@ impl BundledPlan {
             operation: change.operation,
             ..ProcessOwner::primary(instance)
         };
+        super::diagnostics::event(app, change, super::diagnostics::Code::StartFailed);
         let rollback_standby = standby.ok_or(Failure::RecoveryFailed)?;
         let claim = Rollback {
             store: &mut store,
@@ -963,6 +966,21 @@ pub(super) async fn refresh(
         return Err(Issue::Stale);
     }
     let operation = managed::Operation::background(&app)?;
+    let trace = Trace::begin(&app, operation.plan, Some(binding.build.kind));
+    let result = refresh_checked(app, base, binding, operation, trace.clone()).await;
+    if let Err(error) = &result {
+        trace.blocked(error);
+    }
+    result
+}
+
+async fn refresh_checked(
+    app: AppHandle,
+    base: Base,
+    binding: providers::recovery::Binding,
+    operation: managed::Operation,
+    trace: Trace,
+) -> Result<(), Issue> {
     base.require(operation.base)?;
     let active = operation.work.observer();
     let handle = app.clone();
@@ -973,6 +991,7 @@ pub(super) async fn refresh(
         .prepare(request, None)
         .await
         .map_err(preparation_issue)?;
+    trace.ready(&ready);
     let (plan, access) = claim(&app, ready, text)
         .await
         .map_err(|_blocked| Issue::CheckOnly)?;
@@ -982,8 +1001,12 @@ pub(super) async fn refresh(
     if managed.identity() != expected.as_ref() {
         return Err(Issue::Build);
     }
-    let result =
-        super::worker(move || plan.run(&app, access).map_err(|_error| Issue::Recovery)).await?;
+    let result = super::worker(move || {
+        trace
+            .deliver(|| plan.run(&app, access))
+            .map_err(|_error| Issue::Recovery)
+    })
+    .await?;
     match result {
         HandoffResult::Observing { .. } => Ok(()),
         HandoffResult::RolledBack { .. } => Err(Issue::Recovery),
@@ -1000,6 +1023,21 @@ pub(super) async fn start(
         return Err(Issue::Stale);
     }
     let operation = managed::Operation::begin(&app, None)?;
+    let trace = Trace::begin(&app, operation.plan, None);
+    let result = start_checked(app, profile, base, operation, trace.clone()).await;
+    if let Err(error) = &result {
+        trace.blocked(error);
+    }
+    result
+}
+
+async fn start_checked(
+    app: AppHandle,
+    profile: String,
+    base: Base,
+    operation: managed::Operation,
+    trace: Trace,
+) -> Result<CoreStartResult, Issue> {
     base.require(operation.base)?;
     let active = operation.work.observer();
     let handle = app.clone();
@@ -1009,6 +1047,7 @@ pub(super) async fn start(
         .prepare(request, None)
         .await
         .map_err(preparation_issue)?;
+    trace.ready(&ready);
     let (plan, access) = claim(&app, ready, text).await.map_err(|blocker| {
         if let super::check::Blocked::State(issue) = blocker {
             issue
@@ -1016,8 +1055,12 @@ pub(super) async fn start(
             Issue::CheckOnly
         }
     })?;
-    let outcome =
-        super::worker(move || plan.run(&app, access).map_err(|_handoff| Issue::Recovery)).await?;
+    let outcome = super::worker(move || {
+        trace
+            .deliver(|| plan.run(&app, access))
+            .map_err(|_handoff| Issue::Recovery)
+    })
+    .await?;
     let HandoffResult::Observing { run } = outcome else {
         return Err(Issue::Recovery);
     };
@@ -1042,6 +1085,26 @@ pub(super) async fn activate(
         reason: issue.into(),
     };
     let operation = managed::Operation::begin(&app, Some(expected)).map_err(blocked)?;
+    let trace = Trace::begin(&app, operation.plan, Some(kind));
+    let result = activate_checked(app, profile, kind, started, operation, trace.clone()).await;
+    if let Err(error) = &result {
+        trace.blocked(error);
+    }
+    result
+}
+
+async fn activate_checked(
+    app: AppHandle,
+    profile: String,
+    kind: KernelKind,
+    started: tauri::ipc::Channel<String>,
+    operation: managed::Operation,
+    trace: Trace,
+) -> Result<HandoffResult, native::ActivationFailure> {
+    use native::ActivationFailure;
+    let blocked = |issue: Issue| ActivationFailure::Blocked {
+        reason: issue.into(),
+    };
     let base = operation.base;
     started
         .send(operation.ticket().to_string())
@@ -1059,6 +1122,7 @@ pub(super) async fn activate(
             .map_err(|issue| ActivationFailure::Blocked {
                 reason: issue.into(),
             })?;
+    trace.ready(&ready);
     let (plan, access) = claim(&app, ready, text)
         .await
         .map_err(|reason| ActivationFailure::Blocked { reason })?;
@@ -1066,10 +1130,9 @@ pub(super) async fn activate(
     if let Some(barrier) = app.try_state::<ActivationBarrier>() {
         (barrier.0)().map_err(|_disconnect| blocked(Issue::Cancelled))?;
     }
-    tokio::task::spawn_blocking(move || plan.run(&app, access))
+    tokio::task::spawn_blocking(move || trace.deliver(|| plan.run(&app, access)))
         .await
         .map_err(|_worker| ActivationFailure::Frozen)?
-        .map_err(Into::into)
 }
 
 #[cfg(test)]

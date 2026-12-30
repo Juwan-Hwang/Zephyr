@@ -253,6 +253,7 @@ impl NativePlan {
             .map_err(HandoffError::Admission)?;
         startup::handoff(app);
         let change = applying.change();
+        super::diagnostics::admitted(app, change);
         let standby = applying.take_standby();
         let attempted = applying.launch(&mut store, supervisor, &mut host);
         if let Ok(live) = attempted {
@@ -288,6 +289,7 @@ impl NativePlan {
             operation: change.operation,
             ..ProcessOwner::primary(instance)
         };
+        super::diagnostics::event(app, change, super::diagnostics::Code::StartFailed);
         let claim = Rollback {
             store: &mut store,
             expected: &journal,
@@ -379,18 +381,20 @@ pub(super) async fn activate<P: Send + 'static>(
     // A cancelled caller waiting for the host confirmation cannot leave a
     // detached dialog worker with permission to begin a handoff.
     let handle = app.clone();
+    let trace = super::diagnostics::Trace::resume(&app, id);
     let plan = tokio::task::spawn_blocking(move || prepare(&handle, id))
         .await
         .map_err(|_worker| ActivationFailure::Blocked {
             reason: Issue::Unavailable.into(),
         })?
-        .map_err(HandoffError::Admission)?;
+        .map_err(HandoffError::Admission)
+        .map_err(ActivationFailure::from)
+        .inspect_err(|failure| trace.blocked(failure))?;
     // Once handed to this worker the ticket remains explicitly cancellable
     // until admission. After that the worker owns reconciliation to completion.
-    tokio::task::spawn_blocking(move || run(plan, &app))
+    tokio::task::spawn_blocking(move || trace.deliver(|| run(plan, &app)))
         .await
         .map_err(|_worker| ActivationFailure::Frozen)?
-        .map_err(Into::into)
 }
 
 #[cfg(test)]

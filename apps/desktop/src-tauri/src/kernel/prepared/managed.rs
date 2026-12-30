@@ -107,6 +107,15 @@ pub(super) struct Review {
 }
 
 impl Review {
+    pub(super) const fn counts(&self) -> super::diagnostics::Counts {
+        super::diagnostics::Counts {
+            dropped: self.dropped,
+            impacts: self.impacts.len(),
+            stale: self.stale_seconds.len(),
+            retained: self.retain,
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn activation_blocker(&self) -> Option<super::check::Blocked> {
         use super::check::Blocked;
@@ -185,7 +194,7 @@ pub struct Operation {
     app: AppHandle,
     pub(super) base: Base,
     ticket: Uuid,
-    plan: Uuid,
+    pub(super) plan: Uuid,
     pub(super) work: Work<PreparedChange, super::NativeDraft>,
 }
 

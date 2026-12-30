@@ -6,6 +6,7 @@ pub(crate) mod check;
 mod cold;
 #[cfg(target_os = "linux")]
 mod comparison;
+pub(crate) mod diagnostics;
 #[cfg(target_os = "linux")]
 pub mod handoff;
 pub mod managed;
@@ -168,6 +169,7 @@ pub enum Delivery {
 
 #[derive(Default)]
 pub(crate) struct Previews {
+    history: diagnostics::History,
     plans: Arc<Plans<PreparedChange, NativeDraft>>,
     picker: Arc<tokio::sync::Mutex<()>>,
     dependencies: providers::Store,
@@ -501,6 +503,18 @@ pub(crate) async fn preflight_native_kernel(
     let id = Uuid::parse_str(&operation_id).map_err(|_error| Issue::Stale)?;
     let store = app.state::<Previews>();
     let plan_id = Uuid::new_v4();
+    let trace = diagnostics::Trace::begin(&app, plan_id, Some(NATIVE));
+    let result = preflight_native(&app, &store, id, plan_id).await;
+    trace.prepared(&result);
+    result
+}
+
+async fn preflight_native(
+    app: &AppHandle,
+    store: &Previews,
+    id: Uuid,
+    plan_id: Uuid,
+) -> Result<Ready, Issue> {
     let (operation, approved) =
         store
             .plans
@@ -508,7 +522,7 @@ pub(crate) async fn preflight_native_kernel(
     let active = operation.observer();
     let handle = app.clone();
     let (draft, checked) = worker(move || check(&handle, approved, &active)).await?;
-    draft.base.require(Base::read(&app)?)?;
+    draft.base.require(Base::read(app)?)?;
     let summary = Ready::new(plan_id, checked.identity(), None);
     let deadline = operation.publish(PreparedChange {
         base: draft.base,
@@ -670,7 +684,14 @@ pub(crate) async fn undo_kernel_switch(
 #[tauri::command]
 pub(crate) async fn cancel_kernel_preflight(app: AppHandle, id: String) -> Result<bool, Issue> {
     let token = Uuid::parse_str(&id).map_err(|_error| Issue::Stale)?;
-    worker(move || PreparedChange::cancel(&app, token)).await
+    worker(move || {
+        let cancelled = PreparedChange::cancel(&app, token)?;
+        if cancelled {
+            diagnostics::Trace::resume(&app, token).blocked(&Issue::Cancelled);
+        }
+        Ok(cancelled)
+    })
+    .await
 }
 
 #[cfg(test)]

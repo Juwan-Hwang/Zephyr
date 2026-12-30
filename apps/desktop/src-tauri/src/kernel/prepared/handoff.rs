@@ -354,6 +354,7 @@ impl ManagedPlan {
             .map_err(HandoffError::Admission)?;
         startup::handoff(app);
         let change = applying.change();
+        super::diagnostics::admitted(app, change);
         let standby = applying.take_standby();
         let started = applying.launch_committing(&mut store, supervisor, &mut host, |verified| {
             access.verified(app, &lifecycle, verified)
@@ -394,6 +395,7 @@ impl ManagedPlan {
             operation: change.operation,
             ..ProcessOwner::primary(instance)
         };
+        super::diagnostics::event(app, change, super::diagnostics::Code::StartFailed);
         let claim = Rollback {
             store: &mut store,
             expected: &journal,

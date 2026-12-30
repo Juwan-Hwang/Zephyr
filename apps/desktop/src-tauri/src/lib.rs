@@ -3631,6 +3631,7 @@ pub fn run() {
             kernel::prepared::probe_kernel,
             kernel::prepared::preview_native_kernel,
             kernel::prepared::preflight_native_kernel,
+            kernel::prepared::diagnostics::kernel_diagnostics,
             kernel::prepared::native::activate_native_kernel,
             kernel::prepared::switch_kernel,
             kernel::prepared::undo_kernel_switch,
