@@ -36,12 +36,16 @@ pub(in crate::kernel::prepared) fn project(
     {
         return None;
     }
-    let old = host_revision(
-        settings,
-        &edit.previous,
-        previous_choice,
-        settings.kernel.for_profile(previous_choice).kind,
-    )?;
+    let previous = settings.kernel.for_profile(previous_choice).kind;
+    // A suppressed TUN preference is not general authority to start another
+    // ordinary profile. Only the explicit move off a hosted device qualifies.
+    if settings.tun_enabled == Some(true)
+        && kind == KernelKind::Mihomo
+        && !super::launch(settings, previous)?.elevated
+    {
+        return None;
+    }
+    let old = host_revision(settings, &edit.previous, previous_choice, previous)?;
     if old != edit.previous_host {
         return None;
     }
@@ -206,6 +210,48 @@ pub(in crate::kernel::prepared) fn publish(
 mod tests {
     use super::*;
     use zephyr_kernel::{BuildIdentity, KernelSelection, KernelVersion, Platform};
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_tun_activation_binds_both_hosts_before_and_after_reversal() {
+        use KernelKind::{Mihomo, SingBox};
+        for (previous, target) in [(Mihomo, SingBox), (SingBox, Mihomo)] {
+            let mut settings = Settings {
+                last_config: Some("first.yaml".into()),
+                tun_enabled: Some(true),
+                ..Settings::default()
+            };
+            let old = Some(previous);
+            let new = Some(target);
+            if settings.to_global_prefs().tun_enabled != Some(false) {
+                // An elevated desktop cannot supply the ordinary half.
+                assert!(super::super::launch(&settings, Mihomo).is_none());
+                return;
+            }
+            let edit = ProfileEdit {
+                previous: "first.yaml".into(),
+                previous_host: host_revision(&settings, "first.yaml", old, previous).unwrap(),
+            };
+            let stamp = project(&settings, "second.yaml", new, target, old, &edit).unwrap();
+            let mut committed = settings.clone();
+            committed.last_config = Some("second.yaml".into());
+            assert_eq!(
+                host_revision(&committed, "second.yaml", new, target),
+                Some(stamp)
+            );
+            assert_eq!(
+                super::super::launch(&committed, target).unwrap().elevated,
+                target == SingBox
+            );
+            if previous == Mihomo {
+                assert!(project(&settings, "second.yaml", old, previous, old, &edit).is_none());
+            }
+            settings.tun_enabled = Some(false);
+            assert!(project(&settings, "second.yaml", new, target, old, &edit).is_none());
+            committed.protect_during_disconnect = true;
+            assert!(host_revision(&committed, "second.yaml", new, target).is_none());
+        }
+    }
 
     #[test]
     fn profile_activation_projects_bundled_mihomo_target() {

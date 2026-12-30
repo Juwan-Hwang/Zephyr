@@ -127,16 +127,26 @@ pub(super) fn launch(settings: &Settings, kind: KernelKind) -> Option<super::pro
     if super::supports_unprivileged_policy(settings) {
         return Some(super::providers::Launch::default());
     }
-    (cfg!(windows)
-        && kind == KernelKind::SingBox
-        && settings.tun_enabled == Some(true)
-        && !settings.protect_during_disconnect
-        && settings.allow_lan != Some(true)
-        && settings.node_federation != Some(true)
-        && settings.dns_rewrite_enabled != Some(true)
-        && settings.custom_args.is_empty())
-    .then(|| super::providers::Launch {
-        elevated: true,
+    if !cfg!(windows)
+        || settings.tun_enabled != Some(true)
+        || settings.protect_during_disconnect
+        || settings.allow_lan == Some(true)
+        || settings.node_federation == Some(true)
+        || settings.dns_rewrite_enabled == Some(true)
+        || !settings.custom_args.is_empty()
+    {
+        return None;
+    }
+    // An ordinary Windows desktop suppresses the saved TUN setting for
+    // bundled launches. Keep that setting in the host stamp. Only an
+    // observed non-TUN predecessor or an explicit profile edit can use it.
+    let elevated = match kind {
+        KernelKind::SingBox => true,
+        KernelKind::Mihomo if settings.to_global_prefs().tun_enabled == Some(false) => false,
+        KernelKind::Mihomo | KernelKind::Xray => return None,
+    };
+    Some(super::providers::Launch {
+        elevated,
         ..super::providers::Launch::default()
     })
 }
@@ -651,7 +661,13 @@ fn reopen_for(
     active: &dyn Fn() -> bool,
     undo: Option<&Binding>,
 ) -> io::Result<(bundled::Standby, OrdinaryHost)> {
-    super::native::eligible(app).map_err(|_guard| denied())?;
+    super::admission::profile(
+        app,
+        KernelKind::Mihomo,
+        false,
+        undo.and_then(|binding| binding.activation.as_ref()),
+    )
+    .map_err(|_guard| denied())?;
     let (host, original) = OrdinaryHost::read_for(app, active, undo).map_err(|_host| denied())?;
     let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
     let exe = get_core_exe_path(app).map_err(|_paths| denied())?;
@@ -843,10 +859,13 @@ mod tests {
         assert!(!launch(&settings, NATIVE).unwrap().elevated);
         settings.tun_enabled = Some(true);
         for kind in KernelKind::ALL {
-            assert_eq!(
-                launch(&settings, kind).map(|host| host.elevated),
-                (cfg!(windows) && kind == NATIVE).then_some(true)
-            );
+            let ordinary = cfg!(windows) && settings.to_global_prefs().tun_enabled == Some(false);
+            let expected = match kind {
+                KernelKind::Mihomo => ordinary.then_some(false),
+                KernelKind::SingBox => cfg!(windows).then_some(true),
+                KernelKind::Xray => None,
+            };
+            assert_eq!(launch(&settings, kind).map(|host| host.elevated), expected);
         }
         let conflicts: [fn(&mut Settings); 7] = [
             |s| s.allow_lan = Some(true),
@@ -858,7 +877,7 @@ mod tests {
                 s.kernel_args
                     .entry(NATIVE)
                     .or_default()
-                    .push("--custom".into())
+                    .push("--custom".into());
             },
             |s| {
                 s.kernel_channel.insert(NATIVE, KernelChannel::Latest);

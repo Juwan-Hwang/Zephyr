@@ -46,6 +46,23 @@ enum Destination {
     Managed(Standby, Box<cold::activation::Return>),
 }
 
+fn return_policy(
+    app: &AppHandle,
+    destination: &RecoveryAccess,
+    reversal: Option<&Binding>,
+) -> Result<bool, Issue> {
+    if matches!(destination, RecoveryAccess::Bundled(_)) {
+        return super::admission::profile(
+            app,
+            KernelKind::Mihomo,
+            false,
+            reversal.and_then(|binding| binding.activation.as_ref()),
+        );
+    }
+    super::admission::eligible(app, destination.elevated())?;
+    Ok(destination.elevated())
+}
+
 impl Undo {
     pub(super) fn prepare(
         app: &AppHandle,
@@ -79,7 +96,6 @@ impl Undo {
         let Some(RecoveryFallback::Live(fallback)) = sources.fallback else {
             return Err(Issue::Recovery);
         };
-        super::admission::eligible(app, fallback.access.elevated())?;
         let reversal = match &sources.current.access {
             RecoveryAccess::Managed { binding, .. }
                 if binding.preference.is_some() || binding.activation.is_some() =>
@@ -103,6 +119,7 @@ impl Undo {
             | RecoveryAccess::Native(_)
             | RecoveryAccess::Managed { .. } => None,
         };
+        let hosted = return_policy(app, &fallback.access, reversal.as_ref())?;
         let (kind, name) = match &fallback.access {
             RecoveryAccess::Bundled(_) => (KernelKind::Mihomo, KernelKind::Mihomo.id()),
             RecoveryAccess::Native(_) => {
@@ -127,7 +144,14 @@ impl Undo {
         let _dialog = Arc::clone(&app.state::<Previews>().picker)
             .try_lock_owned()
             .map_err(|_busy| Issue::Busy)?;
-        if !ask(format!("Return to {name}? Zephyr will verify the previous configuration first. Restarting will interrupt current connections. {edit}")) {
+        let routing = if fallback.access.elevated() {
+            " The Windows service will restore the previous privileged TUN. Traffic may bypass it while disconnected."
+        } else if hosted {
+            " This stops device-wide TUN. IPv4, IPv6 and DNS traffic may go directly to the network."
+        } else {
+            ""
+        };
+        if !ask(format!("Return to {name}? Zephyr will verify the previous configuration first. Restarting will interrupt current connections. {edit}{routing}")) {
             return Err(Issue::Cancelled);
         }
         base.require(Base::read(app)?)?;
@@ -159,7 +183,7 @@ impl Undo {
             return Err(Issue::Recovery);
         }
         self.base.require(Base::read(app)?)?;
-        super::admission::eligible(app, self.fallback.access.elevated())
+        return_policy(app, &self.fallback.access, self.reversal.as_ref()).map(|_| ())
     }
 
     fn destination(

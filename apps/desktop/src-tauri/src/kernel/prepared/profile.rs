@@ -434,7 +434,7 @@ fn prepare(
         authorized(&settings, &profile, family)?
     };
     let launch = cold::launch(&settings, target).ok_or(Issue::Privilege)?;
-    super::admission::eligible(app, launch.elevated)?;
+    super::admission::profile(app, target, launch.elevated, activation.as_ref())?;
     let selections = if refresh.is_some() {
         super::previous::Origin::refresh_selections(app, base)?
     } else {
@@ -771,7 +771,8 @@ impl BundledPlan {
         // the projected preference to the committed host only after persistence.
         let pending = std::cell::Cell::new(true);
         let allowed = |binding: &bundled::Binding| {
-            native::eligible(app).map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
+            super::admission::profile(app, request.target, false, request.activation.as_ref())
+                .map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
             if Some(binding.host) != request.host_revision {
                 return Err(std::io::ErrorKind::InvalidData.into());
             }
@@ -846,7 +847,12 @@ impl BundledPlan {
             .map_err(managed::Error::from)
             .and_then(|()| {
                 lifecycle_guard.with_config(|| {
-                    native::eligible(app)?;
+                    super::admission::profile(
+                        app,
+                        request.target,
+                        false,
+                        request.activation.as_ref(),
+                    )?;
                     self.profile_file
                         .revalidate(&self.profiles_dir, &|| !stopping())
                         .map_err(|_error| Issue::Stale)?;
@@ -965,6 +971,22 @@ impl BundledPlan {
     }
 }
 
+fn route_notice(target: KernelKind, hosted: bool, elevated: bool) -> Option<String> {
+    let name = target.id();
+    if elevated {
+        let fallback = if hosted {
+            "Recovery may restart the previous privileged tunnel."
+        } else {
+            "If there is an ordinary previous profile, recovery will attempt to restore it without TUN."
+        };
+        Some(format!("Allow the Windows service to run the pinned {name} build with administrator privileges?\n\nThis profile will manage device-wide IPv4, IPv6 and DNS routes, including after refresh or recovery. Switching interrupts existing connections. Traffic may bypass the tunnel while it is disconnected. {fallback}"))
+    } else if hosted {
+        Some(format!("Stop device-wide TUN and start {name} without administrator privileges?\n\nThis interrupts connections. IPv4, IPv6 and DNS traffic may go directly to the network. The saved TUN preference stays on. If this switch fails, the Windows service may restart the previous privileged tunnel."))
+    } else {
+        None
+    }
+}
+
 fn verify(
     app: &AppHandle,
     id: Uuid,
@@ -990,15 +1012,20 @@ fn verify(
     }
     plain_profile(app, &current.profile)?;
     confirm(app, &current)?;
-    if current.input.launch.elevated && current.intent == managed::Intent::Activate {
+    let elevated = current.input.launch.elevated;
+    let hosted =
+        super::admission::profile(app, current.target, elevated, current.activation.as_ref())?;
+    if let Some(message) = route_notice(current.target, hosted, elevated)
+        .filter(|_| current.intent == managed::Intent::Activate)
+    {
         use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
         let dialog = Arc::clone(&previews.picker)
             .try_lock_owned()
             .map_err(|_busy| Issue::Busy)?;
         claim.check()?;
-        let name = current.target.id();
-        let accepted = app.dialog()
-            .message(format!("Allow the Windows service to run the pinned {name} build with administrator privileges?\n\nThis profile will manage device-wide IPv4, IPv6 and DNS routes, including after refresh or recovery. Switching interrupts existing connections. Traffic may bypass the tunnel while it is disconnected."))
+        let accepted = app
+            .dialog()
+            .message(message)
             .title("Zephyr: Managed TUN")
             .buttons(MessageDialogButtons::OkCancel)
             .blocking_show();
@@ -1007,6 +1034,7 @@ fn verify(
             return Err(Issue::Cancelled);
         }
         claim.check()?;
+        claim.candidate().base.require(Base::read(app)?)?;
         confirm(app, &current)?;
     }
     let admission = PreparedChange::verify_claim(app, claim, Some(&current), false)
@@ -1222,6 +1250,21 @@ async fn activate_checked(
 mod tests {
     use super::*;
     use zephyr_kernel::KernelSelection;
+
+    #[test]
+    fn managed_tun_activation_discloses_both_sides_of_the_handoff() {
+        assert!(route_notice(KernelKind::Mihomo, false, false).is_none());
+        for (target, old, new, disclosure) in [
+            (NATIVE, false, true, "without TUN"),
+            (NATIVE, true, true, "previous privileged tunnel"),
+            (KernelKind::Mihomo, true, false, "directly to the network"),
+        ] {
+            let message = route_notice(target, old, new).unwrap();
+            assert!(message.contains(disclosure));
+            assert!(message.contains("IPv4, IPv6 and DNS"));
+            assert!(message.contains("Windows service"));
+        }
+    }
 
     #[test]
     fn managed_tun_projection_keeps_user_listeners_for_the_terminal_audit() {

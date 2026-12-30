@@ -1,7 +1,7 @@
 //! Checked managed restarts. The policy owner supplies fresh intent and
 //! authorization. No caller can promote a read-only preview into a restart.
 use super::{
-    admission::{eligible, HandoffError, HandoffResult, Lifecycle},
+    admission::{self, HandoffError, HandoffResult, Lifecycle},
     cold::{preference, LaunchAccess},
     install,
     managed::{Error, Intent, Request},
@@ -94,7 +94,7 @@ impl ManagedPlan {
         let key = crypto::kernel_snapshot_key().ok_or(Issue::Recovery)?;
         #[cfg(target_os = "linux")]
         if let Delivery::Reselect(plan) = change.delivery {
-            eligible(app, false)?;
+            admission::eligible(app, false)?;
             if source_text.is_some() || accepted_stale || !admission.files.is_empty() {
                 return Err(Issue::Stale.into());
             }
@@ -159,7 +159,12 @@ impl ManagedPlan {
                 intent_revision: request.sequence,
             },
         };
-        eligible(app, binding.elevated)?;
+        admission::profile(
+            app,
+            request.target,
+            binding.elevated,
+            request.activation.as_ref(),
+        )?;
         binding.host_revision = super::cold::revision(app, &request);
         binding.preference = request.preference;
         binding.activation.clone_from(&request.activation);
@@ -337,7 +342,13 @@ impl ManagedPlan {
         let proposed = self.binding.clone();
         let authorize = Arc::clone(&access.policy.authorize);
         let allowed = |binding: &Binding| {
-            eligible(app, binding.elevated).map_err(|_guard| io::ErrorKind::PermissionDenied)?;
+            admission::profile(
+                app,
+                binding.build.kind,
+                binding.elevated,
+                binding.activation.as_ref(),
+            )
+            .map_err(|_guard| io::ErrorKind::PermissionDenied)?;
             authorize(binding)
         };
         let (origin, sealed) = Origin::prepare(app, base, &home, &key)
