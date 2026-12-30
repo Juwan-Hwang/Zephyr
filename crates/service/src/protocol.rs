@@ -16,8 +16,12 @@ use std::num::NonZeroU64;
 use zephyr_kernel::KernelKind;
 
 /// Bumped whenever a request or response changes shape or meaning.
-// v6 requires the managed extension to hold the installation's primary slot.
-pub const PROTOCOL_VERSION: u32 = 6;
+// v7 confirms a handoff budget and reserves a retirement revision before rollback.
+pub const PROTOCOL_VERSION: u32 = 7;
+
+/// The first revision retires the failed target, the second publishes the
+/// fallback. Use the same reservation even if the target fails before publish.
+pub const ROLLBACK_STEP: u64 = 2;
 
 /// The service's name in the service control manager.
 pub const SERVICE_NAME: &str = "ZephyrService";
@@ -404,7 +408,7 @@ mod tests {
             protocol: PROTOCOL_VERSION,
         })
         .unwrap_or_default();
-        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":6}\n");
+        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":7}\n");
         let line = encode(&Response::Error {
             code: ErrorCode::ProtocolMismatch,
         })

@@ -261,6 +261,7 @@ rules: ['MATCH,Pick']
         .map_err(|issue| format!("preflight {issue:?}"))?;
         let socket = candidate.endpoint.path().to_owned();
         let binding = Binding {
+            elevated: false,
             profile: "test.yaml".to_owned(),
             build: Box::new(candidate.receipt().identity().clone()),
             source_revision: candidate.document().source_revision(),

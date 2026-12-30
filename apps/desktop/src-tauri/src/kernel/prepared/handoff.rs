@@ -147,6 +147,7 @@ impl ManagedPlan {
             ),
             #[cfg(target_os = "linux")]
             Pending::Routed(candidate) => Binding {
+                elevated: false,
                 profile: request.profile.clone(),
                 build: Box::new(candidate.receipt().identity().clone()),
                 scope: candidate.document().source_revision(),
@@ -401,16 +402,7 @@ impl ManagedPlan {
             host.retire(transition).map_err(|_retire| Failure::Frozen)?;
             return Err(Failure::Stopped.into());
         }
-        let instance = change
-            .target
-            .run
-            .instance
-            .checked_add(1)
-            .ok_or(Failure::Frozen)?;
-        let owner = ProcessOwner {
-            operation: change.operation,
-            ..ProcessOwner::primary(instance)
-        };
+        let owner = ProcessOwner::rollback(change)?;
         super::diagnostics::event(app, change, super::diagnostics::Code::StartFailed);
         let claim = Rollback {
             store: &mut store,

@@ -211,12 +211,7 @@ fn finish(
         }
         Health::Restore => {
             let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
-            // Retirement advances the slot revision. Reserve another fresh
-            // revision for the verified fallback that will replace it.
-            let owner = ProcessOwner {
-                operation: change.operation,
-                ..ProcessOwner::primary(instance.checked_add(2).ok_or(Failure::Frozen)?)
-            };
+            let owner = ProcessOwner::rollback(change)?;
             let rollback = Rollback {
                 store: &mut store,
                 expected: &journal,

@@ -540,6 +540,14 @@ impl CheckedConfig {
         Ok((command, writer))
     }
 
+    /// The privileged host resolves this installation independently from
+    /// the caller token. Never infer it from the candidate's working directory.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn installation_root(&self) -> &Path {
+        &self.probed.build.root
+    }
+
     /// Construct only the adapter's exact invocation. The supervisor must
     /// keep this receipt alive for the child lifetime, including readiness
     /// and shutdown. A pending signal has no launch authority.

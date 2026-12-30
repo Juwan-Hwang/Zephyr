@@ -172,6 +172,7 @@ impl Undo {
     ) -> Result<Destination, Issue> {
         let tx = journal.active().ok_or(Issue::Stale)?;
         let old = self.fallback.snapshot;
+        let instance = self.base.instance.checked_add(2).ok_or(Issue::Recovery)?;
         if tx.current() != Some(self.current) || tx.fallback != Some(old) {
             return Err(Issue::Stale);
         }
@@ -192,7 +193,12 @@ impl Undo {
                 let projection = cold::activation::Return::prepare(app, binding, prior, &active)
                     .map_err(|_check| Issue::Stale)?;
                 let standby = check
-                    .prepare_with(store, old, Some(&|saved| projection.confirm(app, saved)))
+                    .prepare_with(
+                        store,
+                        old,
+                        instance,
+                        Some(&|saved| projection.confirm(app, saved)),
+                    )
                     .map_err(|_check| Issue::Recovery)?;
                 return Ok(Destination::Managed(standby, Box::new(projection)));
             }
@@ -201,7 +207,7 @@ impl Undo {
             return Ok(Destination::Reversing(Box::new(standby)));
         }
         check
-            .prepare(store, old)
+            .prepare(store, old, instance)
             .map(Destination::Previous)
             .map_err(|_check| Issue::Recovery)
     }

@@ -666,6 +666,7 @@ impl BundledPlan {
             return Err(Issue::Selection);
         };
         let activation = providers::recovery::Binding {
+            elevated: false,
             profile: request.profile.clone(),
             build: Box::new(launch.identity().clone()),
             scope: Sha256::digest(text.delivered().as_bytes()).into(),
@@ -907,16 +908,7 @@ impl BundledPlan {
             host.retire(transition).map_err(|_retire| Failure::Frozen)?;
             return Err(Failure::Stopped.into());
         }
-        let instance = change
-            .target
-            .run
-            .instance
-            .checked_add(1)
-            .ok_or(Failure::Frozen)?;
-        let owner = ProcessOwner {
-            operation: change.operation,
-            ..ProcessOwner::primary(instance)
-        };
+        let owner = ProcessOwner::rollback(change)?;
         super::diagnostics::event(app, change, super::diagnostics::Code::StartFailed);
         let rollback_standby = standby.ok_or(Failure::RecoveryFailed)?;
         let claim = Rollback {

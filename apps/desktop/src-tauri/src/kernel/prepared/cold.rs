@@ -426,6 +426,7 @@ fn policy(
         return Err(denied());
     }
     let expected = binding.host_revision.ok_or_else(denied)?;
+    let elevated = binding.elevated;
     let preference = binding.preference;
     let activation = binding.activation.clone();
     if activation.is_some() && preference.is_some() {
@@ -447,6 +448,7 @@ fn policy(
     let access = ManagedAccess {
         authorize: Arc::new(move |saved| {
             if saved.profile != profile
+                || saved.elevated != elevated
                 || saved.source_revision != digest
                 || saved.build != build
                 || saved.host_revision != Some(expected)
@@ -466,6 +468,11 @@ fn policy(
                 .transpose()
                 .map_err(|_invalid| denied())?;
             let guard = settings.lock().map_err(|_lock| denied())?;
+            if elevated != (guard.tun_enabled == Some(true))
+                || elevated && (!cfg!(windows) || target != KernelKind::SingBox)
+            {
+                return Err(denied());
+            }
             let authorized = if let (Some(edit), Some(old)) = (&activation, previous) {
                 activation::project(&guard, &profile, choice, target, old, edit) == Some(expected)
             } else if let Some(commit) = preference {

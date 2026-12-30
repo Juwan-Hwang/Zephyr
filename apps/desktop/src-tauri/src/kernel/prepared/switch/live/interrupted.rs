@@ -92,6 +92,7 @@ pub(super) fn seal(
     )
     .map_err(|failure| io::Error::other(format!("preflight {failure:?}")))?;
     let binding = Binding {
+        elevated: false,
         profile: name.to_owned(),
         build: Box::new(candidate.receipt().identity().clone()),
         scope: candidate.document().source_revision(),
@@ -140,6 +141,7 @@ fn seal_bundled(
         original: source.to_owned(),
     }));
     let activation = Binding {
+        elevated: false,
         profile: B.to_owned(),
         build: Box::new(launch.identity().clone()),
         scope: Sha256::digest(text.delivered().as_bytes()).into(),

@@ -2,7 +2,7 @@
 //! generation it started. The transport drops the session on EOF or I/O error.
 use crate::protocol::{
     compatibility, Compatibility, ErrorCode, Request, Response, Running, StartCore,
-    PROTOCOL_VERSION,
+    PROTOCOL_VERSION, ROLLBACK_STEP,
 };
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -39,8 +39,8 @@ struct Standby {
 }
 
 impl Standby {
-    fn available(&self) -> bool {
-        self.live.strong_count() > 0 && self.created.elapsed() < PREPARED_TTL
+    fn available(&self, budget: Duration) -> bool {
+        self.live.strong_count() > 0 && covers(self.created, budget)
     }
 }
 
@@ -51,9 +51,15 @@ impl<P> Slot<P> {
         self.rollback = rollback;
     }
 
-    fn check_pair(&self, ticket: NonZeroU64, instance: NonZeroU64) -> Result<(), ErrorCode> {
+    fn check_pair(
+        &self,
+        ticket: NonZeroU64,
+        instance: NonZeroU64,
+        budget: Duration,
+    ) -> Result<(), ErrorCode> {
         if self.confirmed.get(&ticket).is_some_and(|standby| {
-            standby.available() && instance.checked_add(1) == Some(standby.instance)
+            standby.available(budget)
+                && instance.checked_add(ROLLBACK_STEP) == Some(standby.instance)
         }) {
             Ok(())
         } else {
@@ -145,6 +151,14 @@ struct Prepared<P> {
 }
 
 const PREPARED_TTL: Duration = Duration::from_secs(300);
+// Allow two 20 s launches, two 8 s stops, readiness and the 10 s stability
+// window, plus pipe and journal overhead. Confirmation never renews a lease.
+const HANDOFF_BUDGET: Duration = Duration::from_secs(120);
+const ROLLBACK_BUDGET: Duration = Duration::from_secs(90);
+
+fn covers(created: Instant, budget: Duration) -> bool {
+    PREPARED_TTL.saturating_sub(created.elapsed()) > budget
+}
 
 impl<P> Prepared<P> {
     fn current(&self, slot: &Slot<P>) -> bool {
@@ -161,16 +175,17 @@ impl<P> Prepared<P> {
         if self.request != start || self.fallback.is_some() && self.fallback != fallback {
             return Err(ErrorCode::InvalidRequest);
         }
-        if !self.current(slot) {
+        if !self.current(slot) || !covers(self.created, HANDOFF_BUDGET) {
             return Err(ErrorCode::Occupied);
         }
-        slot.confirmed.retain(|_, standby| standby.available());
+        slot.confirmed
+            .retain(|_, standby| standby.available(Duration::ZERO));
         if let Some(ticket) = fallback {
             // A standby cannot pass the exception on to another generation.
             if !Arc::ptr_eq(&slot.admission, &self.admission) {
                 return Err(ErrorCode::Occupied);
             }
-            slot.check_pair(ticket, start.instance)?;
+            slot.check_pair(ticket, start.instance, HANDOFF_BUDGET)?;
             slot.confirmed.remove(&self.ticket);
             self.fallback = fallback;
         } else if Arc::ptr_eq(&slot.admission, &self.admission) {
@@ -337,7 +352,7 @@ impl<P: Process> Session<P> {
                 }
                 // Reserve only the immediate successor, even on launch failure.
                 if let Some(ticket) = prepared.fallback {
-                    current.check_pair(ticket, start.instance)?;
+                    current.check_pair(ticket, start.instance, ROLLBACK_BUDGET)?;
                 }
                 current.advance(prepared.fallback);
                 let process = (prepared.launch)()?;

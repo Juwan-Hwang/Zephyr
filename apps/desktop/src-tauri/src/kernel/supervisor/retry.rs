@@ -413,10 +413,11 @@ impl RetryRequest {
         replay: impl FnOnce(Saved) -> std::io::Result<Delivery>,
         active: &dyn Fn() -> bool,
     ) -> Result<PreparedRetry<Binding, Delivery>, Failure> {
+        let instance = self.owner.run.instance;
         self.prepare_with(store, active, |writer, id, snapshot| {
             let saved = Saved::open(&writer, key, id).map_err(|_io| Failure::Frozen)?;
             drop(writer);
-            managed_material(saved, replay, snapshot)
+            managed_material(saved, replay, snapshot, instance)
         })
     }
 
@@ -497,7 +498,7 @@ impl RetryRequest {
                     let binding = image.binding().clone();
                     let build = (access.resolve)(&binding)?;
                     image.replay(build, &binding, active)
-                }, snapshot)?;
+                }, snapshot, self.owner.run.instance)?;
                 Ok(Restart::Managed(
                     Box::new(PreparedRetry {
                         request: self,
@@ -540,6 +541,7 @@ fn native_matches(current: &NativeBinding, old: &NativeBinding) -> bool {
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn managed_matches(current: &Binding, old: &Binding) -> bool {
     current.profile == old.profile
+        && current.elevated == old.elevated
         && current.source_revision == old.source_revision
         && current.build.kind == old.build.kind
         && current.scope == old.scope
@@ -607,6 +609,8 @@ fn native_material(
         .map_err(|_io| Failure::Frozen)?;
     Ok(Material {
         files: super::recovery::Admission {
+            #[cfg(windows)]
+            host: None,
             snapshot,
             launch: Some(launch),
         },
@@ -621,15 +625,33 @@ fn managed_material(
     saved: Saved,
     replay: impl FnOnce(Saved) -> std::io::Result<Delivery>,
     snapshot: AdmissionFiles,
+    instance: u64,
 ) -> Result<Material<Binding, Delivery>, Failure> {
+    if instance == 0 {
+        return Err(Failure::Frozen);
+    }
     let binding = saved.binding().clone();
     let mut checked = replay(saved).map_err(|_io| Failure::Frozen)?;
-    let sockets = checked.sockets().map_err(|_io| Failure::Frozen)?;
+    let sockets = checked
+        .sockets(binding.elevated)
+        .map_err(|_io| Failure::Frozen)?;
     let launch = checked
         .verify_for_admission()
         .map_err(|_io| Failure::Frozen)?;
+    #[cfg(windows)]
+    let host = if binding.elevated {
+        let Delivery::Clash(clash) = &checked;
+        Some(
+            super::privileged::Hosted::prepare(&clash.checked, &clash.audited, instance)
+                .map_err(|_host| Failure::Frozen)?,
+        )
+    } else {
+        None
+    };
     Ok(Material {
         files: super::recovery::Admission {
+            #[cfg(windows)]
+            host,
             snapshot,
             launch: Some(launch),
         },
@@ -679,10 +701,16 @@ pub(crate) struct FallbackCheck<'a> {
 type Projection<'a> = &'a dyn Fn(&Binding) -> std::io::Result<()>;
 
 impl FallbackCheck<'_> {
-    pub(crate) fn prepare(&self, store: &Store, old: Snapshot) -> std::io::Result<Standby> {
+    pub(crate) fn prepare(
+        &self,
+        store: &Store,
+        old: Snapshot,
+        instance: u64,
+    ) -> std::io::Result<Standby> {
         self.prepare_with(
             store,
             old,
+            instance,
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             None,
         )
@@ -692,6 +720,7 @@ impl FallbackCheck<'_> {
         &self,
         store: &Store,
         old: Snapshot,
+        instance: u64,
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))] projection: Option<
             Projection<'_>,
         >,
@@ -741,6 +770,7 @@ impl FallbackCheck<'_> {
                     saved,
                     |image| image.replay_receipt(self.root, receipt, &active),
                     file,
+                    instance,
                 )
                 .map_err(|_check| ErrorKind::InvalidData)?;
                 StandbyDelivery::Managed(Box::new(material), access.clone())
@@ -754,6 +784,14 @@ impl FallbackCheck<'_> {
 }
 
 impl Standby {
+    #[cfg(windows)]
+    pub(super) fn host(&self) -> Option<&super::privileged::Hosted> {
+        match &self.delivery {
+            StandbyDelivery::Managed(plan, _) => plan.files.host.as_ref(),
+            StandbyDelivery::Native(_) | StandbyDelivery::Bundled(..) => None,
+        }
+    }
+
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn release_bundled_file(&self) {
         if let StandbyDelivery::Bundled(plan, _) = &self.delivery {
@@ -1001,6 +1039,8 @@ impl AdmittedRetry<'_, Binding, Delivery> {
         self.launch_with(host, |supervisor, material, owner, snapshot, lifecycle| {
             let live = supervisor.start_managed(
                 material.checked,
+                #[cfg(windows)]
+                material.files.host,
                 material.binding,
                 owner,
                 snapshot,
@@ -1034,7 +1074,9 @@ impl<B, D> AdmittedRetry<'_, B, D> {
             Action::Restore(claimed, material) => {
                 return claimed.execute_with(host, |_, supervisor, owner, snapshot, lifecycle| {
                     let ready = material.ok_or(std::io::ErrorKind::InvalidData)?;
-                    ready.files.confirm()?;
+                    // Admission already reserved a full handoff window. The
+                    // service checks the original expiry again at StartCore.
+                    ready.files.confirm_files()?;
                     check_listeners(&ready.sockets, None)?;
                     start(supervisor, *ready, owner, snapshot, lifecycle)
                 });

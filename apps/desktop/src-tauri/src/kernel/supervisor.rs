@@ -30,6 +30,21 @@ struct PreparedService {
 
 #[cfg(windows)]
 impl PreparedService {
+    fn confirm(
+        &mut self,
+        expected: Option<std::num::NonZeroU64>,
+        fallback: Option<std::num::NonZeroU64>,
+    ) -> std::io::Result<std::num::NonZeroU64> {
+        let reply = self
+            .connection
+            .request(&zephyr_service::protocol::Request::ConfirmCore {
+                start: self.request.clone(),
+                fallback,
+            })
+            .map_err(std::io::Error::other)?;
+        service_confirmed(&self.request, expected, fallback, &reply)
+    }
+
     fn start(mut self) -> std::io::Result<ManagedChild> {
         use zephyr_service::protocol::Request;
         let kernel = self.request.kernel;
@@ -164,6 +179,8 @@ pub mod observe;
 mod ordinary;
 pub(crate) mod output;
 pub(crate) mod pool;
+#[cfg(windows)]
+mod privileged;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod receipt;
 pub mod recovery;
@@ -461,6 +478,24 @@ fn service_prepared(
 }
 
 #[cfg(any(windows, test))]
+fn service_confirmed(
+    request: &zephyr_service::protocol::StartCore,
+    expected: Option<std::num::NonZeroU64>,
+    fallback: Option<std::num::NonZeroU64>,
+    reply: &zephyr_service::protocol::Response,
+) -> std::io::Result<std::num::NonZeroU64> {
+    if let zephyr_service::protocol::Response::Confirmed { start, ticket } = reply {
+        if start == request
+            && expected.is_none_or(|old| old == *ticket)
+            && fallback != Some(*ticket)
+        {
+            return Ok(*ticket);
+        }
+    }
+    Err(std::io::ErrorKind::InvalidData.into())
+}
+
+#[cfg(any(windows, test))]
 fn service_stopped(
     expected: std::num::NonZeroU64,
     reply: &zephyr_service::protocol::Response,
@@ -564,6 +599,19 @@ fn service_preparation_requires_the_exact_build_and_delivery() {
         delivery: [2; 32],
     };
     assert!(service_prepared(&expected, &Response::Prepared(expected.clone())).is_ok());
+    let ticket = std::num::NonZeroU64::MIN;
+    let other = std::num::NonZeroU64::MAX;
+    let confirmed = Response::Confirmed {
+        start: expected.clone(),
+        ticket,
+    };
+    assert_eq!(
+        service_confirmed(&expected, None, None, &confirmed).ok(),
+        Some(ticket)
+    );
+    assert!(service_confirmed(&expected, Some(ticket), Some(other), &confirmed).is_ok());
+    assert!(service_confirmed(&expected, Some(other), None, &confirmed).is_err());
+    assert!(service_confirmed(&expected, None, Some(ticket), &confirmed).is_err());
     for changed in [
         StartCore {
             build: [3; 32],
@@ -582,6 +630,7 @@ fn service_preparation_requires_the_exact_build_and_delivery() {
             ..expected
         },
     ] {
+        assert!(service_confirmed(&changed, Some(ticket), None, &confirmed).is_err());
         assert!(service_prepared(&expected, &Response::Prepared(changed)).is_err());
     }
     assert!(service_prepared(&expected, &Response::Status { running: None }).is_err());
@@ -1033,7 +1082,10 @@ impl Supervisor {
         app_data_dir: &Path,
     ) -> std::io::Result<Option<ManagedChild>> {
         Self::prepare_service_managed(&identity, config, instance, app_data_dir)?
-            .map(PreparedService::start)
+            .map(|mut prepared| {
+                prepared.confirm(None, None)?;
+                prepared.start()
+            })
             .transpose()
     }
 

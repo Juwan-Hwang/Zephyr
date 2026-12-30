@@ -106,8 +106,8 @@ impl Family {
         let mut edges = self.edges.clone();
         edges.extend((1..=8).map(|bits| 1_u128 << (width - bits)));
         edges.insert(end);
-        for &(low, high) in exceptions {
-            edges.extend([low, high]);
+        for &interval in exceptions {
+            edges.extend(<[u128; 2]>::from(interval));
         }
         let first = 1_u128 << (width - 8);
         let starts = edges.range(first..=end);

@@ -68,6 +68,23 @@ pub enum Failure {
     Frozen,
 }
 
+impl ProcessOwner {
+    /// Pin one rollback generation before retirement, whether launch fails
+    /// immediately or the published target fails its stability window.
+    pub(crate) fn rollback(change: Change) -> Result<Self, Failure> {
+        let instance = change
+            .target
+            .run
+            .instance
+            .checked_add(zephyr_service::protocol::ROLLBACK_STEP)
+            .ok_or(Failure::Frozen)?;
+        Ok(Self {
+            operation: change.operation,
+            ..Self::primary(instance)
+        })
+    }
+}
+
 pub struct NativeRun {
     pub(crate) started_at: std::time::Instant,
     pub child: ManagedChild,
@@ -196,12 +213,22 @@ pub struct Reservation<B, D> {
 }
 
 pub(super) struct Admission {
+    #[cfg(windows)]
+    pub(super) host: Option<super::privileged::Hosted>,
     pub(super) snapshot: AdmissionFiles,
     pub(super) launch: Option<zephyr_kernel_install::LaunchCheck>,
 }
 
 impl Admission {
     pub(super) fn confirm(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        if let Some(host) = &self.host {
+            host.confirm(None)?;
+        }
+        self.confirm_files()
+    }
+
+    pub(super) fn confirm_files(&self) -> io::Result<()> {
         self.snapshot.confirm()?;
         self.launch
             .as_ref()
@@ -235,6 +262,8 @@ impl<B, D> Reservation<B, D> {
             let launch = checked(&mut self.checked)?;
             let target = self.change.target.id;
             let files = Admission {
+                #[cfg(windows)]
+                host: None,
                 snapshot: store.hold_snapshot(target)?,
                 launch,
             };
@@ -244,7 +273,11 @@ impl<B, D> Reservation<B, D> {
             }
             let standby = transition
                 .fallback
-                .map(|old| check.prepare(store, old))
+                .map(|old| {
+                    let owner = ProcessOwner::rollback(self.change)
+                        .map_err(|_overflow| io::ErrorKind::InvalidInput)?;
+                    check.prepare(store, old, owner.run.instance)
+                })
                 .transpose()?;
             Ok((files, standby))
         };
@@ -285,7 +318,15 @@ impl<B, D> Ready<B, D> {
         if let Err(error) = self.files.confirm().and_then(|()| {
             self.standby
                 .iter()
-                .try_for_each(|old| old.confirm(retiring))
+                .try_for_each(|old| old.confirm(retiring))?;
+            #[cfg(windows)]
+            if let (Some(host), Some(old)) = (
+                &self.files.host,
+                self.standby.as_ref().and_then(Standby::host),
+            ) {
+                host.confirm(Some(old))?;
+            }
+            Ok(())
         }) {
             self.cancel(store)?;
             return Err(error);
@@ -296,6 +337,8 @@ impl<B, D> Ready<B, D> {
             self.pending.base,
         )?;
         Ok(Applying {
+            #[cfg(windows)]
+            host: self.files.host,
             standby: self.standby,
             expected,
             candidate: self.pending,
@@ -372,6 +415,8 @@ impl Ready<super::bundled::Binding, super::bundled::Standby> {
 }
 
 pub struct Applying<B, D> {
+    #[cfg(windows)]
+    host: Option<super::privileged::Hosted>,
     standby: Option<Standby>,
     expected: Journal,
     candidate: Reservation<B, D>,

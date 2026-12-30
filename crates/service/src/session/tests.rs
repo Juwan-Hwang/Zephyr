@@ -441,9 +441,63 @@ fn stage(client: &mut Client, request: &StartCore, handle: &Arc<Handle>) {
 }
 
 fn successor() -> Result<StartCore, ErrorCode> {
-    let mut standby = start(FIRST.checked_add(1).ok_or(ErrorCode::Internal)?);
+    let mut standby = start(FIRST.checked_add(2).ok_or(ErrorCode::Internal)?);
     standby.kernel = KernelKind::Mihomo;
     Ok(standby)
+}
+
+#[test]
+fn handoff_requires_time_for_both_starts_before_retiring_the_active_core() -> Result<(), ErrorCode>
+{
+    let account = Arc::default();
+    let mut active = open(&account);
+    let live = Arc::default();
+    assert!(matches!(
+        launch(&mut active, SECOND, &live),
+        Response::Started { .. }
+    ));
+    let mut target = open(&account);
+    let mut backup = open(&account);
+    let request = start(FIRST);
+    let fallback = successor()?;
+    stage(&mut target, &request, &Arc::default());
+    stage(&mut backup, &fallback, &Arc::default());
+    let ticket = confirm(&mut backup, &fallback, None)?;
+    let age = PREPARED_TTL - HANDOFF_BUDGET;
+    target.prepared.as_mut().ok_or(ErrorCode::Internal)?.created -= age;
+    assert_eq!(
+        confirm(&mut target, &request, None),
+        Err(ErrorCode::Occupied)
+    );
+    target.prepared.as_mut().ok_or(ErrorCode::Internal)?.created += age;
+    account
+        .lock()?
+        .confirmed
+        .get_mut(&ticket)
+        .ok_or(ErrorCode::Internal)?
+        .created -= age;
+    assert_eq!(
+        confirm(&mut target, &request, Some(ticket)),
+        Err(ErrorCode::Occupied)
+    );
+    assert!(live.running()?);
+    assert_eq!(confirm(&mut backup, &fallback, None)?, ticket);
+    confirm(&mut target, &request, Some(ticket))?;
+    drop(active);
+    account
+        .lock()?
+        .confirmed
+        .get_mut(&ticket)
+        .ok_or(ErrorCode::Internal)?
+        .created -= PREPARED_TTL - ROLLBACK_BUDGET;
+    assert_eq!(
+        send(&mut target, Request::StartCore(request), &live),
+        Response::Error {
+            code: ErrorCode::Occupied
+        }
+    );
+    assert!(!live.running()?);
+    Ok(())
 }
 
 #[test]

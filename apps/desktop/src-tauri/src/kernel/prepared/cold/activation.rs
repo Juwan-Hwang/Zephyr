@@ -263,6 +263,7 @@ mod tests {
                     previous_host,
                 };
                 let binding = Binding {
+                    elevated: false,
                     profile: "second.yaml".to_owned(),
                     build: Box::new(BuildIdentity {
                         kind: target,
@@ -315,6 +316,7 @@ mod tests {
                 previous_host,
             };
             let binding = Binding {
+                elevated: false,
                 profile: "second.yaml".to_owned(),
                 build: Box::new(BuildIdentity {
                     kind: target,

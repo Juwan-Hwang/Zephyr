@@ -33,6 +33,8 @@ pub struct ProfileEdit {
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     pub profile: String,
+    #[serde(default)]
+    pub elevated: bool,
     pub build: Box<zephyr_kernel::BuildIdentity>,
     pub scope: [u8; 32],
     /// Only the desktop can bind a replay to durable host preferences.
@@ -134,6 +136,7 @@ impl Candidate {
     ) -> Binding {
         Binding {
             profile: self.audited.profile_id().to_owned(),
+            elevated: self.input.launch.elevated,
             build: Box::new(self.checked.identity().clone()),
             scope: self.scope,
             host_revision: None,
@@ -164,7 +167,10 @@ impl Candidate {
                 return Err(invalid());
             }
         }
-        if input.launch != Launch::default() {
+        if !input.launch.arguments.is_empty()
+            || input.launch.elevated != binding.elevated
+            || binding.elevated && (!cfg!(windows) || self.audited.private_tun().is_none())
+        {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let context = ClashContext {
@@ -229,7 +235,9 @@ impl Saved {
         // Both encodings deny unknown fields. The full launch identity is
         // checked against a trusted build before executing even the probe.
         let context = if let Ok(clash) = serde_json::from_slice::<ClashContext>(image.context()) {
-            if clash.binding.build.kind != zephyr_kernel::KernelKind::SingBox {
+            if clash.binding.build.kind != zephyr_kernel::KernelKind::SingBox
+                || clash.binding.elevated && !cfg!(windows)
+            {
                 return Err(invalid());
             }
             Context::Clash(clash)
@@ -239,7 +247,9 @@ impl Saved {
             #[cfg(target_os = "linux")]
             {
                 let routed: routed::recovery::Context = serde_json::from_slice(image.context())?;
-                if routed.binding.build.kind != zephyr_kernel::KernelKind::Xray {
+                if routed.binding.build.kind != zephyr_kernel::KernelKind::Xray
+                    || routed.binding.elevated
+                {
                     return Err(invalid());
                 }
                 Context::Routed(routed)
@@ -311,7 +321,10 @@ impl Saved {
             input: Arc::new(Input {
                 source: Arc::from(image.effective()),
                 controller_port: context.controller_port,
-                launch: Launch::default(),
+                launch: Launch {
+                    elevated: context.binding.elevated,
+                    ..Launch::default()
+                },
                 secret: context.injected_secret,
                 approved_native_revision: context.approved_native_revision,
                 speed: context.speed,

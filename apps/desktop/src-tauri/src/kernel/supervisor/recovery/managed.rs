@@ -51,16 +51,23 @@ pub type ManagedApplying = Applying<Binding, Pending>;
 
 type Sockets = BTreeSet<(SocketAddr, NativeTransport)>;
 
-fn sockets(config: &AuditedConfig) -> io::Result<Sockets> {
+fn sockets(config: &AuditedConfig, elevated: bool) -> io::Result<Sockets> {
+    if elevated {
+        let plan = config
+            .private_tun()
+            .filter(|_| cfg!(windows) && config.fake_ip_pool().is_none())
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        return Ok([(plan.controller, NativeTransport::Tcp)].into());
+    }
     config
         .loopback_bindings()
         .ok_or_else(|| io::ErrorKind::Unsupported.into())
 }
 
 impl Delivery {
-    pub(in crate::kernel::supervisor) fn sockets(&self) -> io::Result<Sockets> {
+    pub(in crate::kernel::supervisor) fn sockets(&self, elevated: bool) -> io::Result<Sockets> {
         match self {
-            Self::Clash(delivery) => sockets(&delivery.audited),
+            Self::Clash(delivery) => sockets(&delivery.audited, elevated),
             #[cfg(target_os = "linux")]
             Self::Routed(candidate) => Ok(candidate.bindings()),
         }
@@ -91,14 +98,19 @@ impl Pending {
             Self::Routed(candidate) => Delivery::Routed(candidate),
         }
     }
-    fn confirm(&self, accepted_stale: bool, retiring: Option<OwnedPid>) -> io::Result<()> {
+    fn confirm(
+        &self,
+        accepted_stale: bool,
+        retiring: Option<OwnedPid>,
+        elevated: bool,
+    ) -> io::Result<()> {
         let bindings = match self {
             Self::Clash(candidate) => {
                 candidate
                     .checked(accepted_stale)
                     .map_err(|_issue| io::ErrorKind::InvalidData)?
                     .verify_cache_policy()?;
-                sockets(candidate.audited())?
+                sockets(candidate.audited(), elevated)?
             }
             #[cfg(target_os = "linux")]
             Self::Routed(candidate) => {
@@ -143,7 +155,7 @@ impl ManagedCandidate {
             pending,
             |metadata, candidate, id| match candidate {
                 Pending::Clash(clash) => {
-                    sockets(clash.audited())?;
+                    sockets(clash.audited(), metadata.elevated)?;
                     clash.seal(original, metadata, key, id)
                 }
                 #[cfg(target_os = "linux")]
@@ -160,7 +172,7 @@ impl super::Reservation<Binding, Pending> {
         check: &super::FallbackCheck<'_>,
         accepted_stale: bool,
     ) -> io::Result<super::Ready<Binding, Pending>> {
-        self.preflight_with(store, check, |candidate| match candidate {
+        let ready = self.preflight_with(store, check, |candidate| match candidate {
             Pending::Clash(clash) => clash
                 .checked_mut(accepted_stale)
                 .map_err(|_stale| io::Error::from(io::ErrorKind::InvalidData))?
@@ -168,7 +180,33 @@ impl super::Reservation<Binding, Pending> {
                 .map(Some),
             #[cfg(target_os = "linux")]
             Pending::Routed(routed) => routed.receipt_mut()?.verify_for_admission().map(Some),
-        })
+        })?;
+        #[cfg(windows)]
+        let ready = {
+            let mut staged = ready;
+            if staged.pending.binding.elevated {
+                let Pending::Clash(clash) = &staged.pending.checked;
+                let prepared = clash
+                    .checked(accepted_stale)
+                    .map_err(|_stale| io::Error::from(io::ErrorKind::InvalidData))
+                    .and_then(|receipt| {
+                        super::super::privileged::Hosted::prepare(
+                            receipt,
+                            clash.audited(),
+                            staged.pending.owner.run.instance,
+                        )
+                    });
+                match prepared {
+                    Ok(host) => staged.files.host = Some(host),
+                    Err(error) => {
+                        staged.cancel(store)?;
+                        return Err(error);
+                    }
+                }
+            }
+            staged
+        };
+        Ok(ready)
     }
 }
 
@@ -181,7 +219,10 @@ impl super::Ready<Binding, Pending> {
         retiring: Option<OwnedPid>,
         accepted_stale: bool,
     ) -> io::Result<ManagedApplying> {
-        let ready = self.pending.checked.confirm(accepted_stale, retiring);
+        let ready =
+            self.pending
+                .checked
+                .confirm(accepted_stale, retiring, self.pending.binding.elevated);
         if let Err(issue) = ready {
             self.cancel(store)?;
             return Err(issue);
@@ -210,12 +251,22 @@ impl ManagedApplying {
         host: &mut impl SessionHost<Binding, ManagedRun>,
         commit: impl FnOnce(&Binding) -> io::Result<()>,
     ) -> io::Result<ManagedRun> {
-        self.launch_with(
+        #[cfg(windows)]
+        let (applying, prepared) = {
+            let mut transaction = self;
+            let prepared = transaction.host.take();
+            (transaction, prepared)
+        };
+        #[cfg(not(windows))]
+        let applying = self;
+        applying.launch_with(
             store,
             host,
             |candidate, binding, owner, snapshot, _store, lifecycle| {
                 let live = supervisor.start_managed(
                     candidate.into_delivery(),
+                    #[cfg(windows)]
+                    prepared,
                     binding,
                     owner,
                     snapshot,
@@ -267,7 +318,16 @@ impl super::ClaimedRollback<'_> {
             if store.stop_requested()? {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let live = supervisor.start_managed(delivery, binding, owner, snapshot, lifecycle)?;
+            // This legacy direct replay carries no pre-retirement authorization.
+            let live = supervisor.start_managed(
+                delivery,
+                #[cfg(windows)]
+                None,
+                binding,
+                owner,
+                snapshot,
+                lifecycle,
+            )?;
             Ok((live.snapshot, live))
         })
     }
@@ -277,6 +337,7 @@ impl Supervisor {
     pub(in crate::kernel::supervisor) fn start_managed(
         &self,
         delivery: Delivery,
+        #[cfg(windows)] prepared: Option<super::super::privileged::Hosted>,
         binding: Binding,
         owner: ProcessOwner,
         snapshot: Snapshot,
@@ -288,7 +349,11 @@ impl Supervisor {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        check_listeners(&delivery.sockets()?, None)?;
+        #[cfg(windows)]
+        if binding.elevated != prepared.is_some() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        check_listeners(&delivery.sockets(binding.elevated)?, None)?;
         delivery.verify_policy()?;
         host.authorize(&binding)?;
         if host.stopping() {
@@ -305,6 +370,12 @@ impl Supervisor {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
                 let receipt = clash.checked.receipt();
+                #[cfg(windows)]
+                let child = match prepared {
+                    Some(hosted) => hosted.start(self, clash.checked, &clash.audited, owner)?,
+                    None => self.monitored(clash.checked, owner)?,
+                };
+                #[cfg(not(windows))]
                 let child = self.monitored(clash.checked, owner)?;
                 let facts = runtime
                     .block_on(child.confirm_managed(owner, Arc::clone(&clash.audited), deadline))

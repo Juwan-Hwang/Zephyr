@@ -276,16 +276,7 @@ impl NativePlan {
             host.retire(transition).map_err(|_error| Failure::Frozen)?;
             return Err(Failure::Stopped.into());
         }
-        let instance = change
-            .target
-            .run
-            .instance
-            .checked_add(1)
-            .ok_or(Failure::Frozen)?;
-        let owner = ProcessOwner {
-            operation: change.operation,
-            ..ProcessOwner::primary(instance)
-        };
+        let owner = ProcessOwner::rollback(change)?;
         super::diagnostics::event(app, change, super::diagnostics::Code::StartFailed);
         let claim = Rollback {
             store: &mut store,
