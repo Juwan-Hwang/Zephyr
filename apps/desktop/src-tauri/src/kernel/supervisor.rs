@@ -129,7 +129,7 @@ pub mod idle;
 mod ip_helper;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod listeners;
 #[cfg(target_os = "macos")]
 pub mod macos_root;
@@ -153,6 +153,8 @@ mod unix;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(target_os = "macos")]
+use darwin::owns_listeners;
 #[cfg(target_os = "linux")]
 use linux::owns_listeners;
 #[cfg(windows)]

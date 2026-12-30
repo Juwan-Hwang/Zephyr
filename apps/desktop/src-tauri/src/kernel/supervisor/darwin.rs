@@ -1,10 +1,15 @@
-//! Read the XNU `net.inet.tcp.pcblist_n` snapshot used by netstat. Keep the
-//! sample local to one connection. No process names, addresses or session
+//! Read XNU TCP and UDP PCB snapshots. Keep the sample local to one
+//! connection or handoff. No process names, addresses or session
 //! identifiers leave this module. Unknown layouts cannot authorize a send.
+use super::listeners::{Bindings, Evidence};
+use zephyr_kernel::NativeTransport::{self, Tcp, Udp};
 
 #[cfg(target_os = "macos")]
-fn snapshot() -> Option<Vec<u8>> {
-    let name = c"net.inet.tcp.pcblist_n";
+fn snapshot(protocol: NativeTransport) -> Option<Vec<u8>> {
+    let name = match protocol {
+        Tcp => c"net.inet.tcp.pcblist_n",
+        Udp => c"net.inet.udp.pcblist_n",
+    };
     let mut len = 0;
     // SAFETY: the NUL-terminated sysctl name is static. With null buffers
     // this only queries the required byte count into the writable length.
@@ -46,8 +51,70 @@ pub(super) fn owns_peer(owner: super::OwnedPid, server: u16, client: u16) -> boo
         return false;
     };
     observed == owner
-        && snapshot().is_some_and(|data| accepted(&data, server, client) == Some((owner.pid, uid)))
+        && snapshot(Tcp)
+            .is_some_and(|data| accepted(&data, server, client) == Some((owner.pid, uid)))
         && process_info(owner.pid) == Some((owner, uid))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn owns_listeners(owner: super::OwnedPid, required: &Bindings) -> bool {
+    use super::macos_root::process_info;
+    let Some((observed, uid)) = process_info(owner.pid) else {
+        return false;
+    };
+    observed == owner
+        && listeners(required, (owner.pid, uid), snapshot).is_some()
+        && process_info(owner.pid) == Some((owner, uid))
+}
+
+fn listeners(
+    required: &Bindings,
+    owner: (u32, u32),
+    sample: impl Fn(NativeTransport) -> Option<Vec<u8>>,
+) -> Option<()> {
+    use std::net::{IpAddr, SocketAddr};
+    let mut evidence = Evidence::new(required);
+    for (protocol, kind, number) in [(Tcp, 1_u16, 6), (Udp, 2, 17)] {
+        if !required.iter().any(|(_, transport)| *transport == protocol) {
+            continue;
+        }
+        let bytes = sample(protocol)?;
+        if word(&bytes, 0)? != 24 {
+            return None;
+        }
+        let mut records = bytes.get(24..)?;
+        while records.len() > 24 {
+            let pcb = take(&mut records, 0x10)?;
+            let socket = take(&mut records, 1)?;
+            take(&mut records, 2)?;
+            take(&mut records, 4)?;
+            take(&mut records, 8)?;
+            // Only TCP emits an xtcpcb_n. Established sockets do not
+            // prove that the listener is still bound.
+            if protocol == Tcp && word(take(&mut records, 0x20)?, 36)? != 1 {
+                continue;
+            }
+            let port = u16::from_be_bytes(pcb.get(18..20)?.try_into().ok()?);
+            if port == 0 {
+                continue;
+            }
+            let ip = match word(socket, 40)? {
+                2 if pcb.get(44)? & 1 != 0 => IpAddr::from(*pcb.get(76..)?.first_chunk::<4>()?),
+                30 if pcb.get(44)? & 2 != 0 => IpAddr::from(*pcb.get(64..)?.first_chunk::<16>()?),
+                _ => return None,
+            };
+            let owned = pcb.get(16..18)? == [0, 0]
+                && pcb.get(8..16)? == socket.get(28..36)?
+                && socket.get(16..18)? == kind.to_ne_bytes()
+                && word(socket, 36)? == number
+                && (word(socket, 68)?, word(socket, 64)?) == owner;
+            evidence.observe(SocketAddr::new(ip, port), protocol, owned)?;
+        }
+        if records.len() != 24 || word(records, 0)? != 24 {
+            return None;
+        }
+    }
+    evidence.complete().then_some(())
 }
 
 fn word(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -157,6 +224,39 @@ mod tests {
         }
         bytes.extend_from_within(..24);
         bytes
+    }
+
+    #[test]
+    fn listener_evidence_needs_both_protocols_and_the_matching_pid_and_uid() {
+        let mut tcp = record();
+        tcp[40..42].fill(0);
+        let state = tcp.len() - 24 - 224 + 36;
+        tcp[state..state + 4].copy_from_slice(&1_u32.to_ne_bytes());
+        let mut udp = tcp.clone();
+        udp.drain(state - 36..state - 36 + 224);
+        udp[68] = 2;
+        udp[88..104].fill(0);
+        udp[103] = 1;
+        udp[144..146].copy_from_slice(&2_u16.to_ne_bytes());
+        udp[164..168].copy_from_slice(&17_u32.to_ne_bytes());
+        udp[168..172].copy_from_slice(&30_u32.to_ne_bytes());
+        let required = Bindings::from([
+            (([127, 0, 0, 1], 9090).into(), Tcp),
+            ((std::net::Ipv6Addr::LOCALHOST, 9090).into(), Udp),
+        ]);
+        let check = |tcp: &[u8], udp: &[u8], owner| {
+            listeners(&required, owner, |protocol| {
+                Some(if protocol == Tcp { tcp } else { udp }.to_vec())
+            })
+            .is_some()
+        };
+        assert!(check(&tcp, &udp, (42, 501)));
+        assert!(!check(&tcp, &udp, (43, 501)));
+        assert!(!check(&tcp, &udp, (42, 502)));
+        assert!(!check(&record(), &udp, (42, 501)));
+        assert!(!check(&tcp, &udp[..udp.len() - 1], (42, 501)));
+        udp[40] = 1;
+        assert!(!check(&tcp, &udp, (42, 501)));
     }
 
     #[test]

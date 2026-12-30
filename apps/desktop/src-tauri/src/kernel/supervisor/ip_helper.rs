@@ -1,4 +1,4 @@
-//! DWORD layouts for IP Helper's OWNER_PID tables. The Windows caller
+//! DWORD layouts for IP Helper's `OWNER_PID` tables. The Windows caller
 //! checks these widths against the SDK. Ports are in network order.
 use super::listeners::{Bindings, Evidence};
 use std::net::{IpAddr, SocketAddr};
@@ -26,14 +26,15 @@ pub(super) fn verify(
         let (&count, data) = table.split_first()?;
         let rows = data.get(..(count as usize).checked_mul(width)?)?;
         for row in rows.chunks_exact(width) {
-            let (ip, port, owner) = match *row {
+            let (ip, raw_port, owner) = match *row {
                 [2, addr, port, _, _, owner] | [addr, port, owner] => {
                     (IpAddr::from(addr.to_ne_bytes()), port, owner)
                 }
                 [a, b, c, d, scope, port, _, _, _, _, _, _, 2, owner]
                 | [a, b, c, d, scope, port, owner] => {
                     let mut octets = [0; 16];
-                    for (word, bytes) in [a, b, c, d].into_iter().zip(octets.chunks_exact_mut(4)) {
+                    for (word, bytes) in [a, b, c, d].into_iter().zip(octets.as_chunks_mut::<4>().0)
+                    {
                         bytes.copy_from_slice(&word.to_ne_bytes());
                     }
                     let ip = IpAddr::from(octets);
@@ -44,7 +45,7 @@ pub(super) fn verify(
                 }
                 _ => return None,
             };
-            let port = u16::from_be(u16::try_from(port & 0xffff).ok()?);
+            let port = u16::from_be(u16::try_from(raw_port & 0xffff).ok()?);
             evidence.observe(SocketAddr::new(ip, port), protocol, owner == pid)?;
         }
     }

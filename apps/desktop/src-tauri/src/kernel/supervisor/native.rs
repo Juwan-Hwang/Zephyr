@@ -140,16 +140,16 @@ pub fn check_listeners(
     if conflicts.is_empty() {
         return Ok(());
     }
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     if retiring.is_some_and(|pid| super::owns_listeners(pid, &conflicts)) {
         return Ok(());
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let _ = retiring;
     Err(ErrorKind::AddrInUse.into())
 }
 
-#[cfg(all(test, any(target_os = "linux", windows)))]
+#[cfg(all(test, any(target_os = "linux", windows, target_os = "macos")))]
 mod tests {
     use super::*;
     use std::net::{TcpListener, UdpSocket};
@@ -158,14 +158,16 @@ mod tests {
     #[test]
     fn native_bind_conflicts_require_the_live_owner_for_each_transport() -> std::io::Result<()> {
         #[cfg(target_os = "linux")]
-        let owner = super::super::linux::identity(std::process::id());
+        let identity = super::super::linux::identity(std::process::id());
+        #[cfg(target_os = "macos")]
+        let identity = super::super::macos_root::identity(std::process::id());
         #[cfg(windows)]
-        let owner = {
+        let identity = {
             // SAFETY: the current process pseudo-handle needs no cleanup.
             let handle = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
             super::super::windows::identity_handle(handle, std::process::id())
         };
-        let owner = owner.ok_or(std::io::ErrorKind::NotFound)?;
+        let owner = identity.ok_or(std::io::ErrorKind::NotFound)?;
         for ip in ["127.0.0.1", "::1"] {
             let tcp = TcpListener::bind((ip, 0))?;
             let address = tcp.local_addr()?;

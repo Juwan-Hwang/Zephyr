@@ -11,7 +11,7 @@ pub(super) struct Evidence<'a> {
 }
 
 impl<'a> Evidence<'a> {
-    pub(super) fn new(required: &'a Bindings) -> Self {
+    pub(super) const fn new(required: &'a Bindings) -> Self {
         Self {
             required,
             seen: Bindings::new(),
