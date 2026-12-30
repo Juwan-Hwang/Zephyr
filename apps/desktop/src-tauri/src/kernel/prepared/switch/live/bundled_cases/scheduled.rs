@@ -23,6 +23,82 @@ async fn official_subscription_defers_until_explicit_apply() -> TestResult {
     scheduled(app.handle(), KernelKind::Xray, dir.path()).await
 }
 
+#[tokio::test]
+#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux kernels"]
+async fn official_subscription_preserves_temporary_switch() -> TestResult {
+    let (dir, app) = fixture(KernelKind::SingBox)?;
+    let host = app.handle();
+    startup::wait_for_ordinary(host).await?;
+    init_prism(host).await?;
+    let paths = resolve_app_paths(host)?;
+    let first = TcpListener::bind("127.0.0.1:0").await?;
+    let second = TcpListener::bind("127.0.0.1:0").await?;
+    let core = switch_fixture(&paths.core_dir, 1, false, first.local_addr()?.port()).await?;
+    let mixed = core.last_proxy_endpoint().ok_or("missing endpoint")?.port;
+    let profile = core.profile_input().ok_or("missing profile")?;
+    let source = profile.profile.as_ref().ok_or("missing original")?;
+    fs::write(
+        paths.profiles_dir.join(&source.name),
+        source.original.as_bytes(),
+    )?;
+    let run = serde_json::from_value(serde_json::to_value(core.run_ref().ok_or("missing run")?)?)?;
+    let state = host.state::<CoreState>();
+    *state.0.lock().unwrap() = core;
+    let ready = check::preflight(
+        host.clone(),
+        check::Intent::Switch {
+            kind: KernelKind::SingBox,
+            run,
+        },
+        tauri::ipc::Channel::new(|_| Ok(())),
+    )
+    .await
+    .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+    let id = Uuid::parse_str(&ready.plan_id)?;
+    let handle = host.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let plan = Switch::prepare(&handle, id, |_| true)
+            .map_err(|error| io::Error::other(format!("prepare {error:?}")))?;
+        plan.run(&handle)
+            .map_err(|error| io::Error::other(format!("switch {error:?}")))
+    })
+    .await??;
+    let HandoffResult::Observing { run } = outcome else {
+        return Err("temporary switch rolled back".into());
+    };
+    let home = dir.path().join("kernels");
+    wait_for_stable(&home).await?;
+    assert!(host.manage(Arc::new(SchedulerState::new())));
+    let expected = serde_json::from_value(serde_json::to_value(run)?)?;
+    let next = selector_source(
+        mixed,
+        first.local_addr()?.port(),
+        second.local_addr()?.port(),
+    )
+    .replace("[a, aa]", "[aa, a]")
+    .replace("'MATCH,Pick'", "'NETWORK,UDP,REJECT','MATCH,Pick'");
+    download(host, &next).await?;
+    let actual = pending(host, &expected).await?;
+    refresh::control(
+        host.clone(),
+        &expected,
+        RefreshRequest::Apply(actual.operation),
+    )
+    .await
+    .map_err(|issue| io::Error::other(format!("apply temporary {issue:?}")))?;
+    wait_for_stable(&home).await?;
+    assert_eq!(
+        host.state::<SettingsState>().0.lock().unwrap().kernel.kind,
+        KernelKind::Mihomo
+    );
+    assert_eq!(state.0.lock().unwrap().kernel(), KernelKind::SingBox);
+    assert_ne!(state.0.lock().unwrap().run_ref(), Some(run));
+    delivered(mixed, b"one.invalid", &second)
+        .await
+        .map_err(io::Error::other)?;
+    stop_extension(host, &home)
+}
+
 async fn download(host: &tauri::AppHandle, text: &str) -> TestResult {
     let paths = resolve_app_paths(host)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -45,13 +121,19 @@ async fn download(host: &tauri::AppHandle, text: &str) -> TestResult {
         let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
         stream.write_all(response.as_bytes()).await
     };
-    let update = trigger_auto_update(host.clone(), host.state::<Arc<SchedulerState>>());
-    let (sent, updated) = tokio::time::timeout(Duration::from_secs(25), async {
-        tokio::join!(server, update)
+    let update = async {
+        let result = trigger_auto_update(host.clone(), host.state::<Arc<SchedulerState>>())
+            .await
+            .map_err(io::Error::other)?;
+        if result != 1 {
+            return Err(io::Error::other("scheduler did not save the subscription"));
+        }
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(25), async {
+        tokio::try_join!(server, update)
     })
-    .await?;
-    sent?;
-    assert_eq!(updated?, 1);
+    .await??;
     Ok(())
 }
 

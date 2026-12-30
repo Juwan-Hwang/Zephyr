@@ -391,6 +391,15 @@ pub(crate) async fn read_active_runtime_config(
     if !super::subscription::is_core_running(app_handle) {
         return None;
     }
+    #[cfg(target_os = "linux")]
+    {
+        use tauri::Manager as _;
+        let state = app_handle.state::<super::CoreState>();
+        let core = state.0.lock().ok()?;
+        if core.extension_session().is_some() {
+            return crate::kernel::providers::download_ranges(&core).map(|ranges| (None, ranges));
+        }
+    }
     let paths = super::resolve_app_paths(app_handle).ok()?;
     let content = tokio::time::timeout_at(
         deadline,

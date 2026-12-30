@@ -187,6 +187,17 @@ pub(super) fn activation_stamp(
     )
 }
 
+pub(super) fn running_revision(
+    settings: &Settings,
+    profile: &str,
+    choice: Option<KernelKind>,
+    target: KernelKind,
+    selection: Option<Revision>,
+) -> Option<Revision> {
+    host_revision(settings, profile, choice, target)
+        .or_else(|| selection.and_then(|_| switch_to(settings, profile, choice, target)))
+}
+
 pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
     // A grant made for a particular operation has no cross-session authority.
     if !request.private_urls.is_empty()
@@ -209,6 +220,17 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
     let stamp = match &request.input.selections {
         super::providers::Selections::Bundled(_) => {
             switch_to(&settings, &request.profile, choice, request.target)
+        }
+        super::providers::Selections::Profile(_)
+            if request.intent == super::managed::Intent::Restart =>
+        {
+            running_revision(
+                &settings,
+                &request.profile,
+                choice,
+                request.target,
+                request.selection_revision,
+            )
         }
         super::providers::Selections::Managed(_) | super::providers::Selections::Profile(_) => {
             host_revision(&settings, &request.profile, choice, request.target)
@@ -388,11 +410,8 @@ fn policy(
                     host_revision(&guard, &profile, choice, target) == Some(commit.after)
                 }
             } else {
-                host_revision(&guard, &profile, choice, target).or_else(|| {
-                    saved
-                        .selection_revision
-                        .and_then(|_| switch_to(&guard, &profile, choice, target))
-                }) == Some(expected)
+                running_revision(&guard, &profile, choice, target, saved.selection_revision)
+                    == Some(expected)
             };
             drop(guard);
             if !authorized {

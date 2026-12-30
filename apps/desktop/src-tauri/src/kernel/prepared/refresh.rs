@@ -128,7 +128,9 @@ impl Target {
         let Mode::Managed { audited, .. } = &session.mode else {
             return None;
         };
-        (session.owner == self.owner && !audited.manifest().is_empty()).then(|| Arc::clone(audited))
+        let audit = (session.owner == self.owner).then(|| Arc::clone(audited))?;
+        drop(state);
+        (!audit.manifest().is_empty()).then_some(audit)
     }
 
     fn read(app: &AppHandle) -> Option<Self> {

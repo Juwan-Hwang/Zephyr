@@ -357,7 +357,8 @@ impl Operation {
                 providers::Selections::Profile(saved)
                     if base.run.is_some()
                         == (request.activation.is_some() || request.intent == Intent::Restart)
-                        && request.selection_revision.is_none() =>
+                        && (request.selection_revision.is_none()
+                            || request.intent == Intent::Restart) =>
                 {
                     let pair = saved
                         .as_ref()

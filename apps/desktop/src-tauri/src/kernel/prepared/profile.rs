@@ -153,6 +153,7 @@ pub(super) fn confirm(app: &AppHandle, request: &managed::Request) -> Result<(),
         let stale = binding.profile != request.profile
             || binding.build.kind != request.target
             || binding.committed_host() != request.host_revision
+            || binding.selection_revision != request.selection_revision
             || request.activation.is_some()
             || request.preference.is_some();
         drop(core);
@@ -171,7 +172,17 @@ pub(super) fn confirm(app: &AppHandle, request: &managed::Request) -> Result<(),
         .map_err(|_profile| Issue::Read)?;
     let state = app.state::<SettingsState>();
     let settings = state.0.try_lock().map_err(|_lock| Issue::Busy)?;
-    let (kind, stamp) = if request.activation.is_some() {
+    let (kind, stamp) = if request.intent == managed::Intent::Restart {
+        let stamp = cold::running_revision(
+            &settings,
+            &request.profile,
+            family,
+            request.target,
+            request.selection_revision,
+        )
+        .ok_or(Issue::Stale)?;
+        (request.target, stamp)
+    } else if request.activation.is_some() {
         let stamp =
             cold::activation_stamp(&paths, &settings, request, family).ok_or(Issue::Stale)?;
         (settings.kernel.for_profile(family).kind, stamp)
@@ -260,6 +271,7 @@ impl Previous {
 
 enum Dispatch<'a> {
     Start(String),
+    Refresh(&'a providers::recovery::Binding),
     Activate(String, KernelKind),
     Switch(super::check::Target<'a>),
 }
@@ -284,8 +296,13 @@ fn prepare(
     let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
     let mut predecessor = None;
     let mut preference = None;
+    let mut refresh = None;
     let (profile, expected) = match dispatch {
         Dispatch::Start(name) => (name, None),
+        Dispatch::Refresh(binding) => {
+            refresh = Some(binding);
+            (binding.profile.clone(), None)
+        }
         Dispatch::Activate(name, kind) => (name, Some(kind)),
         Dispatch::Switch(requested) => {
             let (previous, source) = Previous::read(app, base)?;
@@ -320,7 +337,7 @@ fn prepare(
     };
     let state = app.state::<SettingsState>();
     let mut settings = state.0.lock().map_err(|_lock| Issue::Unavailable)?.clone();
-    if predecessor.is_none() {
+    if predecessor.is_none() && refresh.is_none() {
         require_dispatch(settings.kernel.for_profile(family).kind, expected)?;
     }
     let activation = if let Some((previous, old)) = source_profile {
@@ -330,7 +347,19 @@ fn prepare(
     } else {
         None
     };
-    let (target, stamp) = if let Some((previous, _)) = &predecessor {
+    let (target, stamp) = if let Some(binding) = refresh {
+        let target = binding.build.kind;
+        let stamp = cold::running_revision(
+            &settings,
+            &profile,
+            family,
+            target,
+            binding.selection_revision,
+        )
+        .filter(|stamp| Some(*stamp) == binding.committed_host())
+        .ok_or(Issue::Stale)?;
+        (target, stamp)
+    } else if let Some((previous, _)) = &predecessor {
         let committed = cold::host_revision(&settings, &profile, family, previous.kind)
             .or_else(|| cold::switch_to(&settings, &profile, family, previous.kind));
         if committed.is_none() || previous.committed != committed {
@@ -367,11 +396,15 @@ fn prepare(
     }));
     let request = managed::Request {
         target,
-        intent: managed::Intent::Activate,
+        intent: if refresh.is_some() {
+            managed::Intent::Restart
+        } else {
+            managed::Intent::Activate
+        },
         sequence,
         profile,
         source_revision,
-        selection_revision: None,
+        selection_revision: refresh.and_then(|binding| binding.selection_revision),
         host_revision: Some(stamp),
         preference,
         activation,
@@ -924,14 +957,9 @@ pub(super) async fn refresh(
     base.require(operation.base)?;
     let active = operation.work.observer();
     let handle = app.clone();
-    let (request, text) = super::worker(move || {
-        let (mut request, text) =
-            prepare(&handle, Dispatch::Start(binding.profile), base, &active)?;
-        request.intent = managed::Intent::Restart;
-        confirm(&handle, &request)?;
-        Ok((request, text))
-    })
-    .await?;
+    let expected = binding.build.clone();
+    let (request, text) =
+        super::worker(move || prepare(&handle, Dispatch::Refresh(&binding), base, &active)).await?;
     let ready = operation
         .prepare(request, None)
         .await
@@ -942,7 +970,7 @@ pub(super) async fn refresh(
     let ActivationPlan::Managed(managed) = &plan else {
         return Err(Issue::Stale);
     };
-    if managed.identity() != binding.build.as_ref() {
+    if managed.identity() != expected.as_ref() {
         return Err(Issue::Build);
     }
     let result =

@@ -13,6 +13,8 @@ pub(super) enum Source {
     Native,
     #[cfg(target_os = "linux")]
     Managed(Option<[u8; 5]>),
+    #[cfg(target_os = "linux")]
+    Routed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +44,10 @@ impl Route {
                 Mode::Managed { audited, .. } if child.managed_current(session.owner, audited) => {
                     Source::Managed(audited.fake_ip_pool())
                 }
+                #[cfg(target_os = "linux")]
+                Mode::Routed { document, .. } if child.routed_current(session.owner, document) => {
+                    Source::Routed
+                }
                 _ => return Err(Failure::StaleRun),
             }
         } else {
@@ -50,7 +56,11 @@ impl Route {
         Ok(Self {
             instance: core.instance_revision(),
             run,
-            endpoint: run.and_then(|_| core.last_proxy_endpoint()),
+            endpoint: match source {
+                #[cfg(target_os = "linux")]
+                Source::Routed => None,
+                _ => run.and_then(|_| core.last_proxy_endpoint()),
+            },
             source,
         })
     }
@@ -83,6 +93,17 @@ impl Route {
         // reach the network. Check this before joining any in-flight request.
         policy.local_only = self.source == Source::Native;
         policy
+    }
+}
+
+/// An extension never publishes a legacy Mihomo controller or proxy port.
+/// Only an audited, still-owned delivery can authorize direct downloads.
+#[cfg(target_os = "linux")]
+pub(crate) fn download_ranges(core: &CoreData) -> Option<FakeIpRanges> {
+    let route = Route::read(core).ok()?;
+    match route.source {
+        Source::Managed(_) | Source::Routed => route.ranges(core).ok(),
+        Source::Native | Source::Ordinary => None,
     }
 }
 
