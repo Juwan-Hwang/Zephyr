@@ -112,7 +112,7 @@ pub fn start(
     client: Arc<OwnedHandle>,
     primary_token: &OwnedHandle,
     snapshot: super::snapshot::Snapshot,
-    primary: Option<OwnedHandle>,
+    primary: OwnedHandle,
 ) -> Result<Core, String> {
     if state.stopping() {
         return Err("stopping".to_owned());
@@ -184,7 +184,7 @@ pub fn start(
         unsafe { TerminateProcess(raw(&process), 1) };
         return Err(format!("AssignProcessToJobObject failed: {err}"));
     }
-    if let Some(lease) = primary {
+    {
         let mut remote = std::ptr::null_mut();
         // SAFETY: the current process pseudo-handle is always available.
         let current = unsafe { GetCurrentProcess() };
@@ -193,7 +193,7 @@ pub fn start(
         let copied = unsafe {
             DuplicateHandle(
                 current,
-                raw(&lease),
+                raw(&primary),
                 raw(&process),
                 &mut remote,
                 SYNCHRONIZE,
@@ -207,6 +207,7 @@ pub fn start(
             return Err("primary lease transfer failed".to_owned());
         }
     }
+    drop(primary);
     // SAFETY: `thread` is the suspended main thread of the new process.
     if unsafe { ResumeThread(raw(&thread)) } == u32::MAX {
         let err = last_error();

@@ -17,7 +17,7 @@ use zephyr_kernel::{ExitClass, Kernel, KernelKind};
 struct ServiceProcess {
     process: std::os::windows::io::OwnedHandle,
     connection: zephyr_service::client::Connection,
-    instance: std::num::NonZeroU64,
+    request: zephyr_service::protocol::StartCore,
     pid: u32,
 }
 
@@ -90,14 +90,14 @@ impl PreparedService {
         let instance = self.request.instance;
         let mut response = self
             .connection
-            .request(&Request::StartCore(self.request))
+            .request(&Request::StartCore(self.request.clone()))
             .map_err(std::io::Error::other)?;
         let (pid, process) = service_started(kernel, instance, &mut response, |handle| {
             use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
             // SAFETY: the authenticated service transfers one duplicated handle.
             unsafe { OwnedHandle::from_raw_handle(handle as *mut _) }
         })?;
-        ManagedChild::from_service(self.connection, instance, pid, process)
+        ManagedChild::from_service(self.connection, self.request, pid, process)
     }
 }
 
@@ -147,10 +147,10 @@ impl ProcessHandle {
                 let response = process
                     .connection
                     .request(&Request::StopCore {
-                        instance: process.instance,
+                        instance: process.request.instance,
                     })
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
-                service_stopped(process.instance, &response)
+                service_stopped(process.request.instance, &response)
             }
         }
     }
@@ -219,7 +219,7 @@ mod ordinary;
 pub(crate) mod output;
 pub(crate) mod pool;
 #[cfg(windows)]
-mod privileged;
+pub(crate) mod privileged;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod receipt;
 pub mod recovery;
@@ -601,7 +601,7 @@ impl ManagedChild {
     /// connection remains owned by the child so dropping it stops the core.
     fn from_service(
         connection: zephyr_service::client::Connection,
-        instance: std::num::NonZeroU64,
+        request: zephyr_service::protocol::StartCore,
         pid: u32,
         process: std::os::windows::io::OwnedHandle,
     ) -> std::io::Result<Self> {
@@ -616,7 +616,7 @@ impl ManagedChild {
             child: ProcessHandle::Service(ServiceProcess {
                 process,
                 connection,
-                instance,
+                request,
                 pid,
             }),
             identity: Some(identity),
@@ -632,18 +632,13 @@ impl ManagedChild {
     }
 }
 
-/// Only a pre-request connection failure authorizes a local launch. In
-/// particular, never infer permission to retry from an I/O error kind.
+/// An unavailable service cannot authorize a local TUN launch.
 #[cfg(any(windows, test))]
 fn service_attempt<C, T>(
     connection: Result<C, zephyr_service::client_error::ClientError>,
     submit: impl FnOnce(C) -> std::io::Result<T>,
-) -> std::io::Result<Option<T>> {
-    match connection {
-        Ok(connected) => submit(connected).map(Some),
-        Err(error) if error.is_unreachable() => Ok(None),
-        Err(error) => Err(std::io::Error::other(error)),
-    }
+) -> std::io::Result<T> {
+    submit(connection.map_err(std::io::Error::other)?)
 }
 
 #[cfg(test)]
@@ -801,11 +796,11 @@ fn service_receipts_are_scoped_to_the_requested_family_and_generation() {
 
 #[cfg(test)]
 #[test]
-fn service_start_only_falls_back_before_submission() {
+fn service_start_rejects_unavailability_and_submission_failure() {
     use std::io::{Error, ErrorKind};
     use zephyr_service::client_error::ClientError;
     let unavailable = service_attempt(Err(ClientError::NotInstalled), |(): ()| Ok(1));
-    assert!(matches!(unavailable, Ok(None)));
+    assert!(unavailable.is_err());
     for kind in [
         ErrorKind::PermissionDenied,
         ErrorKind::TimedOut,
@@ -816,7 +811,7 @@ fn service_start_only_falls_back_before_submission() {
         let outcome = service_attempt(Ok(()), |()| Err::<u8, _>(Error::from(kind)));
         assert!(outcome.is_err_and(|error| error.kind() == kind));
     }
-    assert!(matches!(service_attempt(Ok(42), Ok), Ok(Some(42))));
+    assert!(matches!(service_attempt(Ok(42), Ok), Ok(42)));
 }
 
 impl OwnedPid {
@@ -1183,22 +1178,6 @@ impl Supervisor {
         Ok(managed)
     }
 
-    /// Start a checked managed core through the Windows TUN service.
-    #[cfg(windows)]
-    pub(crate) fn spawn_service_managed(
-        identity: BuildIdentity,
-        config: &[u8],
-        instance: std::num::NonZeroU64,
-        app_data_dir: &Path,
-    ) -> std::io::Result<Option<ManagedChild>> {
-        Self::prepare_service_managed(&identity, config, instance, app_data_dir)?
-            .map(|mut prepared| {
-                prepared.confirm(None, None)?;
-                prepared.start()
-            })
-            .transpose()
-    }
-
     /// The host chooses all paths and verifies its own pins. A timeout leaves
     /// the private handoff file in place: the service may still be reading it.
     #[cfg(windows)]
@@ -1207,15 +1186,15 @@ impl Supervisor {
         config: &[u8],
         instance: std::num::NonZeroU64,
         app_data_dir: &Path,
-    ) -> std::io::Result<Option<PreparedService>> {
+    ) -> std::io::Result<PreparedService> {
         use zephyr_service::client::{ClientError, Connection};
         use zephyr_service::protocol::{StartCore, APP_IDENTIFIER};
 
         let Some(roaming) = std::env::var_os("APPDATA") else {
-            return Ok(None);
+            return Err(std::io::ErrorKind::PermissionDenied.into());
         };
         if app_data_dir != Path::new(&roaming).join(APP_IDENTIFIER) {
-            return Ok(None);
+            return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         if !matches!(identity.kind, KernelKind::Mihomo | KernelKind::SingBox) {
             return Err(std::io::Error::new(

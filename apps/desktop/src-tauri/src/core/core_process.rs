@@ -2637,10 +2637,39 @@ async fn is_prism_confirmed_and_rule_files_unchanged(
         )
 }
 
+#[cfg(any(windows, test))]
+fn service_instance(current: u64, retiring: bool) -> Result<std::num::NonZeroU64, &'static str> {
+    current
+        .checked_add(1 + u64::from(retiring))
+        .and_then(std::num::NonZeroU64::new)
+        .ok_or("Kernel instance revision exhausted")
+}
+
+#[test]
+fn service_instance_reserves_exactly_retirement_and_publication() -> Result<(), &'static str> {
+    let mut core = CoreData::new();
+    let first = service_instance(core.instance_revision(), false)?;
+    core.set_started_at(Some(std::time::Instant::now()));
+    assert_eq!(first.get(), core.instance_revision());
+    let replacement = service_instance(core.instance_revision(), true)?;
+    core.set_started_at(None);
+    assert_eq!(
+        service_instance(core.instance_revision(), false),
+        Ok(replacement)
+    );
+    core.set_started_at(Some(std::time::Instant::now()));
+    assert_eq!(replacement.get(), core.instance_revision());
+    assert!(service_instance(u64::MAX - 1, true).is_err());
+    assert!(service_instance(u64::MAX, false).is_err());
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct StartBasis {
     network: u64,
     instance: u64,
+    #[cfg(windows)]
+    retiring: bool,
     run: Option<crate::kernel::state::RunRef>,
     tun_patch: Option<crate::kernel::state::TunPatch>,
     live: bool,
@@ -2654,6 +2683,8 @@ impl StartBasis {
             network: crate::kernel::supervisor::network::awake_revision()
                 .ok_or(CORE_START_SUPERSEDED)?,
             instance: core.instance_revision(),
+            #[cfg(windows)]
+            retiring: core.started_at().is_some(),
             run: core.run_ref(),
             tun_patch: core.applied().and_then(|config| config.tun_patch),
             live: core.started_at().is_some() || core.process().is_some(),
@@ -3213,28 +3244,6 @@ async fn start_core_locked(
                 } else {
                     custom
                 };
-            #[cfg(target_os = "windows")]
-            let service_identity = if !crate::elevation::is_process_elevated()
-                && zephyr_core::config::tun::extract_tun_enabled_from_yaml(&config_to_write)
-            {
-                Some(
-                    zephyr_kernel_install::recovery::BundledLaunch::verify(
-                        &worker_paths.core_dir,
-                        &exe,
-                        &custom,
-                        &active,
-                    )
-                    .map_err(|_error| {
-                        "Kernel build could not be verified for privileged TUN".to_owned()
-                    })?
-                    .identity()
-                    .clone(),
-                )
-            } else {
-                None
-            };
-            #[cfg(not(target_os = "windows"))]
-            let service_identity: Option<zephyr_kernel::BuildIdentity> = None;
             // Paired preparation already checked both exact deliveries.
             if bridge.is_none() {
                 crate::kernel::launch::check_candidate(
@@ -3259,6 +3268,37 @@ async fn start_core_locked(
                     message.to_owned()
                 })?;
             }
+            #[cfg(windows)]
+            let service = if !crate::elevation::is_process_elevated()
+                && zephyr_core::config::tun::extract_tun_enabled_from_yaml(&config_to_write)
+            {
+                if !custom.is_empty() || !active() {
+                    return Err("Privileged TUN requires a current managed launch".to_owned());
+                }
+                let launch = zephyr_kernel_install::recovery::BundledLaunch::verify(
+                    &worker_paths.core_dir,
+                    &exe,
+                    &custom,
+                    &active,
+                )
+                .map_err(|_error| "Kernel build could not be verified for privileged TUN")?;
+                // Clearing a published start advances the instance before
+                // publication advances it again. Check the actual slot at spawn.
+                let instance = service_instance(basis.instance, basis.retiring)?;
+                Some(
+                    crate::kernel::supervisor::privileged::Hosted::bundled(
+                        launch.identity(),
+                        config_to_write.as_bytes(),
+                        instance,
+                        &worker_paths.app_data_dir,
+                    )
+                    .map_err(|_io| "Windows TUN service could not authorize this configuration")?,
+                )
+            } else {
+                None
+            };
+            #[cfg(not(windows))]
+            let service: Option<()> = None;
             Ok((
                 bridge,
                 profile,
@@ -3268,7 +3308,7 @@ async fn start_core_locked(
                 speed_test_listener,
                 projected,
                 resolved_secret,
-                service_identity,
+                service,
             ))
         }
     })
@@ -3288,10 +3328,10 @@ async fn start_core_locked(
         mut speed_test_listener,
         projected,
         resolved_secret,
-        service_identity,
+        service,
     ) = checked.map_err(|_join| "Kernel check task failed")??;
-    #[cfg(not(target_os = "windows"))]
-    let _ = &service_identity;
+    #[cfg(not(windows))]
+    let _ = service;
     #[cfg(not(target_os = "linux"))]
     let _ = bridge;
     let active_config_name = profile
@@ -3343,6 +3383,20 @@ async fn start_core_locked(
     .map_err(|e| format!("Start guard task failed: {e}"))??;
     // Once concurrent writers have drained, reject a changed source or
     // preference before retiring either an ordinary or a privileged primary.
+    #[cfg(windows)]
+    let confirmed_service = if let Some(reservation) = service {
+        Some(
+            tokio::task::spawn_blocking(move || {
+                reservation.confirm(None)?;
+                Ok::<_, std::io::Error>(reservation)
+            })
+            .await
+            .map_err(|_join| "TUN service confirmation interrupted")?
+            .map_err(|_io| "Windows TUN service authorization expired")?,
+        )
+    } else {
+        None
+    };
     if user_stopped() || user_stopped_since(startup_stop_epoch) {
         return Err(CORE_STOPPED_BEFORE_START.to_owned());
     }
@@ -4113,52 +4167,23 @@ async fn start_core_locked(
     // Capture both descriptors before launch. Only classified events reach the file.
     let mut attempted_log = None;
     #[cfg(target_os = "windows")]
-    let spawn_result = if tun_enabled && !crate::elevation::is_process_elevated() {
+    let spawn_result = if let Some(hosted) = confirmed_service {
         let instance = {
             let core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
-            std::num::NonZeroU64::new(
-                core.instance_revision()
-                    .checked_add(1)
-                    .ok_or("Kernel instance revision exhausted")?,
-            )
-            .ok_or("Kernel instance revision exhausted")?
+            service_instance(core.instance_revision(), false)?
         };
-        let identity = service_identity.ok_or("Privileged TUN build evidence is unavailable")?;
-        let config = config_to_write.as_bytes().to_vec();
         let app_data_dir = paths.app_data_dir.clone();
-        match tokio::task::spawn_blocking(move || {
-            Supervisor::spawn_service_managed(identity, &config, instance, &app_data_dir).map(
-                |result| {
-                    result.map(|child| {
-                        let (file, path) =
-                            open_core_log_for_start(&app_data_dir, "service").unzip();
-                        (child, path, output::Capture::service(file))
-                    })
-                },
-            )
+        tokio::task::spawn_blocking(move || {
+            hosted.start_bundled(instance).map(|child| {
+                let (file, path) = open_core_log_for_start(&app_data_dir, "service").unzip();
+                (child, path, output::Capture::service(file))
+            })
         })
         .await
         .map_err(|error| format!("TUN service start task failed: {error}"))?
-        {
-            Ok(Some(started)) => Ok(started),
-            Ok(None) => {
-                emit_warn!(
-                    Core,
-                    CORE_START_FAILED,
-                    "Windows TUN service is unavailable; using the managed local fallback"
-                );
-                spawn_with_cache_retry(
-                    &exe_path,
-                    &safe_custom_args,
-                    &paths.core_dir,
-                    &paths.app_data_dir,
-                    &mut attempted_log,
-                    pool.as_ref(),
-                )
-                .await
-            }
-            Err(error) => Err(format!("Windows TUN service rejected the start: {error}")),
-        }
+        .map_err(|error| format!("Windows TUN service rejected the start: {error}"))
+    } else if tun_enabled && !crate::elevation::is_process_elevated() {
+        Err("Privileged TUN authorization is missing".to_owned())
     } else {
         spawn_with_cache_retry(
             &exe_path,

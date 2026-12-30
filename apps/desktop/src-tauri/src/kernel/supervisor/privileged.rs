@@ -14,12 +14,42 @@ use zephyr_kernel::{managed::AuditedConfig, KernelKind};
 use zephyr_kernel_install::CheckedConfig;
 use zephyr_service::protocol::StartCore;
 
-pub(super) struct Hosted {
+pub(crate) struct Hosted {
     pipe: Mutex<PreparedService>,
     ticket: NonZeroU64,
 }
 
 impl Hosted {
+    pub(crate) fn bundled(
+        identity: &zephyr_kernel::BuildIdentity,
+        config: &[u8],
+        instance: NonZeroU64,
+        app: &std::path::Path,
+    ) -> io::Result<Self> {
+        if identity.kind != KernelKind::Mihomo || !identity.kind.permits_private_tun(config) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // Only the desktop creates the private slot. Do not hold the journal
+        // writer over pipe I/O or acquire the retiring child's lease here.
+        drop(zephyr_kernel_install::recovery::Store::acquire(
+            &app.join("kernels"),
+        )?);
+        Self::reserve(Supervisor::prepare_service_managed(
+            identity, config, instance, app,
+        )?)
+    }
+
+    pub(crate) fn start_bundled(self, instance: NonZeroU64) -> io::Result<ManagedChild> {
+        let prepared = self
+            .pipe
+            .into_inner()
+            .map_err(|_lock| io::ErrorKind::Interrupted)?;
+        if prepared.request.kernel != KernelKind::Mihomo || prepared.request.instance != instance {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        prepared.start()
+    }
+
     pub(super) fn prepare(
         checked: &CheckedConfig,
         config: &AuditedConfig,
@@ -33,13 +63,15 @@ impl Hosted {
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let mut prepared = Supervisor::prepare_service_managed(
+        Self::reserve(Supervisor::prepare_service_managed(
             checked.identity(),
             config.bytes(),
             NonZeroU64::new(instance).ok_or(io::ErrorKind::InvalidInput)?,
             app,
-        )?
-        .ok_or(io::ErrorKind::PermissionDenied)?;
+        )?)
+    }
+
+    fn reserve(mut prepared: PreparedService) -> io::Result<Self> {
         let ticket = prepared.confirm(None, None)?;
         Ok(Self {
             pipe: Mutex::new(prepared),
@@ -47,7 +79,7 @@ impl Hosted {
         })
     }
 
-    pub(super) fn confirm(&self, standby: Option<&Self>) -> io::Result<()> {
+    pub(crate) fn confirm(&self, standby: Option<&Self>) -> io::Result<()> {
         self.pipe
             .lock()
             .map_err(|_lock| io::ErrorKind::Interrupted)?

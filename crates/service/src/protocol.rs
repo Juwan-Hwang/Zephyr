@@ -16,8 +16,8 @@ use std::num::NonZeroU64;
 use zephyr_kernel::KernelKind;
 
 /// Bumped whenever a request or response changes shape or meaning.
-// v8 permits one fresh authorization of a timed-out standby on its original pipe.
-pub const PROTOCOL_VERSION: u32 = 8;
+// v9 requires the installation's primary lease for bundled launches too.
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// The first revision retires the failed target, the second publishes the
 /// fallback. Use the same reservation even if the target fails before publish.

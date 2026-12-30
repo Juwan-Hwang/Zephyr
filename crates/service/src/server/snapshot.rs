@@ -87,22 +87,17 @@ impl Directory {
 
 pub struct Snapshot {
     _directory: Directory,
-    primary: Option<primary::Witness>,
+    primary: primary::Witness,
     launch: LaunchSpec,
     kernel: KernelKind,
     delivered: Vec<u8>,
 }
 
 impl Snapshot {
-    pub fn claim_primary(&self, caller: &OwnedHandle) -> Result<Option<OwnedHandle>, ErrorCode> {
-        self.primary
-            .as_ref()
-            .map(|slot| {
-                let _user = token::Impersonation::begin(caller)
-                    .map_err(|_error| ErrorCode::NotAuthorized)?;
-                slot.claim().map(OwnedHandle::from)
-            })
-            .transpose()
+    pub fn claim_primary(&self, caller: &OwnedHandle) -> Result<OwnedHandle, ErrorCode> {
+        let _user =
+            token::Impersonation::begin(caller).map_err(|_error| ErrorCode::NotAuthorized)?;
+        self.primary.claim().map(OwnedHandle::from)
     }
 
     pub const fn launch(&self) -> &LaunchSpec {
@@ -128,9 +123,7 @@ impl Snapshot {
                 return Err(ErrorCode::InvalidRequest);
             }
             let kernels = root.join("kernels");
-            let primary = (start.kernel == KernelKind::SingBox)
-                .then(|| primary::Witness::prepare(&kernels))
-                .transpose()?;
+            let primary = primary::Witness::prepare(&kernels)?;
             let document = kernels
                 .join(start.kernel.id())
                 .join("host")
