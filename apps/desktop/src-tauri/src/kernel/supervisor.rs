@@ -26,19 +26,15 @@ struct ServiceProcess {
 struct PreparedService {
     connection: zephyr_service::client::Connection,
     request: zephyr_service::protocol::StartCore,
+    kernels: std::path::PathBuf,
 }
 
 #[cfg(windows)]
 impl PreparedService {
-    fn stage(
-        &mut self,
-        kernels: &Path,
-        text: &str,
-        rollback: Option<std::num::NonZeroU64>,
-    ) -> std::io::Result<()> {
+    fn stage(&mut self, text: &str, rollback: Option<std::num::NonZeroU64>) -> std::io::Result<()> {
         use zephyr_kernel_install::ProviderFile;
         use zephyr_service::{client::ClientError, protocol::Request};
-        let home = kernels.join(self.request.kernel.id()).join("host");
+        let home = self.kernels.join(self.request.kernel.id()).join("host");
         let name = self.request.instance.to_string();
         std::fs::create_dir_all(&home)?;
         crate::core_manager::core::secure_io::write_file_secure_atomic(&home.join(&name), text)
@@ -1193,8 +1189,19 @@ impl Supervisor {
         instance: std::num::NonZeroU64,
         app_data_dir: &Path,
     ) -> std::io::Result<PreparedService> {
+        let request = zephyr_service::protocol::StartCore::managed(instance, identity, config)
+            .map_err(|error| std::io::Error::other(error.as_str()))?;
+        Self::prepare_service(request, config, app_data_dir)
+    }
+
+    #[cfg(windows)]
+    fn prepare_service(
+        request: zephyr_service::protocol::StartCore,
+        config: &[u8],
+        app_data_dir: &Path,
+    ) -> std::io::Result<PreparedService> {
         use zephyr_service::client::{ClientError, Connection};
-        use zephyr_service::protocol::{StartCore, APP_IDENTIFIER};
+        use zephyr_service::protocol::APP_IDENTIFIER;
 
         let Some(roaming) = std::env::var_os("APPDATA") else {
             return Err(std::io::ErrorKind::PermissionDenied.into());
@@ -1202,7 +1209,7 @@ impl Supervisor {
         if app_data_dir != Path::new(&roaming).join(APP_IDENTIFIER) {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
-        if !matches!(identity.kind, KernelKind::Mihomo | KernelKind::SingBox) {
+        if !matches!(request.kernel, KernelKind::Mihomo | KernelKind::SingBox) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "unsupported TUN service kernel",
@@ -1224,13 +1231,12 @@ impl Supervisor {
             other => other,
         };
         service_attempt(connection, |connection| {
-            let request = StartCore::managed(instance, identity, config)
-                .map_err(|error| std::io::Error::other(error.as_str()))?;
             let mut prepared = PreparedService {
                 connection,
                 request,
+                kernels: app_data_dir.join("kernels"),
             };
-            prepared.stage(&app_data_dir.join("kernels"), text, None)?;
+            prepared.stage(text, None)?;
             Ok(prepared)
         })
     }

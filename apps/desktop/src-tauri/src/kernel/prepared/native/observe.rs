@@ -15,6 +15,8 @@ use zephyr_kernel::recovery::{Change, Health};
 
 #[cfg(windows)]
 use super::super::cold::activation::Return;
+#[cfg(windows)]
+use crate::kernel::{providers::recovery::Binding, supervisor::retry::HostedBinding};
 
 struct Fallback {
     standby: Option<Standby>,
@@ -27,6 +29,7 @@ enum Budget {
     Unchecked,
     Direct,
     Reversing(Box<Return>),
+    Bundled(Box<Binding>),
 }
 
 #[cfg(windows)]
@@ -36,7 +39,7 @@ impl Budget {
         window: &StabilityWindow,
         access: Option<&RecoveryAccess>,
         standby: &Standby,
-        prior: &crate::kernel::providers::recovery::Binding,
+        prior: HostedBinding<'_>,
         stopping: &dyn Fn() -> bool,
     ) -> Result<Self, Failure> {
         super::admission::desktop(app).map_err(|_guard| Failure::Frozen)?;
@@ -47,6 +50,13 @@ impl Budget {
         };
         let active = || !stopping() && window.evidence_current();
         let owner = ProcessOwner::rollback(window.change())?;
+        let HostedBinding::Managed(prior) = prior else {
+            standby
+                .project_bundled(binding)
+                .and_then(|plan| plan.rollback_budget(owner))
+                .map_err(|_budget| Failure::Frozen)?;
+            return Ok(Self::Bundled(Box::new(binding.clone())));
+        };
         if binding.activation.is_some() || binding.preference.is_some() {
             let projection =
                 Return::prepare(app, binding, prior, &active).map_err(|_host| Failure::Frozen)?;
@@ -73,6 +83,9 @@ impl Budget {
         match self {
             Self::Unchecked => return Err(Issue::Recovery),
             Self::Direct => standby.confirm(retiring),
+            Self::Bundled(undo) => standby
+                .project_bundled(undo)
+                .and_then(|plan| plan.admit(retiring)),
             Self::Reversing(projection) => {
                 standby.confirm_with(retiring, Some(&|saved| projection.confirm(app, saved)))
             }

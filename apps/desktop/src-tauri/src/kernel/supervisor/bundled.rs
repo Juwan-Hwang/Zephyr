@@ -767,6 +767,8 @@ impl Fallback {
             delivery.require_trial_slot()?;
         }
         let standby = Standby {
+            #[cfg(windows)]
+            host: None,
             pool: self.pool,
             sockets: listeners(&self.text, &self.binding)?,
             dns: effective_dns(&self.text, self.binding.overlay)?,
@@ -792,10 +794,14 @@ fn effective_dns(text: &AcceptedText, overlay: bool) -> io::Result<EffectiveDns>
 pub struct Access {
     pub first: std::sync::Mutex<Option<Fallback>>,
     pub authorize: Arc<Authorize>,
+    #[cfg(windows)]
+    pub(crate) project: Arc<Project>,
     pub reopen: Arc<Reopen>,
 }
 
 type Authorize = dyn Fn(&Binding) -> io::Result<()> + Send + Sync;
+#[cfg(windows)]
+type Project = dyn Fn(&Binding, &ProfileBinding) -> io::Result<()> + Send + Sync;
 type Reopen = dyn Fn(&Store, &[u8; 32], Snapshot) -> io::Result<Standby> + Send + Sync;
 
 impl Access {
@@ -856,6 +862,8 @@ fn without_diagnostic(mut sockets: Sockets, speed: Option<&Speed>) -> io::Result
 }
 
 pub struct Standby {
+    #[cfg(windows)]
+    pub(super) host: Option<super::privileged::Hosted>,
     pool: Option<zephyr_kernel_install::BundledPool>,
     sockets: Sockets,
     dns: EffectiveDns,
@@ -952,6 +960,8 @@ impl RecoveryIntent<'_> {
             .checked_pool(self.root, &check.launch().paths().home)
             .map_err(io::Error::other)?;
         let standby = Standby {
+            #[cfg(windows)]
+            host: None,
             pool,
             sockets: listeners(&text, &binding)?,
             dns,
@@ -991,6 +1001,35 @@ impl Restored {
 }
 
 impl Standby {
+    #[cfg(windows)]
+    pub(crate) fn reserve_host(&mut self, root: &Path, instance: u64) -> io::Result<()> {
+        if self.host.is_some() {
+            return Err(stale());
+        }
+        if self.binding.elevated {
+            if self.pool.is_some() || self.binding.activation.is_some() {
+                return Err(stale());
+            }
+            self.confirm()?;
+            self.host = Some(super::privileged::Hosted::rollback(
+                &self.delivery,
+                root,
+                instance,
+            )?);
+            self.confirm()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn rollback_budget(&self, owner: ProcessOwner) -> io::Result<()> {
+        self.confirm()?;
+        self.host
+            .as_ref()
+            .ok_or_else(stale)?
+            .bundled_budget(&self.delivery, owner.run.instance)
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn stage_interrupted_trial(&mut self) -> io::Result<()> {
         self.delivery.after_retirement()?;
@@ -1006,6 +1045,16 @@ impl Standby {
 
     pub(crate) fn admit(&self, retiring: Option<super::OwnedPid>) -> io::Result<()> {
         // A validated device image alone is not an authorization to start it.
+        #[cfg(windows)]
+        if let Some(host) = &self.host {
+            if !self.binding.elevated {
+                return Err(stale());
+            }
+            host.confirm(None)?;
+        } else if self.binding.elevated {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        #[cfg(not(windows))]
         if self.binding.elevated {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -1118,10 +1167,24 @@ impl Standby {
         )
         .await
         .ok_or_else(stale)?;
-        let confirmed = verified
-            .observe(expected.mode, deadline)
-            .await
-            .ok_or_else(stale)?;
+        let confirmed = loop {
+            if let Some(observed) = verified.observe(expected.mode, deadline).await {
+                break observed;
+            }
+            // The PATCH is never repeated. The device and both route tables
+            // can take longer to converge than the authenticated readback.
+            if !expected.elevated
+                || !current()
+                || !capture.peer.current()
+                || Instant::now() >= deadline
+            {
+                return Err(stale());
+            }
+            tokio::time::sleep_until(
+                deadline.min(Instant::now() + std::time::Duration::from_millis(50)),
+            )
+            .await;
+        };
         if !current()
             || topology(&confirmed.choices)? != target_topology
             || confirmed.choices.selections() != target_selections
@@ -1148,7 +1211,9 @@ impl Standby {
         }
         self.delivery.after_retirement()?;
         self.admit(None)?;
-        let lease = store.bundled_input()?;
+        let lease = (!self.binding.elevated)
+            .then(|| store.bundled_input())
+            .transpose()?;
         // The lease excludes supervised launches, not an orphan started
         // outside the journal. Check before publication and again on launch.
         require_vacant(self.delivery.paths())?;
@@ -1159,22 +1224,39 @@ impl Standby {
         }
         let launch = self.delivery.installed()?;
         require_vacant(launch.paths())?;
-        let closed = self.delivery.controller_only(active)?;
-        let filename = closed.command().args.last().ok_or_else(stale)?.clone();
-        let mut command = crate::kernel::launch::command(closed.command());
-        closed.attach(&mut command, lease)?;
         if !active() || !network::awake_at(self.network) {
             return Err(stale());
         }
-        closed.confirm()?;
-        let reservation = super::UnsentPool(
-            self.pool
-                .as_ref()
-                .map(zephyr_kernel_install::BundledPool::reserve)
-                .transpose()?,
-        );
-        let child = Supervisor::launch(command, None, reservation)?;
-        super::lock(&child.0).recovery_file = Some(filename);
+        let (child, closed) = if let Some(lease) = lease {
+            let closed = self.delivery.controller_only(active)?;
+            let filename = closed.command().args.last().ok_or_else(stale)?.clone();
+            let mut command = crate::kernel::launch::command(closed.command());
+            closed.attach(&mut command, lease)?;
+            closed.confirm()?;
+            let reservation = super::UnsentPool(
+                self.pool
+                    .as_ref()
+                    .map(zephyr_kernel_install::BundledPool::reserve)
+                    .transpose()?,
+            );
+            if !active() || !network::awake_at(self.network) {
+                return Err(stale());
+            }
+            let child = Supervisor::launch(command, None, reservation)?;
+            super::lock(&child.0).recovery_file = Some(filename);
+            (child, Some(closed))
+        } else {
+            #[cfg(not(windows))]
+            return Err(stale());
+            #[cfg(windows)]
+            {
+                let host = self.host.take().ok_or_else(stale)?;
+                (
+                    host.start_rollback(&self.delivery, owner.run.instance)?,
+                    None,
+                )
+            }
+        };
         let started_at = std::time::Instant::now();
         supervisor.track(&child);
         supervisor.register(&child, owner, Kernel::default(), None);
@@ -1193,19 +1275,27 @@ impl Standby {
         };
         let verified = Verified {
             #[cfg(windows)]
-            hosted: None,
+            hosted: hosted::Evidence::capture(&capture, launch)?,
             capture: Arc::new(capture),
             launch: Arc::clone(launch),
         };
-        if !verified.matches() {
+        if verified.device().is_some() != self.binding.elevated || !verified.matches() {
             return Err(stale());
         }
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        let permitted = || closed.confirm().is_ok() && matches!(store.stop_requested(), Ok(false));
+        let permitted = || {
+            closed.as_ref().is_none_or(|file| file.confirm().is_ok())
+                && matches!(store.stop_requested(), Ok(false))
+        };
         let observation = runtime.block_on(self.replay(&verified, &permitted, deadline))?;
         self.confirm()?;
         let owner_pid = child.identity().ok_or_else(stale)?;
-        if !super::owns_listeners(owner_pid, &self.sockets) || !verified.matches() || !active() {
+        // Hosted samples already used the transferred process handle for all
+        // listeners. Do not try to reopen a privileged process by PID.
+        if (!self.binding.elevated && !super::owns_listeners(owner_pid, &self.sockets))
+            || !verified.matches()
+            || !active()
+        {
             return Err(stale());
         }
         runtime.spawn(super::monitor(Arc::downgrade(&child.0)));
@@ -1681,6 +1771,8 @@ pub(crate) mod tests {
         let dir = root.to_owned();
         let access = Access {
             first: std::sync::Mutex::new(Some(first)),
+            #[cfg(windows)]
+            project: Arc::new(|_, _| Err(stale())),
             authorize: Arc::new(move |b| {
                 (b.snapshot == snapshot && b.host == [1; 32])
                     .then_some(())

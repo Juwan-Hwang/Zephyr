@@ -11,12 +11,24 @@ use std::{
     sync::{Arc, Mutex},
 };
 use zephyr_kernel::{managed::AuditedConfig, KernelKind};
-use zephyr_kernel_install::CheckedConfig;
+use zephyr_kernel_install::{recovery::BundledDelivery, CheckedConfig};
 use zephyr_service::protocol::StartCore;
 
 pub(crate) struct Hosted {
     pipe: Mutex<PreparedService>,
     ticket: NonZeroU64,
+}
+
+fn rollback_input(delivery: &BundledDelivery, instance: u64) -> io::Result<(StartCore, &[u8])> {
+    let (check, closed) = delivery.hosted_input()?;
+    let request = StartCore::bundled_rollback(
+        NonZeroU64::new(instance).ok_or(io::ErrorKind::InvalidInput)?,
+        check.launch().identity(),
+        check.delivered(),
+        closed,
+    )
+    .map_err(|_request| io::ErrorKind::InvalidData)?;
+    Ok((request, check.delivered()))
 }
 
 impl Hosted {
@@ -44,7 +56,49 @@ impl Hosted {
             .pipe
             .into_inner()
             .map_err(|_lock| io::ErrorKind::Interrupted)?;
-        if prepared.request.kernel != KernelKind::Mihomo || prepared.request.instance != instance {
+        if prepared.request.kernel != KernelKind::Mihomo
+            || prepared.request.instance != instance
+            || prepared.request.startup != zephyr_service::protocol::Startup::Delivered
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        prepared.start()
+    }
+
+    pub(super) fn rollback(
+        delivery: &BundledDelivery,
+        root: &std::path::Path,
+        instance: u64,
+    ) -> io::Result<Self> {
+        // The fallback owner already holds the journal writer. Never take a
+        // second writer or lease while the predecessor is still serving.
+        let app = root.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        if root != app.join("kernels") {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let (request, original) = rollback_input(delivery, instance)?;
+        Self::reserve(Supervisor::prepare_service(request, original, app)?)
+    }
+
+    pub(super) fn bundled_budget(
+        &self,
+        delivery: &BundledDelivery,
+        instance: u64,
+    ) -> io::Result<()> {
+        let (expected, original) = rollback_input(delivery, instance)?;
+        self.budget(&expected, original)
+    }
+
+    pub(super) fn start_rollback(
+        self,
+        delivery: &BundledDelivery,
+        instance: u64,
+    ) -> io::Result<ManagedChild> {
+        let prepared = self
+            .pipe
+            .into_inner()
+            .map_err(|_lock| io::ErrorKind::Interrupted)?;
+        if prepared.request != rollback_input(delivery, instance)?.0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         prepared.start()
@@ -96,20 +150,23 @@ impl Hosted {
         let instance = NonZeroU64::new(instance).ok_or(io::ErrorKind::InvalidInput)?;
         let expected = StartCore::managed(instance, checked.identity(), config.bytes())
             .map_err(|_request| io::ErrorKind::InvalidData)?;
+        if !checked.checked_managed(config) || hosted_tun(config).is_none() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.budget(&expected, config.bytes())
+    }
+
+    fn budget(&self, expected: &StartCore, original: &[u8]) -> io::Result<()> {
         let mut pipe = self
             .pipe
             .lock()
             .map_err(|_lock| io::ErrorKind::Interrupted)?;
-        if pipe.request != expected
-            || !checked.checked_managed(config)
-            || hosted_tun(config).is_none()
-        {
+        if &pipe.request != expected {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        super::service_rollback_budget(&expected, self.ticket, pipe.confirmation(None), || {
-            let text =
-                std::str::from_utf8(config.bytes()).map_err(|_utf8| io::ErrorKind::InvalidData)?;
-            pipe.stage(checked.installation_root(), text, Some(self.ticket))
+        super::service_rollback_budget(expected, self.ticket, pipe.confirmation(None), || {
+            let text = std::str::from_utf8(original).map_err(|_utf8| io::ErrorKind::InvalidData)?;
+            pipe.stage(text, Some(self.ticket))
         })
     }
 

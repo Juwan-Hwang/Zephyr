@@ -228,8 +228,17 @@ impl Undo {
                     .map_err(|_check| Issue::Recovery)?;
                 return Ok(Destination::Managed(standby, Box::new(projection)));
             }
-            let standby = cold::ReturnToBundled::prepare(app, store, key, old, &active, binding)
-                .map_err(|_check| Issue::Recovery)?;
+            let standby = cold::ReturnToBundled::prepare(
+                app,
+                store,
+                key,
+                old,
+                &active,
+                binding,
+                #[cfg(windows)]
+                instance,
+            )
+            .map_err(|_check| Issue::Recovery)?;
             return Ok(Destination::Reversing(Box::new(standby)));
         }
         check

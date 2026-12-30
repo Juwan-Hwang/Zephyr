@@ -740,6 +740,12 @@ impl FallbackCheck<'_> {
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             RecoveryAccess::Bundled(access) => {
                 let standby = access.bind(store, self.key, old)?;
+                #[cfg(windows)]
+                let standby = {
+                    let mut staged = standby;
+                    staged.reserve_host(self.root, instance)?;
+                    staged
+                };
                 StandbyDelivery::Bundled(Box::new(standby), std::sync::Arc::clone(access))
             }
             RecoveryAccess::Native(expected) => {
@@ -783,12 +789,19 @@ impl FallbackCheck<'_> {
     }
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) enum HostedBinding<'a> {
+    Managed(&'a Binding),
+    Bundled,
+}
+
 impl Standby {
     #[cfg(windows)]
     pub(crate) fn hosted_binding(
         &self,
         expected: Option<Snapshot>,
-    ) -> Result<Option<&Binding>, Failure> {
+    ) -> Result<Option<HostedBinding<'_>>, Failure> {
         if expected != Some(self.snapshot) {
             return Err(Failure::Stale);
         }
@@ -797,10 +810,33 @@ impl Standby {
                 if plan.binding.elevated != plan.files.host.is_some() {
                     return Err(Failure::Frozen);
                 }
-                Ok(plan.binding.elevated.then_some(&plan.binding))
+                Ok(plan
+                    .binding
+                    .elevated
+                    .then_some(HostedBinding::Managed(&plan.binding)))
             }
-            StandbyDelivery::Native(_) | StandbyDelivery::Bundled(..) => Ok(None),
+            StandbyDelivery::Bundled(plan, _) => {
+                if plan.binding.snapshot != self.snapshot
+                    || plan.binding.elevated != plan.host.is_some()
+                {
+                    return Err(Failure::Frozen);
+                }
+                Ok(plan.binding.elevated.then_some(HostedBinding::Bundled))
+            }
+            StandbyDelivery::Native(_) => Ok(None),
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn project_bundled(
+        &self,
+        undo: &Binding,
+    ) -> std::io::Result<&super::bundled::Standby> {
+        let StandbyDelivery::Bundled(plan, access) = &self.delivery else {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        };
+        (access.project)(&plan.binding, undo)?;
+        Ok(plan)
     }
 
     #[cfg(windows)]
@@ -828,7 +864,8 @@ impl Standby {
     pub(super) fn host(&self) -> Option<&super::privileged::Hosted> {
         match &self.delivery {
             StandbyDelivery::Managed(plan, _) => plan.files.host.as_ref(),
-            StandbyDelivery::Native(_) | StandbyDelivery::Bundled(..) => None,
+            StandbyDelivery::Bundled(plan, _) => plan.host.as_ref(),
+            StandbyDelivery::Native(_) => None,
         }
     }
 
@@ -908,7 +945,7 @@ impl Standby {
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Some(StandbyDelivery::Bundled(plan, access)) => {
                 let allowed = |binding: &super::bundled::Binding| {
-                    check(false)?;
+                    check(binding.elevated)?;
                     (access.authorize)(binding)
                 };
                 let mut host = slot.transfer::<super::bundled::Restored>(&allowed);

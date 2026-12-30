@@ -639,9 +639,19 @@ impl OrdinaryHost {
 
     fn policy(self, app: &AppHandle, first: Option<bundled::Fallback>) -> Arc<bundled::Access> {
         let handle = app.clone();
+        #[cfg(windows)]
+        let host = Arc::new(self);
+        #[cfg(not(windows))]
+        let host = self;
         Arc::new(bundled::Access {
             first: std::sync::Mutex::new(first),
-            authorize: Arc::new(move |binding| self.confirm(binding)),
+            #[cfg(windows)]
+            project: {
+                // Keep the original file identity across the stability window.
+                let prior = Arc::clone(&host);
+                Arc::new(move |binding, undo| prior.confirm_for(binding, Some(undo)))
+            },
+            authorize: Arc::new(move |binding| host.confirm(binding)),
             reopen: Arc::new(move |store, key, snapshot| {
                 let active = || matches!(store.stop_requested(), Ok(false));
                 let (standby, _) = reopen(&handle, store, key, snapshot, &active)?;
@@ -703,8 +713,15 @@ impl ReturnToBundled {
         snapshot: Snapshot,
         active: &dyn Fn() -> bool,
         undo: &Binding,
+        #[cfg(windows)] instance: u64,
     ) -> io::Result<Self> {
         let (standby, host) = reopen_for(app, store, key, snapshot, active, Some(undo))?;
+        #[cfg(windows)]
+        let standby = {
+            let mut staged = standby;
+            staged.reserve_host(&host.paths.app_data_dir.join("kernels"), instance)?;
+            staged
+        };
         Ok(Self {
             standby: Box::new(standby),
             host,

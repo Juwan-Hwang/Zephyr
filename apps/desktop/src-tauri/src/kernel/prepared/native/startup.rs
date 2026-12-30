@@ -1,8 +1,7 @@
 //! Reconcile the previous session before admitting ordinary startup work.
 //! The GUI thread never waits for a process, self-check or retry deadline.
 use super::{
-    crypto, eligible, install, user_stopped_since, AppHandle, Failure, Journal, Lifecycle, Resume,
-    Store,
+    crypto, install, user_stopped_since, AppHandle, Failure, Journal, Lifecycle, Resume, Store,
 };
 use crate::{
     core_manager::core::core_process::user_stop_count, kernel::supervisor::retry::RetryRequest,
@@ -519,12 +518,22 @@ fn recover_ordinary(
         }
         Err(_) => return Err(Failure::Frozen),
     };
+    #[cfg(windows)]
+    let standby = {
+        let mut staged = standby;
+        let root = install::root(app).map_err(|_paths| Failure::Frozen)?;
+        staged
+            .reserve_host(&root, owner.run.instance)
+            .map_err(|_host| Failure::Frozen)?;
+        staged
+    };
     let lifecycle = tokio::runtime::Handle::current()
         .block_on(Lifecycle::acquire(app))
         .map_err(|_lock| Failure::Frozen)?;
     let slot = app.state::<super::CoreState>();
     let allowed = |binding: &Binding| {
-        eligible(app).map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
+        super::admission::eligible(app, binding.elevated)
+            .map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
         (access.authorize)(binding)
     };
     let mut host = SessionOwner::<Restored>::capture_for(&slot.0, 0, stopping, &allowed, None)
