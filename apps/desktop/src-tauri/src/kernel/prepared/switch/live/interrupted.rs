@@ -356,6 +356,13 @@ async fn exercise(host: &AppHandle, boundary: Boundary, bundled: bool) -> TestRe
             assert!(startup.is_err());
             assert_eq!(journal.active().unwrap().stage, Stage::Publishing);
             assert_eq!(draft, b"other draft");
+            core_process::stop_core(host.clone()).await?;
+            assert_eq!(fs::read(paths.core_dir.join("run_config.yaml"))?, draft);
+            core_process::kill_cores_on_exit(host);
+            let (_, reopened) = Store::startup(&home)?.ok_or("missing journal")?;
+            assert_eq!(reopened.resume(), zephyr_kernel::recovery::Resume::Stopped);
+            assert_eq!(reopened.active().unwrap().stage, Stage::Publishing);
+            assert_eq!(fs::read(paths.core_dir.join("run_config.yaml"))?, draft);
         }
         return Ok(());
     }

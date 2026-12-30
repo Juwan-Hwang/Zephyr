@@ -4753,14 +4753,27 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
     };
     #[cfg(windows)]
     let stop;
-    let extension = {
+    let (extension, delivery) = {
         let lock = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
         #[cfg(windows)]
         {
             stop = BundledStop::capture(&lock);
         }
-        lock.extension_session()
-            .map(super::session::ExtensionSession::stop_request)
+        let extension = lock
+            .extension_session()
+            .map(super::session::ExtensionSession::stop_request);
+        let delivery = lock
+            .applied()
+            .filter(|config| {
+                extension.is_none()
+                    && lock.started_at().is_some()
+                    && !lock.runtime_reload_unconfirmed()
+                    && startup::is_ordinary(app)
+                    && config.run.instance == lock.instance_revision()
+            })
+            .map(|config| (config.run.instance, std::sync::Arc::clone(&config.text)));
+        drop(lock);
+        (extension, delivery)
     };
     if let Some(request) = extension {
         let root = resolve_app_paths(app)?.app_data_dir.join("kernels");
@@ -4829,7 +4842,7 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
         let mut core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
         stopped.finish(&mut core)?;
         drop(core);
-        cleanup_run_config(app);
+        cleanup_run_config(app, state, delivery);
     }
     #[cfg(not(windows))]
     let child = {
@@ -4861,7 +4874,7 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
             let _cleanup = RUN_CONFIG_CLEANUP_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cleanup_run_config(app);
+            cleanup_run_config(app, state, delivery);
         }
         // The state the tray's TUN item displays changes with the stop:
         // while the core ran it answered the live state, now it answers
@@ -4897,18 +4910,42 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
 pub(crate) static RUN_CONFIG_CLEANUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Caller owns `RUN_CONFIG_CLEANUP_LOCK`, but not the foreground mutex.
-fn cleanup_run_config(app: &AppHandle) {
-    if let Ok(paths) = resolve_app_paths(app) {
-        let run_config_path = paths.core_dir.join("run_config.yaml");
-        if run_config_path.exists() {
-            if let Err(e) = fs::remove_file(&run_config_path) {
-                emit_warn!(
-                    Core,
-                    CORE_STOP_FAILED,
-                    "Failed to remove run_config.yaml: {e}"
-                );
-            }
-        }
+fn cleanup_run_config(
+    app: &AppHandle,
+    state: &CoreState,
+    delivery: Option<(u64, std::sync::Arc<crate::kernel::state::AcceptedText>)>,
+) {
+    use sha2::{Digest as _, Sha256};
+    let Some((instance, text)) = delivery else {
+        return;
+    };
+    let Ok(paths) = resolve_app_paths(app) else {
+        return;
+    };
+    let retired = || {
+        state.0.lock().is_ok_and(|slot| {
+            instance.checked_add(1) == Some(slot.instance_revision())
+                && slot.run_ref().is_none()
+                && slot.process().is_none()
+                && slot.started_at().is_none()
+                && startup::is_ordinary(app)
+        })
+    };
+    // The stop marker is a veto, never evidence of ownership of this name.
+    let Ok(file) = zephyr_kernel_install::ProviderFile::verify(
+        &paths.core_dir,
+        "run_config.yaml",
+        Sha256::digest(text.delivered().as_bytes()).into(),
+        &retired,
+    ) else {
+        return;
+    };
+    if retired() && file.retire_private(&paths.core_dir).is_err() {
+        emit_warn!(
+            Core,
+            CORE_STOP_FAILED,
+            "Could not retire the verified run configuration"
+        );
     }
 }
 

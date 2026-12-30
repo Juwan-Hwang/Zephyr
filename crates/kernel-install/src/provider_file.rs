@@ -390,7 +390,7 @@ impl ProviderFile {
     /// The caller holds the configuration writer and has proved retirement.
     /// Move first, then check the displaced object before unlinking anything.
     #[cfg(unix)]
-    pub(crate) fn retire_private(&self, home: &Path) -> io::Result<()> {
+    pub fn retire_private(&self, home: &Path) -> io::Result<()> {
         use rustix::fs::{renameat_with, RenameFlags};
         use std::os::unix::fs::MetadataExt as _;
 
