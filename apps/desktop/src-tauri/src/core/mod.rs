@@ -100,6 +100,7 @@ pub struct ConfigInfo {
     pub kernel: Option<zephyr_kernel::KernelKind>,
     pub(crate) effective_kernel: Option<zephyr_kernel::KernelSelection>,
     pub(crate) kernel_source: config_manager::KernelSource,
+    pub(crate) kernel_evidence: Option<crate::kernel::prepared::catalog::Report>,
     pub fetch_as: FetchAs,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) graft: Option<subscription::answers::Report>,

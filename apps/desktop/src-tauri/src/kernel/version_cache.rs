@@ -16,14 +16,14 @@ static WRITER: Mutex<()> = Mutex::new(());
 const LIMIT: u64 = 64 * 1024;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
-struct Stamp {
+pub(super) struct Stamp {
     path: PathBuf,
     size: u64,
     modified: SystemTime,
 }
 
 impl Stamp {
-    fn read(executable: &Path) -> Option<Self> {
+    pub(super) fn read(executable: &Path) -> Option<Self> {
         let meta = executable.symlink_metadata().ok()?;
         if !meta.is_file() {
             return None;

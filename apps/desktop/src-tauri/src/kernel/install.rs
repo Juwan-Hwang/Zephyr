@@ -106,6 +106,16 @@ struct Request {
 pub(crate) struct Installations(Arc<Mutex<State>>);
 
 impl Installations {
+    pub(super) fn cached_features(&self, kind: KernelKind) -> Option<BuildFeatures> {
+        let state = self.0.lock().ok()?;
+        match state.jobs.progress(kind) {
+            Some(Progress::Installed(evidence)) if !state.removing.contains(&kind) => {
+                Some(evidence.features().clone())
+            }
+            _ => None,
+        }
+    }
+
     /// Native menus must not block on disk verification, downloads or startup.
     /// This hint never authorizes a launch; preflight rechecks the actual build.
     pub(crate) fn known_installed(&self, kind: KernelKind) -> bool {

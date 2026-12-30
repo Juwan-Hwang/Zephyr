@@ -3640,6 +3640,7 @@ pub fn run() {
             start_core,
             stop_core,
             list_configs,
+            core_manager::core::config_manager::analyze_profile_kernels,
             update_config_url,
             update_subscription_interval,
             update_subscription_ua,

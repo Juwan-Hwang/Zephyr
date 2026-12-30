@@ -1,6 +1,7 @@
 //! Backend-owned preflight. Neither a selected file nor a successful check
 //! commits an intent, writes a profile or changes a running session.
 pub mod admission;
+pub(crate) mod catalog;
 pub(crate) mod check;
 #[cfg(target_os = "linux")]
 mod cold;
@@ -169,6 +170,7 @@ pub enum Delivery {
 
 #[derive(Default)]
 pub(crate) struct Previews {
+    pub(crate) catalog: catalog::Cache,
     history: diagnostics::History,
     plans: Arc<Plans<PreparedChange, NativeDraft>>,
     picker: Arc<tokio::sync::Mutex<()>>,

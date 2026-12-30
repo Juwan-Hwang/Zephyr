@@ -1,4 +1,5 @@
 use crate::core_manager::CoreState;
+use crate::kernel::prepared::{catalog, Previews};
 use crate::{persist_settings, SettingsState};
 use std::fs::{self, File};
 use tauri::{AppHandle, Manager as _};
@@ -52,13 +53,107 @@ fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
 
     // Clean up stale metadata entries
     cleanup_metadata_cache(&paths);
-    let default = app
+    let settings = app
         .state::<SettingsState>()
         .0
         .lock()
         .map_err(|_lock| "KERNEL_PREFERENCE_BUSY")?
-        .kernel;
-    Ok(list_profiles(&paths, default))
+        .clone();
+    let mut rows = list_profiles(&paths, settings.kernel);
+    let Some(previews) = app.try_state::<Previews>() else {
+        return Ok(rows);
+    };
+    if !previews.catalog.empty() {
+        if let Some(snapshot) = catalog::Snapshot::capture(app, &settings) {
+            for row in &mut rows {
+                if !row.metadata_unavailable {
+                    row.kernel_evidence = snapshot.report(
+                        &previews.catalog,
+                        &paths.profiles_dir,
+                        &row.name,
+                        row.kernel,
+                        &settings,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct Analysis {
+    name: String,
+    effective_kernel: KernelSelection,
+    kernel: Option<zephyr_kernel::KernelKind>,
+    kernel_evidence: catalog::Report,
+}
+
+#[tauri::command]
+pub(crate) async fn analyze_profile_kernels(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    names: Vec<String>,
+) -> Result<Vec<Analysis>, &'static str> {
+    let url = window.url().map_err(|_error| "unavailable")?;
+    if !crate::kernel::commands::main_document(window.label(), &url)
+        || names.is_empty()
+        || names.len() > 12
+    {
+        return Err("denied");
+    }
+    tokio::task::spawn_blocking(move || analyze_batch(&app, names))
+        .await
+        .map_err(|_worker| "unavailable")?
+}
+
+fn analyze_batch(app: &AppHandle, names: Vec<String>) -> Result<Vec<Analysis>, &'static str> {
+    let previews = app.state::<Previews>();
+    let _worker = previews.catalog.worker.try_lock().map_err(|_busy| "busy")?;
+    let paths = ensure_app_storage(app).map_err(|_storage| "unavailable")?;
+    let settings = app
+        .state::<SettingsState>()
+        .0
+        .lock()
+        .map_err(|_lock| "busy")?
+        .clone();
+    let Some(snapshot) = catalog::Snapshot::capture(app, &settings) else {
+        return Ok(Vec::new());
+    };
+    let metadata = {
+        let _metadata = lock_metadata();
+        super::crypto::ListingMetadata::read(&paths).ok_or("unavailable")?
+    };
+    let mut output = Vec::new();
+    for name in names {
+        if !sanitize_config_file_name(name.clone()).is_ok_and(|clean| clean == name)
+            || is_reserved_config_name(&name)
+            || actual_entry_name(&paths.profiles_dir, &name) != name
+        {
+            continue;
+        }
+        let Some(record) = metadata.lookup(&paths.profiles_dir, &name) else {
+            continue;
+        };
+        let kernel = record.and_then(|item| item.kernel);
+        if let Some(kernel_evidence) = snapshot.report(
+            &previews.catalog,
+            &paths.profiles_dir,
+            &name,
+            kernel,
+            &settings,
+            true,
+        ) {
+            output.push(Analysis {
+                name,
+                kernel,
+                effective_kernel: settings.kernel.for_profile(kernel),
+                kernel_evidence,
+            });
+        }
+    }
+    Ok(output)
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -112,6 +207,7 @@ fn list_profiles(paths: &super::AppPaths, default: KernelSelection) -> Vec<Confi
             allow_private_network: meta.is_some_and(|item| item.allow_private_network),
             kernel,
             effective_kernel: record.map(|_| default.for_profile(kernel)),
+            kernel_evidence: None,
             kernel_source: match record {
                 None => KernelSource::Unknown,
                 Some(_) if kernel.is_some() => KernelSource::Override,
@@ -1711,6 +1807,7 @@ mod tests {
         let default = KernelSelection::MIHOMO.for_profile(Some(zephyr_kernel::KernelKind::SingBox));
         let rows = list_profiles(&paths, default);
         assert_eq!(rows.len(), 100);
+        assert!(rows.iter().all(|row| row.kernel_evidence.is_none()));
         assert_eq!(rows[0].effective_kernel, Some(KernelSelection::MIHOMO));
         assert_eq!(rows[0].kernel_source, KernelSource::Override);
         assert_eq!(rows[1].kernel_source, KernelSource::Override);
