@@ -12,6 +12,7 @@ use super::crypto::{
 use super::secure_io::write_file_secure;
 use super::ConfigInfo;
 use zephyr_core::config::sanitizer::{sanitize_config_file_name, validate_path_within_dir};
+use zephyr_kernel::KernelSelection;
 
 /// Common validation for config update commands.
 /// Returns sanitized name and app paths if valid.
@@ -51,10 +52,24 @@ fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
 
     // Clean up stale metadata entries
     cleanup_metadata_cache(&paths);
-    Ok(list_profiles(&paths))
+    let default = app
+        .state::<SettingsState>()
+        .0
+        .lock()
+        .map_err(|_lock| "KERNEL_PREFERENCE_BUSY")?
+        .kernel;
+    Ok(list_profiles(&paths, default))
 }
 
-fn list_profiles(paths: &super::AppPaths) -> Vec<ConfigInfo> {
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum KernelSource {
+    Default,
+    Override,
+    Unknown,
+}
+
+fn list_profiles(paths: &super::AppPaths, default: KernelSelection) -> Vec<ConfigInfo> {
     let mut configs = Vec::new();
     let metadata = {
         let _metadata = lock_metadata();
@@ -85,6 +100,7 @@ fn list_profiles(paths: &super::AppPaths) -> Vec<ConfigInfo> {
             None => (None, None),
         };
         let url_display = url.as_ref().map(|u| mask_url(u));
+        let kernel = meta.and_then(|item| item.kernel);
         configs.push(ConfigInfo {
             name: name.to_owned(),
             url,
@@ -94,7 +110,13 @@ fn list_profiles(paths: &super::AppPaths) -> Vec<ConfigInfo> {
             auto_update_interval: meta.and_then(|item| item.auto_update_interval),
             user_agent: meta.and_then(|item| item.user_agent.clone()),
             allow_private_network: meta.is_some_and(|item| item.allow_private_network),
-            kernel: meta.and_then(|item| item.kernel),
+            kernel,
+            effective_kernel: record.map(|_| default.for_profile(kernel)),
+            kernel_source: match record {
+                None => KernelSource::Unknown,
+                Some(_) if kernel.is_some() => KernelSource::Override,
+                Some(_) => KernelSource::Default,
+            },
             fetch_as: meta.map_or_else(super::FetchAs::default, |item| item.fetch_as),
             graft: meta.and_then(|item| item.graft),
             metadata_unavailable: record.is_none(),
@@ -1636,7 +1658,7 @@ mod tests {
         .to_string();
         for text in [mixed.as_str(), "broken"] {
             fs::write(&path, text).unwrap();
-            let rows = list_profiles(&paths);
+            let rows = list_profiles(&paths, KernelSelection::MIHOMO);
             assert_eq!(
                 rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
                 names
@@ -1645,6 +1667,8 @@ mod tests {
                 panic!("missing profile")
             };
             assert!(a.metadata_unavailable && a.url.is_none());
+            assert_eq!(a.kernel_source, KernelSource::Unknown);
+            assert_eq!(a.effective_kernel, None);
             if text == "broken" {
                 assert!(rows
                     .iter()
@@ -1652,7 +1676,11 @@ mod tests {
             } else {
                 assert!(!b.metadata_unavailable && !c.metadata_unavailable);
                 assert_eq!(b.user_agent.as_deref(), Some("fixture"));
+                assert_eq!(b.kernel_source, KernelSource::Default);
+                assert_eq!(b.effective_kernel, Some(KernelSelection::MIHOMO));
                 assert_eq!(c.kernel, Some(family));
+                assert_eq!(c.kernel_source, KernelSource::Override);
+                assert_eq!(c.effective_kernel.unwrap().kind, family);
                 let row = serde_json::to_value(c).unwrap();
                 assert_eq!(
                     row["graft"],
@@ -1662,6 +1690,36 @@ mod tests {
             assert!(super::super::crypto::load_metadata_strict(&paths).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn profile_kernel_listing_resolves_a_hundred_rows_without_a_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::super::AppPaths {
+            profiles_dir: dir.path().to_owned(),
+            core_dir: dir.path().to_owned(),
+            app_data_dir: dir.path().to_owned(),
+        };
+        for index in 0..100 {
+            fs::write(dir.path().join(format!("{index:02}.yaml")), "rules: []").unwrap();
+        }
+        fs::write(
+            dir.path().join("metadata.json"),
+            r#"{"configs":{"00.yaml":{"kernel":"mihomo"},"01.yaml":{"kernel":"sing-box"}}}"#,
+        )
+        .unwrap();
+        let default = KernelSelection::MIHOMO.for_profile(Some(zephyr_kernel::KernelKind::SingBox));
+        let rows = list_profiles(&paths, default);
+        assert_eq!(rows.len(), 100);
+        assert_eq!(rows[0].effective_kernel, Some(KernelSelection::MIHOMO));
+        assert_eq!(rows[0].kernel_source, KernelSource::Override);
+        assert_eq!(rows[1].kernel_source, KernelSource::Override);
+        assert!(rows[1..]
+            .iter()
+            .all(|row| row.effective_kernel == Some(default)));
+        assert!(rows[2..]
+            .iter()
+            .all(|row| row.kernel_source == KernelSource::Default));
     }
 
     // ── mask_url tests ─────────────────────────────────────────────────────

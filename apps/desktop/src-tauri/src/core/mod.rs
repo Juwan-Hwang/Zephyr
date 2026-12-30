@@ -98,6 +98,8 @@ pub struct ConfigInfo {
     /// Explicit kernel family override for this profile, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kernel: Option<zephyr_kernel::KernelKind>,
+    pub(crate) effective_kernel: Option<zephyr_kernel::KernelSelection>,
+    pub(crate) kernel_source: config_manager::KernelSource,
     pub fetch_as: FetchAs,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) graft: Option<subscription::answers::Report>,
