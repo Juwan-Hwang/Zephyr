@@ -30,7 +30,7 @@ use tauri::Manager as _;
 use zephyr_core::config::sanitizer::sanitize_config_file_name;
 use zephyr_kernel::{control::Mode, recovery::Snapshot, KernelKind};
 use zephyr_kernel_install::recovery::{BundledLaunch, SealedSnapshot, Store};
-use zephyr_kernel_install::{read_provider_file, ProviderFile, VerifiedBuild};
+use zephyr_kernel_install::{read_provider_file, BuildReceipt, ProviderFile, VerifiedBuild};
 
 type Revision = [u8; 32];
 
@@ -202,7 +202,6 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
     if !request.private_urls.is_empty()
         || !request.files.is_empty()
         || request.input.approved_native_revision.is_some()
-        || request.build.is_some()
     {
         return None;
     }
@@ -356,6 +355,14 @@ impl LaunchAccess {
     }
 }
 
+pub(super) fn receipt(
+    home: &Path,
+    expected: &zephyr_kernel::BuildIdentity,
+) -> io::Result<Option<BuildReceipt>> {
+    let key = crypto::kernel_snapshot_key().ok_or_else(denied)?;
+    BuildReceipt::for_identity(home, &key, expected)
+}
+
 fn policy(
     app: &AppHandle,
     binding: &Binding,
@@ -375,6 +382,8 @@ fn policy(
     }
     let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
     let root = paths.app_data_dir.join("kernels");
+    let build = binding.build.clone();
+    let pins = receipt(&root, &build)?;
     let settings = Arc::clone(&app.state::<SettingsState>().0);
     let profile = binding.profile.clone();
     let digest = binding.source_revision;
@@ -383,7 +392,7 @@ fn policy(
         authorize: Arc::new(move |saved| {
             if saved.profile != profile
                 || saved.source_revision != digest
-                || saved.build.kind != target
+                || saved.build != build
                 || saved.host_revision != Some(expected)
                 || saved.preference != preference
                 || saved.activation != activation
@@ -419,7 +428,7 @@ fn policy(
             }
             ProviderFile::confirm_batch(&files, &paths.profiles_dir)
         }),
-        resolve: Arc::new(move |saved| VerifiedBuild::reopen(&root, &saved.build, None)),
+        resolve: Arc::new(move |saved| VerifiedBuild::reopen(&root, &saved.build, pins.as_ref())),
     };
     (access.authorize)(binding)?;
     Ok(access)

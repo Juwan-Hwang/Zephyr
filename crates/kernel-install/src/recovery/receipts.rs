@@ -64,6 +64,30 @@ impl VerifiedBuild {
 }
 
 impl BuildReceipt {
+    /// The snapshot names a build, but cannot supply pins. Only the exact
+    /// manifest identity can be resolved without an authenticated receipt.
+    pub fn for_identity(
+        home: &Path,
+        key: &[u8; 32],
+        expected: &BuildIdentity,
+    ) -> io::Result<Option<Self>> {
+        let pin = pinned_plan(expected.kind).map_err(|_manifest| invalid())?;
+        if pinned_identity(&pin)? == *expected {
+            return Ok(None);
+        }
+        let receipt = Self::restore_update(
+            home,
+            key,
+            expected.kind,
+            &expected.version.raw,
+            &expected.archive_sha256,
+        )?;
+        if pinned_identity(&receipt.0)? != *expected {
+            return Err(invalid());
+        }
+        Ok(Some(receipt))
+    }
+
     /// Restore only an authenticated update for the exact host and archive.
     /// Always use `lookup` or `VerifiedBuild::reopen` before execution.
     pub fn restore_update(
@@ -150,6 +174,13 @@ mod tests {
         assert!(restore(&key, "v1.14.12").is_err());
         assert!(restore(&key, "v1.15.0").is_err());
         let receipt = restore(&key, tag)?;
+        let resolve = |id| BuildReceipt::for_identity(home, &key, id);
+        let pin = pinned_identity(&pinned_plan(kind)?)?;
+        assert!(resolve(&pin)?.is_none());
+        assert_eq!(resolve(&expected)?.as_ref(), Some(&receipt));
+        let mut mismatch = expected.clone();
+        mismatch.executable_sha256 = "0".repeat(64);
+        assert!(resolve(&mismatch).is_err());
         drop(VerifiedBuild::reopen(home, &expected, Some(&receipt))?);
         fs::write(dir.join("libcronet.so"), b"replaced")?;
         assert!(receipt.lookup(home).is_err());
@@ -157,9 +188,10 @@ mod tests {
             .join(DIRECTORY)
             .join(name(kind, &digest.clone().try_into()?));
         let mut bytes = fs::read(&file)?;
-        bytes[0] ^= 1;
+        *bytes.first_mut().ok_or("empty receipt")? ^= 1;
         fs::write(file, bytes)?;
         assert!(restore(&key, tag).is_err());
+        assert!(resolve(&expected).is_err());
         Ok(())
     }
 }

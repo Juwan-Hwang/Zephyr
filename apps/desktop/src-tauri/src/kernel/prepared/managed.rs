@@ -349,8 +349,7 @@ impl Operation {
                 if !matches!(
                     request.intent,
                     Intent::Activate | Intent::Restart | Intent::Check
-                ) || request.build.is_some()
-                    || !request.files.is_empty()
+                ) || !request.files.is_empty()
                     || !request.private_urls.is_empty()
                     || request.input.approved_native_revision.is_some()
                     || request.input.launch != providers::Launch::default()

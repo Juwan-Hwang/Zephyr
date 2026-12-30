@@ -425,7 +425,11 @@ fn prepare(
         home: paths.core_dir,
         files: std::collections::BTreeSet::new(),
         private_urls: std::collections::BTreeSet::new(),
-        build: None,
+        build: match refresh {
+            Some(binding) => cold::receipt(&paths.app_data_dir.join("kernels"), &binding.build)
+                .map_err(|_receipt| Issue::Build)?,
+            None => None,
+        },
     };
     base.require(Base::read(app)?)?;
     confirm(app, &request)?;
