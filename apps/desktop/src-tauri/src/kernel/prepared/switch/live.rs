@@ -443,6 +443,7 @@ fn application(dir: &Path) -> Result<tauri::App, Box<dyn std::error::Error>> {
         ])
         .manage(CoreState(Mutex::new(CoreData::new())))
         .manage(SettingsState(Mutex::new(settings).into()))
+        .manage(crate::tray::TrayState::default())
         .manage(Previews::default())
         .manage(crate::kernel::install::Installations::default())
         .manage(startup::Startup::default())
