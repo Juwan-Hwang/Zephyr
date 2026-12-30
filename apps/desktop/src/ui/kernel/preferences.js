@@ -1,5 +1,5 @@
 // @ts-check
-import { cancelKernelPreflight, currentKernelSession, preflightKernelPreference, preflightKernelSwitch, setDefaultKernel, undoKernelSwitch } from '../../kernel-client.js';
+import { cancelKernelPreflight, currentKernelSession, preflightKernelPreference, preflightKernelSwitch, refreshKernelSession, setDefaultKernel, undoKernelSwitch } from '../../kernel-client.js';
 import { confirmedStopped, validRun } from '../../kernel-client/session.js';
 import { t } from '../../i18n.js';
 import { appStore } from '../state.js';
@@ -15,6 +15,78 @@ function add(select, value, label) {
     item.textContent = label;
     item.dir = 'auto';
     select.append(item);
+}
+
+/** @param {any} ready @param {string} kind */
+async function checkedTarget(ready, kind) {
+    if (ready?.kind !== kind || ready?.managed?.intent !== 'activate') {
+        if (ready?.planId) await cancelKernelPreflight(ready.planId);
+        throw new Error('Unconfirmed target');
+    }
+    return ready;
+}
+
+/** A queued request is not consent to download an extension or restart. Keep
+ * the queue paused until this review is dismissed or the run changes.
+ * @param {string} kind
+ */
+export async function previewRequestedKernel(kind) {
+    const session = currentKernelSession() ?? await refreshKernelSession({ notify: true });
+    const info = session?.info;
+    const family = Array.isArray(info?.families) && info.families.find((/** @type {Family} */ row) => row.kind === kind);
+    const current = () => session === currentKernelSession() && info === appStore.get('kernelInfo');
+    if (!family || !current() || !session?.activeConfig || info.native || info.profileOverrideKnown !== true
+        || info.runtimeUnconfirmed !== false || !validRun(info.run) || info.kind === kind
+        || !Array.isArray(info.handoffTargets) || !info.handoffTargets.includes(kind)) {
+        showNotification(t(confirmedStopped(info) ? 'kernelStopped' : 'kernelExtOperationError'), 'warning');
+        return;
+    }
+    const dialog = document.createElement('dialog');
+    dialog.className = 'm-auto w-96 max-w-full rounded-lg bg-[var(--zephyr-bg-muted)] p-5 text-[var(--text-primary)]';
+    dialog.setAttribute('aria-labelledby', 'kernel-request-title');
+    const title = document.createElement('h2');
+    title.id = 'kernel-request-title';
+    title.className = 'font-semibold mb-2';
+    title.textContent = `${t('kernelSessionOnly')} · ${family.displayName}`;
+    const body = document.createElement('div');
+    const hint = document.createElement('p');
+    hint.className = 'text-sm mb-3';
+    hint.textContent = t('kernelPreviewHint');
+    const cancel = document.createElement('button');
+    const preview = document.createElement('button');
+    cancel.type = preview.type = 'button';
+    cancel.className = 'btn btn-secondary me-2';
+    preview.className = 'btn btn-primary';
+    cancel.textContent = t('kernelExtCancel');
+    preview.textContent = t('ruleLibraryPreview');
+    body.append(hint, cancel, preview);
+    dialog.append(title, body);
+    document.body.append(dialog);
+    try {
+        dialog.showModal();
+        await new Promise(resolve => {
+            /** @type {() => void} */
+            let dismiss;
+            const unwatch = appStore.watchEach('kernelInfo', () => { if (!current()) dismiss(); });
+            const finish = () => { unwatch(); resolve(undefined); };
+            dismiss = finish;
+            cancel.addEventListener('click', finish);
+            dialog.addEventListener('cancel', event => { event.preventDefault(); dismiss(); });
+            preview.addEventListener('click', () => {
+                if (!current()) return finish();
+                dismiss = reviewSwitch(body, current, async signal => {
+                    try {
+                        return await checkedTarget(await preflightKernelSwitch(kind, info.run, signal), kind);
+                    } finally {
+                        Bus.emit(Events.KERNEL_INVENTORY_CHANGED);
+                    }
+                }, finish);
+            }, { once: true });
+        });
+    } finally {
+        dialog.close();
+        dialog.remove();
+    }
 }
 
 /** An edit under an override saves only a default. A one-off switch never
@@ -124,11 +196,7 @@ export function initKernelPreferences() {
                             : kind ? { action: 'set_override', profile: activeConfig, kind }
                                 : { action: 'clear_override', profile: activeConfig }, signal);
                     const ready = action === 'switch' ? prepared : prepared?.ready;
-                    if (ready?.kind !== (kind || info.default?.kind) || ready?.managed?.intent !== 'activate') {
-                        if (ready?.planId) await cancelKernelPreflight(ready.planId);
-                        throw new Error('Unconfirmed target');
-                    }
-                    return ready;
+                    return await checkedTarget(ready, kind || info.default?.kind);
                 } finally {
                     Bus.emit(Events.KERNEL_INVENTORY_CHANGED);
                 }

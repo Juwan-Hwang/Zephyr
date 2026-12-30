@@ -4,6 +4,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const win = { show: vi.fn().mockResolvedValue(undefined), setFocus: vi.fn().mockResolvedValue(undefined) };
 const api = { listen: vi.fn(), invoke: vi.fn(), getCurrentWindow: vi.fn(() => win) };
 const notifications = { showNotification: vi.fn(), showConfirmModal: vi.fn() };
+const previewRequestedKernel = vi.fn();
+vi.mock('./kernel/preferences.js', () => ({ previewRequestedKernel }));
 
 vi.mock('../api.js', () => api);
 vi.mock('./notifications.js', () => notifications);
@@ -44,6 +46,19 @@ describe('initDeepLink', () => {
         expect(typeof unlisten).toBe('function');
         await Promise.resolve();
         expect(notifications.showConfirmModal).not.toHaveBeenCalled();
+    });
+
+    it('passes only a family and keeps later links queued through the review', async () => {
+        let finish;
+        previewRequestedKernel.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+        api.invoke.mockResolvedValueOnce([{ action: 'kernel-switch', kind: 'next', grant: true }])
+            .mockResolvedValueOnce([link]).mockResolvedValue([]);
+        await initDeepLink();
+        await vi.waitFor(() => expect(previewRequestedKernel.mock.calls).toEqual([['next']]));
+        expect(api.invoke).toHaveBeenCalledTimes(1);
+        expect(notifications.showConfirmModal).not.toHaveBeenCalled();
+        finish();
+        await vi.waitFor(() => expect(notifications.showConfirmModal).toHaveBeenCalledTimes(1));
     });
 
     it('shows the window before asking about a held link', async () => {

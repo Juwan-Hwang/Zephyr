@@ -42,6 +42,8 @@ export function initKernelExtensions() {
     const toggle = federation?.querySelector('input');
     const assignments = document.getElementById('kernel-node-assignments');
     let installed = false;
+    /** @type {string | undefined} */
+    let trayInventory;
     let saving = false;
     let busy = false;
     let pending = false;
@@ -98,6 +100,11 @@ export function initKernelExtensions() {
         try {
             const rows = await listKernels();
             if (!Array.isArray(rows) || disposed) return;
+            const available = rows.filter(row => row?.installed === true && !row.inventoryIssue).map(row => row.kind).join(',');
+            if (available !== trayInventory) {
+                trayInventory = available;
+                Bus.emit(Events.KERNEL_INVENTORY_READY);
+            }
             installed = rows.some(row => row?.federationHelper === true && row.installed === true && !row.inventoryIssue);
             root.replaceChildren();
             for (const row of rows) {

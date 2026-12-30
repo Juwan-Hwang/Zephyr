@@ -47,13 +47,8 @@ async fn official_subscription_deferral_survives_primary_restart() -> TestResult
     crash_extension(&state.0, original)?;
     let replacement = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            if let Some(run) = state
-                .0
-                .lock()
-                .unwrap()
-                .run_ref()
-                .filter(|run| run.instance > original.instance)
-            {
+            let current = state.0.lock().unwrap().run_ref();
+            if let Some(run) = current.filter(|run| run.instance > original.instance) {
                 break run;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;

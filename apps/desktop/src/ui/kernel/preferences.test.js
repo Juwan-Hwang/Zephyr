@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { appStore } from '../state.js';
-import { initKernelPreferences } from './preferences.js';
+import { initKernelPreferences, previewRequestedKernel } from './preferences.js';
 
 const client = vi.hoisted(() => ({
     cancelKernelPreflight: vi.fn(), currentKernelSession: vi.fn(), preflightKernelPreference: vi.fn(),
@@ -33,10 +33,57 @@ function mount(override = {}, activeConfig = 'private.yaml') {
     return { scope, family, select, submit: document.querySelector('button') };
 }
 afterEach(() => {
+    vi.restoreAllMocks();
     dispose?.();
     appStore.set('kernelInfo', null);
     document.body.replaceChildren();
     vi.resetAllMocks();
+});
+
+function request() {
+    mount();
+    vi.spyOn(HTMLDialogElement.prototype, 'showModal').mockImplementation(() => {});
+    vi.spyOn(HTMLDialogElement.prototype, 'close').mockImplementation(() => {});
+    return previewRequestedKernel('next');
+}
+
+it('requires separate local consent before downloading and before a temporary switch', async () => {
+    client.preflightKernelSwitch.mockResolvedValue(ready);
+    client.switchKernel.mockResolvedValue({ status: 'observing' });
+    const done = request();
+    const dialog = document.querySelector('dialog');
+    expect(dialog.textContent).toContain('kernelSessionOnly');
+    expect(dialog.textContent).toContain('<i>next');
+    expect(dialog.querySelector('i')).toBeNull();
+    expect(client.preflightKernelSwitch).not.toHaveBeenCalled();
+    dialog.querySelector('.btn-primary').click();
+    await vi.waitFor(() => expect(dialog.textContent).toContain('kernelChoiceCounts'));
+    expect(client.preflightKernelSwitch.mock.calls).toEqual([['next', run, expect.any(AbortSignal)]]);
+    expect(client.switchKernel).not.toHaveBeenCalled();
+    dialog.querySelector('.btn-primary').click();
+    await done;
+    expect(client.switchKernel.mock.calls).toEqual([['local-id']]);
+    expect(client.preflightKernelPreference).not.toHaveBeenCalled();
+    expect(document.querySelector('dialog')).toBeNull();
+});
+
+it('dismisses without preparing and rejects unavailable families', async () => {
+    const done = request();
+    document.querySelector('dialog .btn-secondary').click();
+    await done;
+    await previewRequestedKernel('unknown');
+    expect(document.querySelector('dialog')).toBeNull();
+    expect(client.preflightKernelSwitch).not.toHaveBeenCalled();
+});
+
+it('discards a requested plan on run replacement', async () => {
+    client.preflightKernelSwitch.mockResolvedValue(ready);
+    const done = request();
+    document.querySelector('dialog .btn-primary').click();
+    appStore.set('kernelInfo', null);
+    await done;
+    await vi.waitFor(() => expect(client.cancelKernelPreflight).toHaveBeenCalledWith('local-id'));
+    expect(client.switchKernel).not.toHaveBeenCalled();
 });
 
 it.each([{ runtimeUnconfirmed: true }, { native: true }, { run: null }, { profileOverrideKnown: false }, { handoffTargets: [] }])('does not offer unsupported handoffs for %o', info => {

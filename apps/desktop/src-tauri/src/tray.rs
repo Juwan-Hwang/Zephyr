@@ -17,6 +17,7 @@ use tauri::{
 use crate::core_manager::core::{CoreData, ProxyEndpoint};
 use crate::core_manager::CoreState;
 use crate::sys_proxy;
+use zephyr_kernel::KernelKind;
 
 /// Tray menu state for tracking check states
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -44,6 +45,8 @@ pub struct TrayLabels {
     pub global: String,
     pub direct: String,
     pub copy_env: String,
+    #[serde(default)]
+    pub kernel_switch: String,
 }
 
 impl Default for TrayLabels {
@@ -57,6 +60,7 @@ impl Default for TrayLabels {
             global: "Global".to_owned(),
             direct: "Direct".to_owned(),
             copy_env: "Copy Proxy Env".to_owned(),
+            kernel_switch: "Switch without saving".to_owned(),
         }
     }
 }
@@ -784,6 +788,15 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         "show" => {
             show_or_recreate_window(app);
         }
+        id if id.starts_with("kernel_preview_") => {
+            if let Some(kind) = kernel_preview_kind(id) {
+                show_or_recreate_window(app);
+                crate::deep_link::deliver(
+                    app,
+                    crate::deep_link::DeepLinkPayload::KernelSwitch { kind },
+                );
+            }
+        }
         "quit" => {
             // Signal that this is an explicit exit, so ExitRequested won't block it
             if let Some(flag) = app.try_state::<crate::ExplicitExitFlag>() {
@@ -1023,6 +1036,37 @@ fn toggle_tun(app: &AppHandle) {
     crate::backend_event::emit_to_main(app, "tray-tun-changed", !current);
 }
 
+fn kernel_preview_kind(id: &str) -> Option<KernelKind> {
+    let family = id.strip_prefix("kernel_preview_")?;
+    KernelKind::ALL.into_iter().find(|kind| kind.id() == family)
+}
+
+fn kernel_submenu(app: &AppHandle, scope: &str) -> Option<tauri::menu::Submenu<tauri::Wry>> {
+    let (active, targets) = {
+        let state = app.try_state::<CoreState>()?;
+        let core = state.0.lock().ok()?;
+        crate::kernel::commands::Session::tray_families(&core)?
+    };
+    let installed = app.try_state::<crate::kernel::install::Installations>()?;
+    let mut menu = SubmenuBuilder::new(app, format!("{scope} · {}", active.id()));
+    for kind in std::iter::once(active).chain(
+        targets
+            .into_iter()
+            .filter(|kind| *kind != active && installed.known_installed(*kind)),
+    ) {
+        let item = MenuItem::with_id(
+            app,
+            format!("kernel_preview_{}", kind.id()),
+            kind.id(),
+            kind != active,
+            None::<&str>,
+        )
+        .ok()?;
+        menu = menu.item(&item);
+    }
+    menu.build().ok()
+}
+
 /// Parameters for [`update_tray_full_menu`].
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1037,6 +1081,7 @@ pub struct TrayMenuParams {
     pub subscriptions_text: String,
     pub proxies_text: String,
     pub copy_env_text: String,
+    pub kernel_switch_text: String,
     pub sys_proxy_enabled: bool,
     pub tun_enabled: bool,
     pub configs: Vec<ConfigInfo>,
@@ -1071,6 +1116,7 @@ pub fn update_tray_full_menu(app: AppHandle, params: TrayMenuParams) -> Result<(
         global: params.global_text.clone(),
         direct: params.direct_text.clone(),
         copy_env: params.copy_env_text.clone(),
+        kernel_switch: params.kernel_switch_text.clone(),
     };
     drop(guard);
 
@@ -1144,6 +1190,9 @@ pub fn update_tray_full_menu(app: AppHandle, params: TrayMenuParams) -> Result<(
         .map_err(|e| format!("Failed to create copy env item: {e}"))?;
 
     builder = builder.item(&env_sep).item(&copy_env_i);
+    if let Some(menu) = kernel_submenu(&app, &params.kernel_switch_text) {
+        builder = builder.item(&menu);
+    }
 
     // Build separate Subscriptions and Proxies submenus
     let has_configs = !params.configs.is_empty();
@@ -1370,7 +1419,7 @@ pub(crate) fn rebuild_tray_menu_from_state(app: &AppHandle) {
         Err(_) => return,
     };
 
-    let menu = MenuBuilder::new(app)
+    let mut builder = MenuBuilder::new(app)
         .item(&show_i)
         .item(&sep1)
         .item(&sys_i)
@@ -1380,10 +1429,11 @@ pub(crate) fn rebuild_tray_menu_from_state(app: &AppHandle) {
         .item(&global_i)
         .item(&direct_i)
         .item(&env_sep)
-        .item(&copy_env_i)
-        .item(&sep2)
-        .item(&quit_i)
-        .build();
+        .item(&copy_env_i);
+    if let Some(menu) = kernel_submenu(app, &labels.kernel_switch) {
+        builder = builder.item(&menu);
+    }
+    let menu = builder.item(&sep2).item(&quit_i).build();
 
     if let Ok(m) = menu {
         let _ = tray.set_menu(Some(m));

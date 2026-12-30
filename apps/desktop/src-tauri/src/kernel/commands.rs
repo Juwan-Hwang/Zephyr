@@ -467,6 +467,14 @@ impl Controller {
 }
 
 impl Session {
+    /// Only expose confirmed families to native menu code, never the controller.
+    pub(crate) fn tray_families(core: &CoreData) -> Option<(KernelKind, Vec<KernelKind>)> {
+        let snapshot = Self::snapshot(core, KernelSelection::MIHOMO);
+        let info = snapshot.info;
+        info.run?;
+        Some((info.kind, info.handoff_targets))
+    }
+
     pub(super) fn snapshot(core: &CoreData, default: KernelSelection) -> Self {
         let info = KernelInfo::snapshot(core, default);
         let controller = Controller::read(core, &info);

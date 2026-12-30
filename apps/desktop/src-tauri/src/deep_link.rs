@@ -1,9 +1,16 @@
 use serde::Serialize;
+use zephyr_kernel::KernelKind;
 
 /// Payload sent to the frontend when a deep link is received.
-#[derive(Debug, Clone, Serialize)]
-pub struct DeepLinkPayload {
-    pub action: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum DeepLinkPayload {
+    InstallConfig(SubscriptionLink),
+    KernelSwitch { kind: KernelKind },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SubscriptionLink {
     pub url: String,
     pub name: String,
 }
@@ -42,6 +49,20 @@ fn sanitize_name(raw: &str) -> String {
     }
 }
 
+/// Accept only the canonical family intent, before URL normalization can
+/// hide extra path segments or control characters.
+#[must_use]
+pub fn parse_deep_link(raw: &str) -> Option<DeepLinkPayload> {
+    if let Some(id) = raw.strip_prefix("zephyr://kernel/switch?kind=") {
+        let kind = KernelKind::ALL.into_iter().find(|kind| kind.id() == id)?;
+        return Some(DeepLinkPayload::KernelSwitch { kind });
+    }
+    if !raw.starts_with("clash://") {
+        return None;
+    }
+    parse_subscription(raw).map(DeepLinkPayload::InstallConfig)
+}
+
 /// Parse a `clash://install-config?url=<encoded>&name=<encoded>` deep link.
 ///
 /// Returns `None` if the URL is malformed or the `url` parameter is not
@@ -50,16 +71,13 @@ fn sanitize_name(raw: &str) -> String {
 /// S6: Uses `url::Url::parse()` for protocol validation instead of `starts_with`.
 /// S3: Sanitizes the `name` parameter to prevent path traversal attacks.
 #[must_use]
-pub fn parse_deep_link(raw: &str) -> Option<DeepLinkPayload> {
+fn parse_subscription(raw: &str) -> Option<SubscriptionLink> {
     let parsed = url::Url::parse(raw).ok()?;
 
     // S6: Only accept clash:// scheme (validated via url crate)
-    if parsed.scheme() != "clash" {
+    if parsed.scheme() != "clash" || parsed.host_str()? != "install-config" {
         return None;
     }
-
-    // Action is the host part (e.g. "install-config" in clash://install-config?...)
-    let action = parsed.host_str()?.to_owned();
 
     let params = parsed.query_pairs();
 
@@ -106,8 +124,7 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLinkPayload> {
     // S3: Sanitize name parameter
     let name = sanitize_name(&name_val);
 
-    Some(DeepLinkPayload {
-        action,
+    Some(SubscriptionLink {
         url: safe_url.to_owned(),
         name,
     })
@@ -166,7 +183,7 @@ pub fn take_pending_deep_links() -> Vec<DeepLinkPayload> {
     queue().take()
 }
 
-fn deliver(app: &tauri::AppHandle, payload: DeepLinkPayload) {
+pub(crate) fn deliver(app: &tauri::AppHandle, payload: DeepLinkPayload) {
     queue().push(payload);
     crate::backend_event::emit_to_main(app, "deep-link", ());
 }
@@ -177,11 +194,7 @@ fn deliver(app: &tauri::AppHandle, payload: DeepLinkPayload) {
 pub fn handle_cli_deep_links(app: &tauri::AppHandle) {
     // `args_os`: `args` panics on an argument that is not valid Unicode.
     for arg in std::env::args_os().filter_map(|arg| arg.into_string().ok()) {
-        if arg.starts_with("clash://") {
-            if let Some(payload) = parse_deep_link(&arg) {
-                deliver(app, payload);
-            }
-        }
+        emit_deep_link(app, &arg);
     }
 }
 
@@ -199,11 +212,10 @@ mod tests {
     use super::*;
 
     fn link(name: &str) -> DeepLinkPayload {
-        DeepLinkPayload {
-            action: "install-config".to_owned(),
+        DeepLinkPayload::InstallConfig(SubscriptionLink {
             url: "https://example.com/sub".to_owned(),
             name: name.to_owned(),
-        }
+        })
     }
 
     #[test]
@@ -211,10 +223,8 @@ mod tests {
         let mut q = DeepLinkQueue::default();
         q.push(link("a"));
         q.push(link("b"));
-        let first: Vec<String> = q.take().into_iter().map(|p| p.name).collect();
-        assert_eq!(first, ["a"]);
-        let second: Vec<String> = q.take().into_iter().map(|p| p.name).collect();
-        assert_eq!(second, ["b"]);
+        assert_eq!(q.take(), [link("a")]);
+        assert_eq!(q.take(), [link("b")]);
         assert!(q.take().is_empty());
         q.push(link("c"));
         assert_eq!(q.take().len(), 1);
@@ -227,17 +237,55 @@ mod tests {
             q.push(link(&i.to_string()));
         }
         assert_eq!(q.pending.len(), MAX_PENDING);
-        assert_eq!(q.take().first().map(|p| p.name.as_str()), Some("2"));
+        assert_eq!(q.take(), [link("2")]);
         assert_eq!(q.pending.len(), MAX_PENDING - 1);
+    }
+
+    #[test]
+    fn only_a_family_can_cross_the_switch_link_boundary() {
+        for kind in KernelKind::ALL {
+            let raw = format!("zephyr://kernel/switch?kind={}", kind.id());
+            let request = parse_deep_link(&raw).unwrap();
+            assert_eq!(
+                serde_json::to_value(request).unwrap(),
+                serde_json::json!({
+                    "action": "kernel-switch", "kind": kind.id()
+                })
+            );
+            for extra in [
+                "&kind=xray",
+                "&path=/tmp",
+                "&args=1",
+                "&url=x",
+                "&grant=1",
+                "#a",
+                "\n",
+            ] {
+                assert!(parse_deep_link(&format!("{raw}{extra}")).is_none());
+            }
+        }
+        for raw in [
+            "zephyr://kernel/switch?kind=other",
+            "zephyr://kernel/switch?kind=",
+            "zephyr://a@kernel/switch?kind=xray",
+            "zephyr://kernel/a/../switch?kind=xray",
+            "clash://kernel-switch?url=https://example.com&kind=xray",
+        ] {
+            assert!(parse_deep_link(raw).is_none());
+        }
     }
 
     #[test]
     fn test_parse_valid_deep_link() {
         let url = "clash://install-config?url=https%3A%2F%2Fexample.com%2Fsub&name=MySub";
         let payload = parse_deep_link(url).unwrap();
-        assert_eq!(payload.action, "install-config");
-        assert_eq!(payload.url, "https://example.com/sub");
-        assert_eq!(payload.name, "MySub");
+        assert_eq!(payload, link("MySub"));
+        assert_eq!(
+            serde_json::to_value(payload).unwrap(),
+            serde_json::json!({
+                "action": "install-config", "url": "https://example.com/sub", "name": "MySub"
+            })
+        );
     }
 
     #[test]
@@ -284,9 +332,10 @@ mod tests {
 
     #[test]
     fn test_parse_deep_link_basic() {
-        let result =
-            parse_deep_link("clash://install-config?url=https://example.com/config.yaml&name=test")
-                .unwrap();
+        let result = parse_subscription(
+            "clash://install-config?url=https://example.com/config.yaml&name=test",
+        )
+        .unwrap();
         assert_eq!(result.url, "https://example.com/config.yaml");
         assert_eq!(result.name, "test");
     }
@@ -294,14 +343,15 @@ mod tests {
     #[test]
     fn test_parse_deep_link_url_only() {
         let result =
-            parse_deep_link("clash://install-config?url=https://example.com/config.yaml").unwrap();
+            parse_subscription("clash://install-config?url=https://example.com/config.yaml")
+                .unwrap();
         assert_eq!(result.url, "https://example.com/config.yaml");
         assert!(result.name.is_empty());
     }
 
     #[test]
     fn test_parse_deep_link_with_encoded_chars() {
-        let result = parse_deep_link(
+        let result = parse_subscription(
             "clash://install-config?url=https%3A%2F%2Fexample.com%2Fconfig.yaml&name=my%20config",
         )
         .unwrap();
@@ -329,7 +379,7 @@ mod tests {
 
     #[test]
     fn test_parse_deep_link_multiple_params() {
-        let result = parse_deep_link(
+        let result = parse_subscription(
             "clash://install-config?url=https://example.com/config.yaml&name=test&extra=value",
         )
         .unwrap();

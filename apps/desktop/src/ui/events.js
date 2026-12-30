@@ -220,6 +220,7 @@ export const Events = Object.freeze({
     SPEED_TEST_SETTING_CHANGED: 'speed-test-setting-changed',
     CORE_RESTARTED: 'core-restarted',
     KERNEL_INVENTORY_CHANGED: 'kernel-inventory-changed',
+    KERNEL_INVENTORY_READY: 'kernel-inventory-ready',
     RULES_CHANGED: 'rules-changed',
     HOME_PAGE_MODE_CHANGED: 'home-page-mode-changed',
     TRAFFIC_UPDATE: 'traffic-update',

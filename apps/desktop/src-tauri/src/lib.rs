@@ -3089,9 +3089,7 @@ pub fn run() {
                 show_or_recreate_main_window(app);
                 // Forward deep link arguments from the second instance to the first.
                 for arg in args {
-                    if arg.starts_with("clash://") {
-                        deep_link::emit_deep_link(app, &arg);
-                    }
+                    deep_link::emit_deep_link(app, &arg);
                 }
             }));
         }
@@ -3953,6 +3951,15 @@ pub fn run() {
                         let _ = core_manager::core::tun_manager::kill_managed_root_mihomo_as_root(
                             root_core_exe.as_deref(),
                         );
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Opened { urls, .. } => {
+                for url in urls {
+                    if let Some(payload) = deep_link::parse_deep_link(url.as_str()) {
+                        show_or_recreate_main_window(handle);
+                        deep_link::deliver(handle, payload);
                     }
                 }
             }

@@ -106,6 +106,16 @@ struct Request {
 pub(crate) struct Installations(Arc<Mutex<State>>);
 
 impl Installations {
+    /// Native menus must not block on disk verification, downloads or startup.
+    /// This hint never authorizes a launch; preflight rechecks the actual build.
+    pub(crate) fn known_installed(&self, kind: KernelKind) -> bool {
+        kind == KernelKind::Mihomo
+            || self.0.lock().is_ok_and(|state| {
+                !state.removing.contains(&kind)
+                    && state.present.get(&(kind, None)) == Some(&Ok(true))
+            })
+    }
+
     /// A failure enumerating unknown updates does not invalidate an independent
     /// pin or a receipt. Only failure to access shared state affects the list.
     async fn inspect_extension(

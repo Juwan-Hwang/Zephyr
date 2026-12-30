@@ -195,6 +195,8 @@ function initReactiveBindings() {
   appStore.subscribe('isSysProxyEnabled', () => { updateTrayStatus().catch(() => {}); updateTrayMenu().catch(() => {}); });
   appStore.subscribe('isTunEnabled', () => { updateTrayStatus().catch(() => {}); updateTrayMenu().catch(() => {}); });
   appStore.subscribe('currentOutboundMode', () => updateTrayMenu(true).catch(() => {}));
+  appStore.subscribe('kernelInfo', () => updateTrayMenu().catch(() => {}));
+  Bus.on(Events.KERNEL_INVENTORY_READY, () => updateTrayMenu().catch(() => {}));
 
   // --- Bus event -> store wiring (for events from settings.js, i18n.js) ---
   Bus.on(Events.MODE_CHANGED, /** @param {string} mode */ (mode) => {

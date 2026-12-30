@@ -3,6 +3,9 @@
   "productName": "Zephyr",
   "version": "1.2.0",
   "identifier": "com.zephyr.desktop",
+  "plugins": {
+    "deep-link": { "desktop": { "schemes": ["zephyr"] } }
+  },
   "build": {
     "beforeDevCommand": "pnpm run dev:frontend",
     "beforeBuildCommand": "pnpm run build:frontend",
