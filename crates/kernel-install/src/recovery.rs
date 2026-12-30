@@ -255,7 +255,7 @@ impl Store {
         publish: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let released = expected
-            .release_ordinary(change)
+            .finish_publication(change)
             .map_err(io::Error::other)?;
         if self.uncertain || self.read()? != *expected {
             return Err(invalid());
@@ -505,7 +505,7 @@ mod tests {
             });
             assert_eq!(publication.is_ok(), !stop);
             drop(store);
-            let (_, final_record) = Store::startup(home)?.ok_or_else(invalid)?;
+            let (mut writer, final_record) = Store::startup(home)?.ok_or_else(invalid)?;
             assert_eq!(final_record.active().is_some(), stop);
             assert_eq!(
                 final_record.resume(),
@@ -515,6 +515,13 @@ mod tests {
                     Resume::Normal
                 }
             );
+            if stop {
+                writer.publish_ordinary(&final_record, TARGET, &|| false, || Ok(()))?;
+                drop(writer);
+                let (_, repaired) = Store::startup(home)?.ok_or_else(invalid)?;
+                assert!(repaired.active().is_none());
+                assert_eq!(repaired.resume(), Resume::Stopped);
+            }
         }
         Ok(())
     }

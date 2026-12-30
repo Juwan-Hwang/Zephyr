@@ -353,9 +353,11 @@ async fn exercise(host: &AppHandle, boundary: Boundary, bundled: bool) -> TestRe
                 .windows(MARKER.len())
                 .any(|part| part == MARKER.as_bytes()));
         } else {
-            assert!(startup.is_err());
+            assert_eq!(startup.unwrap_err(), "KERNEL_PUBLICATION_BLOCKED");
             assert_eq!(journal.active().unwrap().stage, Stage::Publishing);
             assert_eq!(draft, b"other draft");
+            let stale = core_process::user_stop_count();
+            assert!(startup::retry_publication(host, stale).await.is_err());
             core_process::stop_core(host.clone()).await?;
             assert_eq!(fs::read(paths.core_dir.join("run_config.yaml"))?, draft);
             core_process::kill_cores_on_exit(host);
@@ -363,6 +365,23 @@ async fn exercise(host: &AppHandle, boundary: Boundary, bundled: bool) -> TestRe
             assert_eq!(reopened.resume(), zephyr_kernel::recovery::Resume::Stopped);
             assert_eq!(reopened.active().unwrap().stage, Stage::Publishing);
             assert_eq!(fs::read(paths.core_dir.join("run_config.yaml"))?, draft);
+            let current = core_process::user_stop_count();
+            assert!(startup::retry_publication(host, current).await.is_err());
+            let path = paths.core_dir.join("run_config.yaml");
+            let saved = paths.core_dir.join("saved-draft");
+            fs::rename(&path, &saved)?;
+            assert!(startup::retry_publication(host, stale).await.is_err());
+            assert!(!path.try_exists()?);
+            startup::retry_publication(host, current).await?;
+            assert_eq!(fs::read(saved)?, draft);
+            assert!(fs::read(path)?
+                .windows(MARKER.len())
+                .any(|part| part == MARKER.as_bytes()));
+            let repaired = Store::acquire(&home)?.read()?;
+            assert!(repaired.active().is_none());
+            assert_eq!(repaired.resume(), zephyr_kernel::recovery::Resume::Stopped);
+            assert!(startup::require_ordinary(host).is_err());
+            startup::StoppedStart::capture(host, current)?;
         }
         return Ok(());
     }

@@ -238,7 +238,8 @@ fn valid_reservation(active: Option<Transition>, pending: Reservation) -> bool {
     if pending.after_stop {
         return pending.base.is_none()
             && active.is_none_or(|t| {
-                !t.conflicts(target)
+                t.stage != Stage::Publishing
+                    && !t.conflicts(target)
                     && t.next_launch_instance(target.run) == Ok(target.run.instance)
             });
     }
@@ -461,12 +462,17 @@ impl Journal {
 
     /// Only the publisher of this exact delivery can release the journal.
     pub fn release_ordinary(&self, change: Change) -> Result<Self, Error> {
+        if self.stopped {
+            return Err(Error::Stale);
+        }
+        self.finish_publication(change)
+    }
+
+    /// Repair only the completed file transaction. A stop during publication
+    /// still vetoes automatic startup after repair, even across a crash.
+    pub fn finish_publication(&self, change: Change) -> Result<Self, Error> {
         let active = self.active.ok_or(Error::Stale)?;
-        if self.stopped
-            || self.prepared.is_some()
-            || active.stage != Stage::Publishing
-            || active.change != change
-        {
+        if self.prepared.is_some() || active.stage != Stage::Publishing || active.change != change {
             return Err(Error::Stale);
         }
         let mut next = self.next()?;
@@ -663,7 +669,10 @@ impl Journal {
 
     /// Only an explicit new start may consume a stop after cleanup.
     pub fn start_after_stop(&self) -> Result<Self, Error> {
-        if !self.stopped {
+        if !self.stopped
+            || self.prepared.is_some()
+            || self.active.is_some_and(|t| t.stage == Stage::Publishing)
+        {
             return Err(Error::Stale);
         }
         Ok(Self {

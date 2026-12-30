@@ -4309,6 +4309,8 @@ async fn start_after_stop(
     custom_args: Vec<String>,
     stop: u64,
 ) -> Result<CoreStartResult, String> {
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    startup::retry_publication(&app, stop).await?;
     let Some(guard) = wait_for_start_lock(&CORE_START_LOCK, StartLockWait::Bounded).await else {
         return Err(CORE_ALREADY_STARTING.to_owned());
     };

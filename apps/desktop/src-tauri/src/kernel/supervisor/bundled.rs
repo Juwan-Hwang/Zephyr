@@ -761,11 +761,18 @@ impl Binding {
             .durable()
             .map_err(|_run| stale())?
             .session;
-        if transition.stage != zephyr_kernel::recovery::Stage::Publishing
-            || target.run.session == session
-            || !active()
-        {
+        if transition.stage != zephyr_kernel::recovery::Stage::Publishing || !active() {
             return Err(stale());
+        }
+        // A retry within the publishing session also needs durable stop
+        // evidence. The caller probes the primary lease and foreground slot.
+        if target.run.session == session {
+            let current = store.read()?;
+            if current.resume() != zephyr_kernel::recovery::Resume::Stopped
+                || current.active() != Some(transition)
+            {
+                return Err(stale());
+            }
         }
         require_vacant(launch.paths())?;
         let files = store.hold_snapshot(target.id)?;

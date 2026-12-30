@@ -333,6 +333,14 @@ fn interrupted_publication_keeps_both_images_but_no_restart_or_rollback_grant() 
     let stopped = publishing.stop()?;
     restart(&stopped, Resume::Stopped)?;
     assert_eq!(stopped.release_ordinary(b), Err(Error::Stale));
+    assert_eq!(stopped.start_after_stop(), Err(Error::Stale));
+    assert_eq!(stopped.prepare_after_stop(c), Err(Error::Stale));
+    assert_eq!(stopped.finish_publication(c), Err(Error::Stale));
+    let repaired = stopped.finish_publication(b)?;
+    restart(&repaired, Resume::Stopped)?;
+    assert!(repaired.snapshot_ids().is_empty());
+    assert!(repaired.start_after_stop().is_ok());
+    assert!(repaired.prepare_after_stop(c).is_ok());
     let released = publishing.release_ordinary(b)?;
     assert!(released.snapshot_ids().is_empty());
     assert_eq!(released.release_ordinary(b), Err(Error::Stale));

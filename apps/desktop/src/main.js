@@ -93,7 +93,7 @@ import { initProxyToggle, refreshSysProxyStatus } from './ui/sysproxy.js';
 import { initWindowControls } from './ui/window-controls.js';
 import { initDeepLink } from './ui/deep-link.js';
 import { sendOSNotification } from './ui/os-notification.js';
-import { showCoreStartError, hideCoreStartError, PROTECTION_UNAVAILABLE } from './ui/core-error.js';
+import { showCoreStartError, hideCoreStartError, PROTECTION_UNAVAILABLE, PUBLICATION_BLOCKED } from './ui/core-error.js';
 import { initNoSubscriptionState } from './ui/no-subscription.js';
 import { initGlobalShortcut, registerDefaultShortcuts, initShortcutSettings } from './ui/global-shortcut.js';
 import { bind } from './ui/bind.js';
@@ -410,7 +410,7 @@ async function startCoreAndConfigure(explicitStart = false) {
     try {
       coreResult = await invoke(COMMANDS.START_CORE, startArgs);
     } catch (startErr) {
-      if (startErr === PROTECTION_UNAVAILABLE) throw startErr;
+      if (startErr === PROTECTION_UNAVAILABLE || startErr === PUBLICATION_BLOCKED) throw startErr;
       // The ordinary scheduler declines to start over a recovered extension.
       // Only attach to the published run. Never apply the bundled overlays.
       const live = await refreshKernelSession();
@@ -458,7 +458,7 @@ async function startCoreAndConfigure(explicitStart = false) {
   } catch (err) {
     const message = err?.toString?.() || 'Core start failed';
     apiLogger.error('Failed to start core', err);
-    if (message === PROTECTION_UNAVAILABLE) {
+    if (message === PROTECTION_UNAVAILABLE || message === PUBLICATION_BLOCKED) {
       await invoke(COMMANDS.SHOW_MAIN_WINDOW).catch(() => {});
     } else {
       sendOSNotification('Zephyr', message).catch(() => {});

@@ -36,6 +36,18 @@ describe('core startup banner', () => {
         expect(resumed).toHaveBeenCalledOnce();
     });
 
+    it('offers publication revalidation without changing protection or showing a raw code', async () => {
+        const release = vi.fn();
+        const retry = showCoreStartError('KERNEL_PUBLICATION_BLOCKED', release);
+        const card = document.getElementById('core-error-state');
+        expect(card?.textContent).toContain('kernelPublicationBlocked');
+        expect(card?.textContent).not.toContain('KERNEL_PUBLICATION_BLOCKED');
+        const button = /** @type {HTMLButtonElement} */ (card?.querySelector('.btn-accent'));
+        button.click();
+        await retry;
+        expect(release).not.toHaveBeenCalled();
+    });
+
     it('makes a lazily created console inert while leaving its retry action accessible', async () => {
         const home = /** @type {HTMLElement} */ (document.querySelector('[data-page="home"]'));
         vi.spyOn(home, 'getClientRects').mockReturnValue(/** @type {any} */ ([{}]));

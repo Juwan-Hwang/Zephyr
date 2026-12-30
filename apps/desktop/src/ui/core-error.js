@@ -20,6 +20,7 @@ const LOG_TAIL_BYTES = 16 * 1024;
 
 const CARD_ID = 'core-error-state';
 export const PROTECTION_UNAVAILABLE = 'KERNEL_PROTECTION_UNAVAILABLE';
+export const PUBLICATION_BLOCKED = 'KERNEL_PUBLICATION_BLOCKED';
 const DOWN_CLASS = 'core-down';
 
 /** The dimmed sections behind the card (matches the `.core-down` rules in styles.css). */
@@ -130,6 +131,7 @@ export function relocateCoreStartError() {
 export function showCoreStartError(message, requestRelease) {
     hideCoreStartError();
     const blocked = message === PROTECTION_UNAVAILABLE;
+    const publication = message === PUBLICATION_BLOCKED;
     // The banner opens the home page that is showing (minimal or console);
     // on any other page it floats so its Retry is still reachable.
     const card = document.createElement('div');
@@ -147,7 +149,7 @@ export function showCoreStartError(message, requestRelease) {
 
     const sub = document.createElement('p');
     sub.className = 'core-error-sub';
-    sub.textContent = t(blocked ? 'kernelProtectionBlocked' : 'coreStartFailedSub');
+    sub.textContent = t(blocked ? 'kernelProtectionBlocked' : publication ? 'kernelPublicationBlocked' : 'coreStartFailedSub');
 
     const detail = document.createElement('code');
     detail.className = 'core-error-detail';
@@ -204,7 +206,7 @@ export function showCoreStartError(message, requestRelease) {
     const text = document.createElement('div');
     text.className = 'core-error-text';
     text.append(title, sub);
-    if (!blocked) text.append(detail);
+    if (!blocked && !publication) text.append(detail);
     card.append(icon, text, actions, log);
     placeCard(card);
     // Retry → Loading… at one width from the start, not from the first press.

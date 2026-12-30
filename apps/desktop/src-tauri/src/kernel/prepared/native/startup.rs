@@ -16,6 +16,7 @@ enum Status {
     Ordinary,
     Extension,
     Stopped,
+    Publication,
     Repair,
     ProtectionUnavailable,
 }
@@ -71,7 +72,7 @@ impl Startup {
         self.0.send_replace(if result.is_ok() {
             Status::Ordinary
         } else {
-            Status::Repair
+            Status::Publication
         });
         result
     }
@@ -110,7 +111,7 @@ fn start_reconciliation(app: &AppHandle, settings_authoritative: bool, stop_epoc
         handle
             .state::<Startup>()
             .finish_reconciliation(status, || user_stopped_since(stop_epoch));
-        if status == Status::Repair {
+        if matches!(status, Status::Repair | Status::Publication) {
             crate::backend_event::emit_to_main(
                 &handle,
                 "kernel-transition",
@@ -214,7 +215,11 @@ async fn settled(mut rx: watch::Receiver<Status>, scheduler: bool) -> bool {
     let result = rx
         .wait_for(|state| {
             *state != Status::Checking
-                && (!scheduler || !matches!(state, Status::Repair | Status::ProtectionUnavailable))
+                && (!scheduler
+                    || !matches!(
+                        state,
+                        Status::Repair | Status::Publication | Status::ProtectionUnavailable
+                    ))
         })
         .await;
     matches!(result, Ok(status) if *status == Status::Ordinary
@@ -222,6 +227,7 @@ async fn settled(mut rx: watch::Receiver<Status>, scheduler: bool) -> bool {
 }
 
 const BLOCKED: &str = "Kernel requires a prepared handoff or recovery";
+const PUBLICATION_BLOCKED: &str = "KERNEL_PUBLICATION_BLOCKED";
 
 pub(crate) async fn wait_for_ordinary(app: &AppHandle) -> Result<(), String> {
     let gate = app.state::<Startup>();
@@ -229,6 +235,8 @@ pub(crate) async fn wait_for_ordinary(app: &AppHandle) -> Result<(), String> {
         Ok(())
     } else if gate.protection_blocked() {
         Err(PROTECTION_UNAVAILABLE.to_owned())
+    } else if *gate.0.borrow() == Status::Publication {
+        Err(PUBLICATION_BLOCKED.to_owned())
     } else {
         Err(BLOCKED.to_owned())
     }
@@ -266,6 +274,9 @@ impl StoppedStart {
         // Fold the marker into a durable veto, never clear that veto here.
         let journal = store.reconcile_stop().map_err(|_io| BLOCKED)?;
         if journal.pending_start().is_some()
+            || journal.active().is_some_and(|transition| {
+                transition.stage == zephyr_kernel::recovery::Stage::Publishing
+            })
             || !(journal.resume() == Resume::Stopped
                 || (status == Status::Stopped
                     && journal.resume() == Resume::Normal
@@ -373,12 +384,28 @@ fn reconcile(
     };
     match journal.resume() {
         Resume::Normal if journal.active().is_none() => return Ok(Status::Ordinary),
-        Resume::Stopped => return Ok(Status::Stopped),
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-        Resume::Repair
+        Resume::Repair | Resume::Stopped
             if journal.active().is_some_and(|transition| {
                 transition.stage == zephyr_kernel::recovery::Stage::Publishing
-            }) => {}
+            }) =>
+        {
+            if !settings_authoritative {
+                return Err(Failure::Frozen);
+            }
+            if journal.resume() == Resume::Stopped || user_stopped_since(stop_epoch) {
+                return Ok(Status::Publication);
+            }
+            let mut store = writer;
+            return Ok(
+                if finish_publication(app, &mut store, &journal, stop_epoch).is_ok() {
+                    Status::Ordinary
+                } else {
+                    Status::Publication
+                },
+            );
+        }
+        Resume::Stopped => return Ok(Status::Stopped),
         Resume::Repair | Resume::Discard(_) => return Err(Failure::Frozen),
         Resume::Normal | Resume::RollBack | Resume::VerifyTarget | Resume::VerifyRestore(_) => {}
     }
@@ -396,11 +423,6 @@ fn reconcile(
     let mut store = writer;
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let store = writer;
-    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-    if journal.resume() == Resume::Repair {
-        finish_publication(app, &mut store, &journal, &key, &stopping)?;
-        return Ok(Status::Ordinary);
-    }
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     if recover_ordinary(app, &mut store, &journal, &key, &stopping)? {
         return Ok(Status::Ordinary);
@@ -483,6 +505,34 @@ fn reconcile(
     Ok(Status::Extension)
 }
 
+/// Only an explicit main-window start may retry a frozen publication. Do
+/// not run general crash recovery or grant a launch as part of this repair.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+pub(crate) async fn retry_publication(app: &AppHandle, stop: u64) -> Result<(), String> {
+    if *app.state::<Startup>().0.borrow() != Status::Publication {
+        return Ok(());
+    }
+    let host = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let home = install::root(&host).map_err(|_paths| Failure::Frozen)?;
+        let mut store = Store::existing(&home)
+            .map_err(|_io| Failure::Frozen)?
+            .ok_or(Failure::Frozen)?;
+        let gate = host.state::<Startup>();
+        if *gate.0.borrow() != Status::Publication || user_stopped_since(stop) {
+            return Err(Failure::Stale);
+        }
+        store.require_retired().map_err(|_live| Failure::Frozen)?;
+        let journal = store.reconcile_stop().map_err(|_io| Failure::Frozen)?;
+        finish_publication(&host, &mut store, &journal, stop)?;
+        gate.0.send_replace(Status::Stopped);
+        Ok(())
+    })
+    .await
+    .map_err(|_join| PUBLICATION_BLOCKED)?
+    .map_err(|_failure| PUBLICATION_BLOCKED.to_owned())
+}
+
 /// The previous process proved stability before committing this record.
 /// Finish the file transaction only; ordinary startup owns any new launch.
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -490,14 +540,20 @@ fn finish_publication(
     app: &AppHandle,
     store: &mut Store,
     journal: &Journal,
-    key: &[u8; 32],
-    stopping: &dyn Fn() -> bool,
+    stop: u64,
 ) -> Result<(), Failure> {
     use super::super::cold;
     use crate::core_manager::{core::core_process::get_core_exe_path, resolve_app_paths};
     use crate::kernel::supervisor::bundled::Binding;
     use zephyr_kernel_install::recovery::BundledLaunch;
+    let stopping = || user_stopped_since(stop);
     let transition = journal.active().ok_or(Failure::Frozen)?;
+    if transition.stage != zephyr_kernel::recovery::Stage::Publishing || stopping() {
+        return Err(Failure::Frozen);
+    }
+    require_network(app).map_err(|_guard| Failure::Frozen)?;
+    super::admission::desktop(app).map_err(|_permission| Failure::Frozen)?;
+    let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
     let paths = resolve_app_paths(app).map_err(|_paths| Failure::Frozen)?;
     let exe = get_core_exe_path(app).map_err(|_exe| Failure::Frozen)?;
     let profile = app
@@ -512,7 +568,7 @@ fn finish_publication(
     let launch = BundledLaunch::verify(&paths.core_dir, &exe, &[], &active)
         .map_err(|_binary| Failure::Frozen)?;
     let (edit, publish) =
-        Binding::publication(store, key, launch.into(), transition, &profile, &active)
+        Binding::publication(store, &key, launch.into(), transition, &profile, &active)
             .map_err(|_seal| Failure::Frozen)?;
     let source = cold::source(&paths.profiles_dir, &profile, edit.source_revision, &active)
         .map_err(|_source| Failure::Frozen)?;
@@ -520,6 +576,17 @@ fn finish_publication(
         .block_on(Lifecycle::acquire(app))
         .map_err(|_lock| Failure::Frozen)?;
     lifecycle.admit_retry(|| {
+        let state = app.state::<crate::core_manager::CoreState>();
+        let slot = state.0.lock().map_err(|_lock| Failure::Frozen)?;
+        if slot.process().is_some()
+            || slot.started_at().is_some()
+            || slot.run_ref().is_some()
+            || slot.runtime_reload_unconfirmed()
+        {
+            return Err(Failure::Frozen);
+        }
+        drop(slot);
+        require_network(app).map_err(|_guard| Failure::Frozen)?;
         super::admission::desktop(app).map_err(|_policy| Failure::Frozen)?;
         cold::confirm_published(app, &edit).map_err(|_changed| Failure::Frozen)?;
         source
@@ -527,7 +594,7 @@ fn finish_publication(
             .map_err(|_source| Failure::Frozen)?;
         let _lease = store.bundled_input().map_err(|_live| Failure::Frozen)?;
         store
-            .publish_ordinary(journal, transition.change, stopping, publish)
+            .publish_ordinary(journal, transition.change, &stopping, publish)
             .map_err(|_publish| Failure::Frozen)
     })
 }

@@ -305,6 +305,12 @@ fn finish(
                     Err(error) => return Ok(Err(error)),
                 };
                 if stopping() {
+                    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                    if window.trial_file().is_some() {
+                        let _ = app
+                            .state::<super::startup::Startup>()
+                            .published(Err(std::io::ErrorKind::Interrupted.into()));
+                    }
                     return Err(Issue::Stale.into());
                 }
                 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
