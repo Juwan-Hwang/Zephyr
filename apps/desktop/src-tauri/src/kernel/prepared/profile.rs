@@ -985,7 +985,6 @@ pub(crate) async fn launch(
 
 /// Re-read and check the latest saved bytes, not a preview held over the
 /// quiet window. A background request cannot install or switch builds.
-#[cfg(target_os = "linux")]
 pub(super) async fn refresh(
     app: AppHandle,
     run: super::RunRef,
@@ -1004,7 +1003,6 @@ pub(super) async fn refresh(
     result
 }
 
-#[cfg(target_os = "linux")]
 async fn refresh_checked(
     app: AppHandle,
     base: Base,

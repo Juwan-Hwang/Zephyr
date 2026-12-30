@@ -63,12 +63,23 @@ pub enum Mode {
 
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl Mode {
-    pub(crate) const fn binding(&self) -> Option<&Binding> {
+    pub(crate) const fn refresh_access(&self) -> Option<(&Binding, &ManagedAccess)> {
         match self {
             Self::Native { .. } => None,
-            Self::Managed { binding, .. } => Some(binding),
+            Self::Managed {
+                binding, access, ..
+            } => Some((binding, access)),
             #[cfg(target_os = "linux")]
-            Self::Routed { binding, .. } => Some(binding),
+            Self::Routed {
+                binding, access, ..
+            } => Some((binding, access)),
+        }
+    }
+
+    pub(crate) const fn binding(&self) -> Option<&Binding> {
+        match self.refresh_access() {
+            Some((binding, _)) => Some(binding),
+            None => None,
         }
     }
 }
@@ -291,7 +302,7 @@ impl ForegroundRun for crate::kernel::supervisor::bundled::Restored {
 }
 
 impl CoreData {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn replace_refresh_access(
         &mut self,
         owner: ProcessOwner,
@@ -301,8 +312,11 @@ impl CoreData {
         let Some(session) = self.extension.as_mut().filter(|s| s.owner == owner) else {
             return false;
         };
-        let (Mode::Managed { access, .. } | Mode::Routed { access, .. }) = &mut session.mode else {
-            return false;
+        let access = match &mut session.mode {
+            Mode::Native { .. } => return false,
+            Mode::Managed { access, .. } => access,
+            #[cfg(target_os = "linux")]
+            Mode::Routed { access, .. } => access,
         };
         if !Arc::ptr_eq(&access.authorize, &expected.authorize) {
             return false;

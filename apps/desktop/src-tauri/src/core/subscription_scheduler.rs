@@ -548,7 +548,7 @@ async fn check_and_update_subscriptions(
             break;
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let Ok(refresh) = crate::kernel::prepared::refresh::Target::capture(app, &name).await
         else {
             emit_warn!(
@@ -567,10 +567,8 @@ async fn check_and_update_subscriptions(
             url,
             name.clone(),
             per_sub_ua,
-            #[cfg(target_os = "linux")]
-            refresh
-                .as_ref()
-                .map(crate::kernel::prepared::refresh::Target::save),
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            crate::kernel::prepared::refresh::ScheduledSave::new(refresh.as_ref()),
         )
         .await;
 
@@ -579,7 +577,7 @@ async fn check_and_update_subscriptions(
                 emit_info!(Subscription, SUB_UPDATE_SUCCESS, "Updated {name}");
                 let after = read_profile_yaml_blocking(paths.profiles_dir.join(&saved.name)).await;
                 let changed = profile_changed(before.as_ref(), after.as_ref());
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 let host_managed = if let Some(target) = refresh {
                     target
                         .saved(app, &saved.name, saved.revision, changed)
@@ -588,7 +586,7 @@ async fn check_and_update_subscriptions(
                 } else {
                     false
                 };
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
                 let host_managed = false;
                 let payload = SubscriptionUpdated {
                     profile_changed: changed,
@@ -612,7 +610,7 @@ async fn check_and_update_subscriptions(
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     if !state.should_shutdown() && !restore_timed_out {
         crate::kernel::prepared::refresh::rules(app).await;
     }

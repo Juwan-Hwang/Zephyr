@@ -208,7 +208,7 @@ impl Operation {
         Self::reserve(app, expected, false)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(super) fn background(app: &AppHandle) -> Result<Self, Issue> {
         Self::reserve(app, None, true)
     }

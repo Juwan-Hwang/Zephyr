@@ -1526,6 +1526,34 @@ fn claim_marker_io() -> std::sync::MutexGuard<'static, ()> {
     io
 }
 
+// Synced siblings only. On Unix the transaction syncs the parent before
+// narrowing its write-ahead record; Windows needs a write-through move.
+fn replace_synced(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let from: Vec<_> = from.as_os_str().encode_wide().chain([0]).collect();
+        let to: Vec<_> = to.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: both buffers remain live and NUL-terminated through the move.
+        let ok = unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    std::fs::rename(from, to)
+}
+
 fn write_global_mode_restore_marker(
     app: &AppHandle,
     origin: RestoreOrigin,
@@ -1597,34 +1625,7 @@ fn write_marker_locked(
         std::io::Write::write_all(&mut file, data.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt as _;
-            let wide_from: Vec<u16> = std::ffi::OsStr::new(&tmp_path)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let wide_to: Vec<u16> = std::ffi::OsStr::new(&path)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            // SAFETY: `wide_from` and `wide_to` are valid null-terminated wide strings
-            // allocated in Rust memory, and MoveFileExW is called with valid flags to
-            // atomically replace the destination without destroying either file on failure.
-            let res = unsafe {
-                windows_sys::Win32::Storage::FileSystem::MoveFileExW(
-                    wide_from.as_ptr(),
-                    wide_to.as_ptr(),
-                    windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
-                        | windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
-                )
-            };
-            if res == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        #[cfg(not(windows))]
-        std::fs::rename(&tmp_path, &path)?;
+        replace_synced(&tmp_path, &path)?;
         #[cfg(unix)]
         if let Some(parent) = path.parent() {
             if let Ok(dir) = std::fs::File::open(parent) {
@@ -2221,7 +2222,7 @@ impl Drop for ModeRestoreGuard {
 
 #[derive(serde::Serialize)]
 pub struct DownloadSubResult {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[serde(skip)]
     pub(crate) revision: [u8; 32],
     pub name: String,
@@ -2439,7 +2440,8 @@ pub(crate) async fn download_sub_inner(
     url: String,
     name: String,
     user_agent: Option<String>,
-    #[cfg(target_os = "linux")] scheduled: Option<crate::kernel::prepared::refresh::ScheduledSave>,
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    scheduled: crate::kernel::prepared::refresh::ScheduledSave,
 ) -> Result<DownloadSubResult, String> {
     download_sub_inner_with_budget(
         app,
@@ -2449,8 +2451,8 @@ pub(crate) async fn download_sub_inner(
             user_agent,
             overwrite: true,
             new_allow_private_network: false,
-            #[cfg(target_os = "linux")]
-            scheduled,
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            scheduled: Some(scheduled),
         },
         Duration::from_millis(14000),
     )
@@ -3572,7 +3574,7 @@ struct DownloadSubOptions {
     user_agent: Option<String>,
     overwrite: bool,
     new_allow_private_network: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     scheduled: Option<crate::kernel::prepared::refresh::ScheduledSave>,
 }
 
@@ -4101,7 +4103,7 @@ async fn download_sub_inner_raw(
 ) -> Result<DownloadSubResult, String> {
     let overwrite = options.overwrite;
     let new_allow_private_network = options.new_allow_private_network;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let (scheduled, plan_options) = (
         options.scheduled,
         DownloadSubOptions {
@@ -4109,7 +4111,7 @@ async fn download_sub_inner_raw(
             ..options
         },
     );
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let plan_options = options;
     let trimmed = url.trim();
     if trimmed.len() != url.len() {
@@ -4193,6 +4195,12 @@ async fn download_sub_inner_raw(
         // `clean_name` overflows the 255-byte file name limit for long profile names.
         let temp_path = paths.profiles_dir.join(format!(".sub-{unique_id}.tmp"));
 
+        // Exclude activation between the scheduler's last ownership check and
+        // replacement. Never wait for a lifecycle operation under a file lock.
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        let _start = scheduled.as_ref().map(|_| super::CORE_START_LOCK.try_lock())
+            .transpose().map_err(|_busy| "Core changed before scheduled save")?;
+
         // Held from reading the encryption flag all the way through the final
         // rename, not just the temp write. Releasing it at the temp write would
         // leave a window where the `patch_settings` encryption batch reads
@@ -4203,11 +4211,14 @@ async fn download_sub_inner_raw(
         // Taken before the settings lock, matching every other profile writer.
         let transform_guard = crate::lock_profile_transform();
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let revision = <sha2::Sha256 as sha2::Digest>::digest(final_content.as_bytes()).into();
-        #[cfg(target_os = "linux")]
-        let mut saving = scheduled.map(|grant| grant.prepare(&save_app, &paths.profiles_dir, &clean_name, revision))
-            .transpose().map_err(|_stale| "Scheduled profile changed before save")?;
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        let mut saving = match scheduled {
+            Some(grant) => grant.prepare(&save_app, &paths.profiles_dir, &clean_name, revision)
+                .map_err(|_stale| "Scheduled profile changed before save")?,
+            None => None,
+        };
 
         // Write new config to temp file (encrypt if setting is enabled)
         let encrypt = {
@@ -4278,7 +4289,7 @@ async fn download_sub_inner_raw(
                 return Err(error);
             }
             let exists = target_path.exists();
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             if saving.is_some() && (!exists || stored_name != clean_name) {
                 let _ = std::fs::remove_file(&temp_path);
                 return Err("Scheduled profile changed before replacement".to_owned());
@@ -4292,9 +4303,9 @@ async fn download_sub_inner_raw(
                     ));
                 }
                 let bp = paths.profiles_dir.join(format!(".sub-{unique_id}.bak"));
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
                 let backup = std::fs::rename(&target_path, &bp);
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 let backup = match saving.as_mut() {
                     Some(save) => save.backup(&paths.profiles_dir, &clean_name, &bp),
                     None => std::fs::rename(&target_path, &bp),
@@ -4309,10 +4320,10 @@ async fn download_sub_inner_raw(
             };
 
             // Move temp to final path (same directory — rename is always atomic, no copy fallback)
-            if let Err(e) = std::fs::rename(&temp_path, &target_path) {
+            if let Err(e) = replace_synced(&temp_path, &target_path) {
                 let _ = std::fs::remove_file(&temp_path);
                 if let Some(bp) = backup_path.as_ref() {
-                    if let Err(restore_error) = std::fs::rename(bp, &restore_path) {
+                    if let Err(restore_error) = replace_synced(bp, &restore_path) {
                         return Err(format!(
                             "Failed to apply config file: {e}; failed to restore the original profile: {restore_error}. Recovery backup: {}",
                             bp.display()
@@ -4498,7 +4509,7 @@ async fn download_sub_inner_raw(
                     ))
                 }
             };
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             if let Some(save) = &mut saving {
                 // A failed sync leaves the write-ahead record valid for either outcome.
                 let _ = save.finish(&paths.profiles_dir, &clean_name);
@@ -4526,7 +4537,7 @@ async fn download_sub_inner_raw(
         }
 
         Ok(DownloadSubResult {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             revision,
             graft,
             message: format!("Config saved as {clean_name}"),
@@ -4581,7 +4592,7 @@ fn rollback_profile_after_metadata_failure(
         // Replacement rename leaves the published profile intact if the
         // backup is missing or cannot be restored. APFS may keep the replaced
         // entry's spelling, so repair that only after restoring the old bytes.
-        return match std::fs::rename(backup_path, restore_target) {
+        return match replace_synced(backup_path, restore_target) {
             Ok(()) => match restore_profile_filename_spelling(restore_target) {
                 Ok(()) => format!("Metadata save failed (config rolled back): {error}"),
                 Err(spelling) => format!(
@@ -4667,7 +4678,7 @@ pub async fn download_sub(
             user_agent,
             overwrite: overwrite.unwrap_or(false),
             new_allow_private_network: allow_private_network.unwrap_or(false),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             scheduled: None,
         },
         Duration::from_millis(25000),
@@ -4724,7 +4735,7 @@ pub async fn download_sub_batch(
                 user_agent: user_agent.clone(),
                 overwrite: true,
                 new_allow_private_network: false,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 scheduled: None,
             },
             Duration::from_millis(25000),

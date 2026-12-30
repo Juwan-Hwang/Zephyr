@@ -21,6 +21,26 @@ async fn official_subscription_waits_for_idle() -> TestResult {
 
 #[tokio::test]
 #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux kernels"]
+async fn official_scheduled_save_rejects_activation_during_download() -> TestResult {
+    let (dir, app) = fixture(KernelKind::SingBox)?;
+    let host = app.handle();
+    let name = "test.yaml";
+    let captured = refresh::Target::capture(host, name).await?;
+    assert!(captured.is_none());
+    let save = refresh::ScheduledSave::new(captured.as_ref());
+    let (receivers, _) = start_source(host, KernelKind::SingBox).await?;
+    let home = dir.path().join("kernels");
+    wait_for_stable(&home).await?;
+    let profiles = resolve_app_paths(host)?.profiles_dir;
+    assert!(save.prepare(host, &profiles, name, [7; 32]).is_err());
+    delivered(receivers.mixed, b"one.invalid", &receivers.first)
+        .await
+        .map_err(io::Error::other)?;
+    stop_extension(host, &home)
+}
+
+#[tokio::test]
+#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux kernels"]
 async fn official_subscription_defers_until_explicit_apply() -> TestResult {
     let (dir, app) = fixture(KernelKind::Xray)?;
     scheduled(app.handle(), KernelKind::Xray, dir.path()).await

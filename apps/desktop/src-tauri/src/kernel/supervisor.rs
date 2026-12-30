@@ -34,11 +34,16 @@ impl PreparedService {
         use zephyr_service::protocol::Request;
         let kernel = self.request.kernel;
         let instance = self.request.instance;
-        let response = self
+        let mut response = self
             .connection
             .request(&Request::StartCore(self.request))
             .map_err(std::io::Error::other)?;
-        ManagedChild::from_service(self.connection, kernel, instance, response)
+        let (pid, process) = service_started(kernel, instance, &mut response, |handle| {
+            use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+            // SAFETY: the authenticated service transfers one duplicated handle.
+            unsafe { OwnedHandle::from_raw_handle(handle as *mut _) }
+        })?;
+        ManagedChild::from_service(self.connection, instance, pid, process)
     }
 }
 
@@ -141,7 +146,7 @@ pub(crate) mod extension_tests;
 pub mod federation;
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) mod foreground;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub mod idle;
 #[cfg(any(windows, test))]
 mod ip_helper;
@@ -470,7 +475,7 @@ fn service_stopped(
 fn service_started<H>(
     expected: KernelKind,
     instance: std::num::NonZeroU64,
-    reply: zephyr_service::protocol::Response,
+    reply: &mut zephyr_service::protocol::Response,
     take_handle: impl FnOnce(usize) -> H,
 ) -> std::io::Result<(u32, H)> {
     use std::io::ErrorKind::InvalidData;
@@ -483,33 +488,29 @@ fn service_started<H>(
     else {
         return Err(InvalidData.into());
     };
-    let raw = usize::try_from(process_handle).map_err(|_overflow| InvalidData)?;
+    let raw = usize::try_from(std::mem::take(process_handle)).map_err(|_overflow| InvalidData)?;
     if raw == 0 || raw == usize::MAX {
         return Err(InvalidData.into());
     }
     // A mismatched reply still transferred a handle to this client.
     let process = take_handle(raw);
-    if kernel != expected || started != instance || pid == 0 {
+    if *kernel != expected || *started != instance || *pid == 0 {
         return Err(InvalidData.into());
     }
-    Ok((pid, process))
+    Ok((*pid, process))
 }
 
 #[cfg(windows)]
 impl ManagedChild {
     /// Adopt the process handle duplicated by the trusted TUN service. The
     /// connection remains owned by the child so dropping it stops the core.
-    pub(crate) fn from_service(
+    fn from_service(
         connection: zephyr_service::client::Connection,
-        kernel: KernelKind,
         instance: std::num::NonZeroU64,
-        started: zephyr_service::protocol::Response,
+        pid: u32,
+        process: std::os::windows::io::OwnedHandle,
     ) -> std::io::Result<Self> {
-        use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
-        let (pid, process) = service_started(kernel, instance, started, |handle| {
-            // SAFETY: the authenticated service transfers one duplicated handle.
-            unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle as *mut _) }
-        })?;
+        use std::os::windows::io::AsRawHandle as _;
         let identity = windows::identity_handle(process.as_raw_handle(), pid).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -564,19 +565,19 @@ fn service_preparation_requires_the_exact_build_and_delivery() {
     for changed in [
         StartCore {
             build: [3; 32],
-            ..expected.clone()
+            ..expected
         },
         StartCore {
             delivery: [4; 32],
-            ..expected.clone()
+            ..expected
         },
         StartCore {
             kernel: KernelKind::Mihomo,
-            ..expected.clone()
+            ..expected
         },
         StartCore {
             instance: std::num::NonZeroU64::MAX,
-            ..expected.clone()
+            ..expected
         },
     ] {
         assert!(service_prepared(&expected, &Response::Prepared(changed)).is_err());
@@ -609,7 +610,7 @@ fn service_receipts_are_scoped_to_the_requested_family_and_generation() {
         adopted.set(adopted.get() + 1);
         Arc::clone(&handle)
     };
-    for (reply, transferred) in [
+    for (mut reply, transferred) in [
         (started(Mihomo, current, 42, 17), 1),
         (started(SingBox, other, 42, 17), 1),
         (started(SingBox, current, 0, 17), 1),
@@ -617,15 +618,17 @@ fn service_receipts_are_scoped_to_the_requested_family_and_generation() {
         (started(SingBox, current, 42, u64::MAX), 0),
         (stopped(current), 0),
     ] {
-        assert!(
-            service_attempt(Ok(()), |()| service_started(SingBox, current, reply, take)).is_err()
-        );
+        assert!(service_attempt(Ok(()), |()| service_started(
+            SingBox, current, &mut reply, take
+        ))
+        .is_err());
         assert_eq!(adopted.take(), transferred);
         assert_eq!(Arc::strong_count(&handle), 1);
     }
-    let reply = started(SingBox, current, 42, 17);
+    let mut reply = started(SingBox, current, 42, 17);
     assert!(service_stopped(current, &reply).is_err());
-    let owned = service_started(SingBox, current, reply, take).unwrap();
+    let owned = service_started(SingBox, current, &mut reply, take).unwrap();
+    assert!(service_started(SingBox, current, &mut reply, take).is_err());
     assert_eq!(adopted.get(), 1);
     assert_eq!(owned.0, 42);
     assert_eq!(Arc::strong_count(&handle), 2);

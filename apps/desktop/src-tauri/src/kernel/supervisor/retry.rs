@@ -879,7 +879,7 @@ pub struct PreparedRetry<B = NativeBinding, D = CheckedConfig> {
 }
 
 impl<B, D> PreparedRetry<B, D> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) const fn restarts_current(&self) -> bool {
         self.request.due().is_some()
     }

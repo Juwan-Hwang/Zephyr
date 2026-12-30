@@ -15,7 +15,7 @@ pub mod native;
 mod previous;
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) mod profile;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) mod refresh;
 #[cfg(target_os = "linux")]
 mod reselect;
@@ -574,11 +574,11 @@ pub(crate) async fn kernel_refresh(
     request: RefreshRequest,
 ) -> Result<Option<RefreshStatus>, Issue> {
     require_main(&window)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         refresh::control(app, &run, request).await
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = (app, run, request);
         Err(Issue::Unavailable)

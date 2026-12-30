@@ -9,7 +9,6 @@ use zephyr_kernel::{control::RuntimeFacts, managed::AuditedConfig};
 #[derive(Default)]
 pub(super) struct Delivery {
     pub(super) confirmed: Option<Arc<AuditedConfig>>,
-    #[cfg(target_os = "linux")]
     pub(super) refresh: Option<super::idle::RefreshState>,
     #[cfg(target_os = "linux")]
     pub(super) pending: Option<Arc<super::signal::Attempt>>,

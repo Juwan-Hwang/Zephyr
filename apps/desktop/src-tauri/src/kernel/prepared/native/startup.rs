@@ -334,14 +334,14 @@ fn reconcile(
         .ok_or(Failure::Stale)?;
     let active = || !stopping();
     let fallback = request.cold_fallback();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let pending = request
         .image()
         .map(|image| lease.scheduled_source(&key, image.id))
         .transpose()
         .map_err(|_io| Failure::Frozen)?
         .flatten();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let mut requeue = None;
     let plan = request.prepare_cold(
         lease,
@@ -349,9 +349,6 @@ fn reconcile(
         &key,
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         |binding| {
-            #[cfg(not(target_os = "linux"))]
-            let access = || super::super::cold::access(app, binding, &active);
-            #[cfg(target_os = "linux")]
             let mut access = || {
                 let Some(saved) = &pending else {
                     return super::super::cold::access(app, binding, &active);
@@ -392,7 +389,7 @@ fn reconcile(
     // blocking readiness proof. Release the writer before the start guard.
     drop(writer);
     drop(lifecycle);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     if let Some(binding) = requeue {
         super::super::refresh::requeue(app, &binding);
     }

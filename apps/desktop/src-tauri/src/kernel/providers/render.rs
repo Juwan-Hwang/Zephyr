@@ -183,7 +183,7 @@ impl KeyInputs {
 impl Store {
     /// Only unchanged, already audited attachments may renew their cache
     /// entries. Changed bytes need fresh compilation and native self-check.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) async fn rules_changed(
         &self,
         policy: Arc<Policy>,

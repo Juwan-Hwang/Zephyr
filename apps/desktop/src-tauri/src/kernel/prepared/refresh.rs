@@ -29,11 +29,9 @@ fn stamp(binding: &Binding) -> io::Result<[u8; 32]> {
     Ok(Sha256::digest(serde_json::to_vec(binding)?).into())
 }
 
-pub(crate) struct ScheduledSave {
-    owner: ProcessOwner,
-    binding: Binding,
-    access: ManagedAccess,
-}
+/// Even an inactive scheduled target must be rechecked at commit. A manual
+/// download carries no ScheduledSave at all.
+pub(crate) struct ScheduledSave(Option<(ProcessOwner, ManagedAccess)>);
 
 pub(crate) struct Saving {
     store: Store,
@@ -46,35 +44,79 @@ pub(crate) struct Saving {
 }
 
 impl ScheduledSave {
+    pub(crate) fn new(target: Option<&Target>) -> Self {
+        Self(target.map(|target| (target.owner, target.access.clone())))
+    }
+
     pub(crate) fn prepare(
         self,
         app: &AppHandle,
         home: &Path,
         name: &str,
         next: [u8; 32],
-    ) -> io::Result<Saving> {
+    ) -> io::Result<Option<Saving>> {
         let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
-        if name != self.binding.profile
-            || !Target::read(app).is_some_and(|live| {
-                live.owner == self.owner
-                    && Arc::ptr_eq(&live.access.authorize, &self.access.authorize)
-            })
+        let Some((owner, access)) = self.0 else {
+            // Target::read also returns None for unconfirmed sessions. These
+            // still own their source, including aliases on insensitive volumes.
+            let slot = app.try_state::<CoreState>().ok_or_else(denied)?;
+            let active = slot
+                .0
+                .lock()
+                .map_err(|_lock| denied())?
+                .extension_session()
+                .and_then(|session| session.mode.binding())
+                .map(|binding| binding.profile.clone());
+            if let Some(profile) = active {
+                require_distinct(home, &profile, name)?;
+            }
+            return Ok(None);
+        };
+        let live = Target::read(app).ok_or_else(denied)?;
+        if name != live.binding.profile
+            || live.owner != owner
+            || !Arc::ptr_eq(&live.access.authorize, &access.authorize)
         {
             return Err(denied());
         }
         let (text, _) = cold::read_profile(home, name, &|| true)?;
-        (self.access.authorize)(&self.binding)?;
+        (access.authorize)(&live.binding)?;
         let root = super::install::root(app).map_err(|_paths| denied())?;
-        Ok(Saving {
+        Ok(Some(Saving {
             store: Store::existing(&root)?.ok_or_else(denied)?,
             key: crate::core_manager::core::crypto::kernel_snapshot_key().ok_or_else(denied)?,
-            owner: self.owner.run.durable().map_err(|_session| denied())?,
-            binding: stamp(&self.binding)?,
-            original: self.binding.source_revision,
+            owner: owner.run.durable().map_err(|_session| denied())?,
+            binding: stamp(&live.binding)?,
+            original: live.binding.source_revision,
             previous: Sha256::digest(text.as_bytes()).into(),
             next,
-        })
+        }))
     }
+}
+
+fn require_distinct(home: &Path, active: &str, name: &str) -> io::Result<()> {
+    if active == name || home.join(active).canonicalize()? == home.join(name).canonicalize()? {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+#[test]
+fn inactive_save_requires_a_provably_distinct_entry() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    std::fs::write(home.join("active.yaml"), "current")?;
+    std::fs::write(home.join("other.yaml"), "other")?;
+    require_distinct(home, "active.yaml", "other.yaml")?;
+    for name in ["active.yaml", "ACTIVE.yaml", "missing.yaml"] {
+        assert!(require_distinct(home, "active.yaml", name).is_err());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("active.yaml", home.join("alias.yaml"))?;
+        assert!(require_distinct(home, "active.yaml", "alias.yaml").is_err());
+    }
+    Ok(())
 }
 
 impl Saving {
@@ -107,6 +149,7 @@ impl Saving {
     }
 
     pub(crate) fn finish(&mut self, home: &Path, name: &str) -> io::Result<()> {
+        #[cfg(unix)]
         std::fs::File::open(home)?.sync_all()?;
         let (text, _) = cold::read_profile(home, name, &|| true)?;
         let actual = Sha256::digest(text.as_bytes()).into();
@@ -160,15 +203,7 @@ impl Interrupted {
         let slot = app.state::<CoreState>();
         let state = slot.0.lock().ok()?;
         let session = state.extension_session()?;
-        let (Mode::Managed {
-            binding, access, ..
-        }
-        | Mode::Routed {
-            binding, access, ..
-        }) = &session.mode
-        else {
-            return None;
-        };
+        let (binding, access) = session.mode.refresh_access()?;
         if session.snapshot != snapshot
             || state.run_ref() != Some(session.owner.run)
             || !Arc::ptr_eq(&access.authorize, &expected.authorize)
@@ -301,13 +336,6 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    pub(crate) fn save(&self) -> ScheduledSave {
-        ScheduledSave {
-            owner: self.owner,
-            binding: self.binding.clone(),
-            access: self.access.clone(),
-        }
-    }
     fn ruleset(&self, app: &AppHandle) -> Option<Arc<zephyr_kernel::managed::AuditedConfig>> {
         let slot = app.try_state::<CoreState>()?;
         let state = slot.0.lock().ok()?;
@@ -328,15 +356,7 @@ impl Target {
         if state.run_ref() != Some(owner.run) || state.runtime_reload_unconfirmed() {
             return None;
         }
-        let (Mode::Managed {
-            binding, access, ..
-        }
-        | Mode::Routed {
-            binding, access, ..
-        }) = &session.mode
-        else {
-            return None;
-        };
+        let (binding, access) = session.mode.refresh_access()?;
         Some(Self {
             owner,
             binding: binding.clone(),
