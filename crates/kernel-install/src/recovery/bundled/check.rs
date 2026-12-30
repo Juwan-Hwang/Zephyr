@@ -11,8 +11,12 @@ use crate::{
 };
 use sha2::Digest as _;
 use std::{
-    collections::BTreeMap, fs, io, os::unix::fs::MetadataExt as _, path::Path, process::Command,
-    sync::Arc,
+    collections::BTreeMap,
+    fs, io,
+    os::unix::fs::MetadataExt as _,
+    path::Path,
+    process::Command,
+    sync::{Arc, Mutex, MutexGuard},
 };
 use zephyr_kernel::{mihomo::RollbackPorts, Kernel, LaunchMode};
 
@@ -324,8 +328,15 @@ impl BundledCheck {
 pub struct BundledDelivery {
     check: BundledCheck,
     file: BundledRunFile,
-    staged: Option<Trial>,
     startup: Arc<Startup>,
+}
+
+enum RunFileState {
+    Missing(Trial),
+    Publishing,
+    Pinned(ProviderFile),
+    Trial(Trial),
+    Retired,
 }
 
 /// The handoff owner retains this receipt even if startup fails after
@@ -333,31 +344,53 @@ pub struct BundledDelivery {
 #[derive(Clone)]
 pub struct BundledRunFile {
     launch: Arc<BundledLaunch>,
-    pin: Arc<std::sync::OnceLock<ProviderFile>>,
-    trial: Arc<std::sync::Mutex<Option<Trial>>>,
+    state: Arc<Mutex<RunFileState>>,
 }
 
 impl BundledRunFile {
+    fn state(&self) -> io::Result<MutexGuard<'_, RunFileState>> {
+        self.state.lock().map_err(|_lock| invalid())
+    }
+
+    fn confirm(&self) -> io::Result<()> {
+        let paths = self.launch.paths();
+        match &*self.state()? {
+            RunFileState::Pinned(file) => {
+                file.require_private()?;
+                ProviderFile::confirm_batch(std::slice::from_ref(file), &paths.home)
+            }
+            RunFileState::Missing(staged) | RunFileState::Trial(staged) => {
+                staged.confirm()?;
+                match paths.rendered.symlink_metadata() {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    _ => Err(invalid()),
+                }
+            }
+            RunFileState::Publishing | RunFileState::Retired => Err(invalid()),
+        }
+    }
+
     /// A draft appearing during observation invalidates promotion.
     pub fn confirm_trial(&self) -> io::Result<()> {
         self.launch.confirm()?;
-        let paths = self.launch.paths();
-        if paths.rendered.try_exists()? || paths.rendered.is_symlink() {
+        if !matches!(*self.state()?, RunFileState::Trial(_)) {
             return Err(invalid());
         }
-        let guard = self.trial.lock().map_err(|_lock| invalid())?;
-        guard.as_ref().ok_or_else(invalid)?.confirm()
+        self.confirm()
     }
 
     /// The process starts from the separate controller-only file. Until the
     /// journal releases the transition, no trial can occupy the ordinary path.
     pub fn publish_after_promotion(&self) -> io::Result<()> {
-        let trial = self
-            .trial
-            .lock()
-            .map_err(|_lock| invalid())?
-            .take()
-            .ok_or_else(invalid)?;
+        let mut state = self.state()?;
+        if !matches!(*state, RunFileState::Trial(_)) {
+            return Err(invalid());
+        }
+        let RunFileState::Trial(trial) = std::mem::replace(&mut *state, RunFileState::Retired)
+        else {
+            return Err(invalid());
+        };
+        drop(state);
         self.launch.confirm()?;
         let paths = self.launch.paths();
         trial.publish(&self.launch.installed.home, &paths.rendered)
@@ -365,11 +398,15 @@ impl BundledRunFile {
 
     /// Only after confirmed retirement, under the configuration writer.
     pub fn retire(&self) -> io::Result<()> {
-        if let Some(file) = self.pin.get() {
-            self.launch.confirm()?;
-            file.retire_private(&self.launch.paths().home)?;
+        let mut state = self.state()?;
+        match std::mem::replace(&mut *state, RunFileState::Retired) {
+            RunFileState::Pinned(file) => {
+                self.launch.confirm()?;
+                file.retire_private(&self.launch.paths().home)
+            }
+            RunFileState::Missing(_) | RunFileState::Trial(_) => Ok(()),
+            RunFileState::Publishing | RunFileState::Retired => Err(invalid()),
         }
-        Ok(())
     }
 }
 
@@ -390,31 +427,22 @@ impl BundledCheck {
     /// A different draft blocks the operation while the old process is live.
     pub fn bind(self, active: &dyn Fn() -> bool) -> io::Result<BundledDelivery> {
         self.confirm()?;
-        let pin = match self.pin(active) {
-            Ok(file) => std::sync::OnceLock::from(file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => std::sync::OnceLock::new(),
+        let state = match self.pin(active) {
+            Ok(file) => RunFileState::Pinned(file),
+            // Discover missing anonymous file support before retirement.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => RunFileState::Missing(
+                Trial::new(&self.launch.installed.home, Arc::clone(&self.delivered))?,
+            ),
             Err(error) => return Err(error),
         };
         let file = BundledRunFile {
             launch: Arc::clone(&self.launch),
-            pin: Arc::new(pin),
-            trial: Arc::default(),
-        };
-        // Discover missing O_TMPFILE or memfd support before retirement.
-        // Do not fall back to a named file on unsupported filesystems.
-        let staged = if file.pin.get().is_none() {
-            Some(Trial::new(
-                &self.launch.installed.home,
-                Arc::clone(&self.delivered),
-            )?)
-        } else {
-            None
+            state: Arc::new(Mutex::new(state)),
         };
         let startup = Arc::new(Startup::new(self.ports.closed())?);
         let delivery = BundledDelivery {
             check: self,
             file,
-            staged,
             startup,
         };
         delivery.confirm()?;
@@ -442,9 +470,13 @@ impl BundledDelivery {
             return Err(invalid());
         }
         *last = Startup::PATH.into();
-        let plan = ControllerOnly { startup, command };
+        let plan = ControllerOnly {
+            startup,
+            command,
+            file: self.file.clone(),
+        };
         plan.confirm()?;
-        self.confirm()?;
+        self.check.confirm()?;
         Ok(plan)
     }
 
@@ -466,25 +498,7 @@ impl BundledDelivery {
     pub fn confirm(&self) -> io::Result<()> {
         self.check.confirm()?;
         self.startup.confirm()?;
-        if let Some(staged) = &self.staged {
-            staged.confirm()?;
-        }
-        let paths = self.check.launch.paths();
-        {
-            let guard = self.file.trial.lock().map_err(|_lock| invalid())?;
-            if let Some(trial) = guard.as_ref() {
-                trial.confirm()?;
-            }
-        }
-        if let Some(file) = self.file.pin.get() {
-            file.require_private()?;
-            ProviderFile::confirm_batch(std::slice::from_ref(file), &paths.home)
-        } else {
-            match paths.rendered.symlink_metadata() {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                _ => Err(invalid()),
-            }
-        }
+        self.file.confirm()
     }
 
     /// Recheck the original parents and retain strict admission semantics
@@ -507,7 +521,7 @@ impl BundledDelivery {
     /// A new target is not an ordinary fallback. Keep its original bytes in
     /// a private transaction file even after the controller opens listeners.
     pub fn require_trial_slot(&self) -> io::Result<()> {
-        if self.file.pin.get().is_some() {
+        if !matches!(*self.file.state()?, RunFileState::Missing(_)) {
             return Err(invalid());
         }
         self.confirm()
@@ -530,23 +544,40 @@ impl BundledDelivery {
             }
         }
         self.confirm()?;
-        if self.file.pin.get().is_none() {
-            let paths = self.check.launch.paths();
-            let home = &self.check.launch.installed.home;
-            if !active() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            let staged = self.staged.take().ok_or_else(invalid)?;
-            if trial {
-                *self.file.trial.lock().map_err(|_lock| invalid())? = Some(staged);
-                return self.confirm();
-            }
-            staged.publish(home, &paths.rendered)?;
+        if !active() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let mut state = self.file.state()?;
+        if !trial && matches!(*state, RunFileState::Pinned(_)) {
+            drop(state);
+            return self.confirm();
+        }
+        if !matches!(*state, RunFileState::Missing(_)) {
+            return Err(invalid());
+        }
+        let RunFileState::Missing(staged) =
+            std::mem::replace(&mut *state, RunFileState::Publishing)
+        else {
+            return Err(invalid());
+        };
+        if trial {
+            *state = RunFileState::Trial(staged);
+            drop(state);
+        } else {
+            // Invalidate all clones while publishing. Do not run the caller's
+            // cancellation callback with the receipt locked during pinning.
+            drop(state);
+            let launch = &self.check.launch;
+            staged.publish(&launch.installed.home, &launch.paths().rendered)?;
             let pinned = self.check.pin(active)?;
             if !pinned.same_file(staged.file())? {
                 return Err(invalid());
             }
-            self.file.pin.set(pinned).map_err(|_existing| invalid())?;
+            let mut state = self.file.state()?;
+            if !matches!(*state, RunFileState::Publishing) {
+                return Err(invalid());
+            }
+            *state = RunFileState::Pinned(pinned);
         }
         self.confirm()
     }
@@ -556,9 +587,10 @@ impl BundledDelivery {
         if self.check.files.values().any(|pin| !pin.installed()) {
             return Err(invalid());
         }
-        if self.file.pin.get().is_none()
-            && self.file.trial.lock().map_err(|_lock| invalid())?.is_none()
-        {
+        if !matches!(
+            *self.file.state()?,
+            RunFileState::Pinned(_) | RunFileState::Trial(_)
+        ) {
             return Err(invalid());
         }
         self.confirm()?;
@@ -569,16 +601,19 @@ impl BundledDelivery {
 pub struct ControllerOnly {
     startup: Arc<Startup>,
     command: zephyr_kernel::LaunchSpec,
+    file: BundledRunFile,
 }
 
 impl ControllerOnly {
     pub fn confirm(&self) -> io::Result<()> {
+        self.file.confirm()?;
         self.startup.confirm()
     }
 
     /// stdin holds the primary lease. The other inherited descriptor is
     /// sealed against writes, including any attempted diagnostic output.
     pub fn startup_stderr(&self) -> io::Result<fs::File> {
+        self.file.confirm()?;
         self.startup.reader()
     }
 

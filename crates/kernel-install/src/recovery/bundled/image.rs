@@ -425,8 +425,29 @@ mod tests {
         text: &str,
         bind: impl Fn() -> io::Result<crate::recovery::BundledDelivery>,
     ) -> io::Result<()> {
+        let mut missing = bind()?;
+        let receipt = missing.run_file().clone();
+        receipt.retire()?;
+        assert!(missing.install(&|| true).is_err());
+        assert!(missing.install_trial(&|| true).is_err());
+        assert!(!draft.try_exists()?);
+
+        let mut cancelled = bind()?;
+        let receipt = cancelled.run_file().clone();
+        cancelled.install_trial(&|| true)?;
+        let startup = cancelled.controller_only(&|| true)?;
+        assert!(cancelled.install_trial(&|| true).is_err());
+        receipt.confirm_trial()?;
+        receipt.retire()?;
+        assert!(startup.confirm().is_err());
+        assert!(startup.startup_stderr().is_err());
+        assert!(cancelled.installed().is_err());
+        assert!(cancelled.run_file().publish_after_promotion().is_err());
+        assert!(!draft.try_exists()?);
+
         for content in [text.as_bytes(), b"new draft"] {
             let mut trial = bind()?;
+            let receipt = trial.run_file().clone();
             trial.install_trial(&|| true)?;
             trial.run_file().confirm_trial()?;
             assert!(!draft.try_exists()?);
@@ -435,11 +456,40 @@ mod tests {
             assert!(trial.run_file().publish_after_promotion().is_err());
             assert_eq!(std::fs::read(draft)?, content);
             std::fs::remove_file(draft)?;
+            assert!(receipt.publish_after_promotion().is_err());
+            assert!(trial.confirm().is_err());
         }
         let mut trial = bind()?;
+        let receipt = trial.run_file().clone();
         trial.install_trial(&|| true)?;
         trial.run_file().publish_after_promotion()?;
+        assert!(receipt.retire().is_err());
         assert_eq!(std::fs::read(draft)?, text.as_bytes());
+        std::fs::remove_file(draft)?;
+        assert!(receipt.publish_after_promotion().is_err());
+        assert!(trial.install(&|| true).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn retire_pinned(
+        draft: &std::path::Path,
+        mut delivery: crate::recovery::BundledDelivery,
+    ) -> io::Result<()> {
+        let receipt = delivery.run_file().clone();
+        delivery.install(&|| receipt.confirm_trial().is_err())?;
+        let startup = delivery.controller_only(&|| true)?;
+        assert!(draft.try_exists()?);
+        assert!(receipt.publish_after_promotion().is_err());
+        delivery.installed()?;
+        receipt.retire()?;
+        assert!(!draft.try_exists()?);
+        assert!(startup.confirm().is_err());
+        assert!(delivery.installed().is_err());
+        assert!(delivery.install(&|| true).is_err());
+        crate::write_new_private_file(draft, b"replacement")?;
+        assert!(delivery.run_file().retire().is_err());
+        assert_eq!(std::fs::read(draft)?, b"replacement");
         std::fs::remove_file(draft)
     }
 
@@ -575,6 +625,7 @@ mod tests {
         assert_eq!(fs::read(draft)?, b"unapplied");
         fs::remove_file(draft)?;
         trial_publication(draft, text, || prepare(text, &pins)?.bind(&|| true))?;
+        retire_pinned(draft, prepare(text, &pins)?.bind(&|| true)?)?;
         let mut delivery = prepare(text, &pins)?.bind(&|| true)?;
         assert!(delivery.installed().is_err());
         assert!(delivery.install(&|| false).is_err());
