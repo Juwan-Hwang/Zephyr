@@ -21,6 +21,7 @@ pub struct BundledSelections {
     mode: Mode,
     choices: Arc<Choices>,
     revision: [u8; 32],
+    removed_speed: bool,
 }
 
 impl BundledSelections {
@@ -51,7 +52,64 @@ impl BundledSelections {
             mode,
             choices,
             revision: Sha256::digest(bytes).into(),
+            removed_speed: false,
         })
+    }
+
+    /// Project only the switch from an ordinary proxy to a device-only host.
+    /// The desktop must obtain consent to close the local proxy ports. The
+    /// resulting delivery still needs the full route, DNS and host audits.
+    #[must_use]
+    pub fn into_private_tun(
+        mut self,
+        speed: Option<&crate::mihomo::SpeedTest<'_>>,
+    ) -> Option<Self> {
+        use crate::mihomo::{speed, RollbackPorts};
+        let ports = RollbackPorts::for_host(self.target.as_bytes(), speed)?;
+        let mut doc: Value = serde_yaml::from_slice(ports.closed()).ok()?;
+        let root = doc.as_mapping_mut()?;
+        if root.contains_key("<<")
+            || root
+                .get("allow-lan")
+                .is_some_and(|v| v.as_bool() != Some(false))
+        {
+            return None;
+        }
+        if let Some(proof) = speed {
+            let source = serde_yaml::from_str(&self.target).ok()?;
+            if !proof.isolated(&self.target)
+                || self
+                    .choices
+                    .selections()
+                    .values()
+                    .any(|pin| pin == speed::GROUP)
+            {
+                return None;
+            }
+            let index = speed::owned(&source, proof)?;
+            root.get_mut("proxy-groups")?
+                .as_sequence_mut()?
+                .remove(index);
+            self.removed_speed = true;
+        }
+        let tun = root.get_mut("tun")?.as_mapping_mut()?;
+        if tun.get("enable")?.as_bool()? || !tun.get("strict-route")?.as_bool()? {
+            return None;
+        }
+        tun.insert(Value::from("enable"), Value::Bool(true));
+        let text = serde_yaml::to_string(&doc).ok()?;
+        if serde_yaml::from_str::<Value>(&text).ok()? != doc {
+            return None;
+        }
+        self.target = text.into();
+        self.target_digest = Sha256::digest(self.target.as_bytes()).into();
+        self.revision = Sha256::new()
+            .chain_update(b"zephyr/bundled-device-switch/v1")
+            .chain_update(self.revision)
+            .chain_update(self.target_digest)
+            .finalize()
+            .into();
+        Some(self)
     }
 
     #[must_use]
@@ -84,7 +142,7 @@ impl BundledSelections {
             .map(|(i, value)| Some((value.get("name")?.as_str()?, (i, value))))
             .collect::<Option<BTreeMap<_, _>>>()?;
         let mut pins = self.choices.selections();
-        if managed.2.is_some() {
+        if self.removed_speed || managed.2.is_some() {
             pins.remove(crate::singbox::speed::GROUP)?;
         }
         let mut visited = BTreeSet::new();

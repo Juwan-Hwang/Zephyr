@@ -1606,17 +1606,109 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn bundled_choices_require_same_source_mode_and_complete_dialer_path() -> Result<(), PathIssue>
-    {
-        use crate::{control::Mode, managed::BundledSelections, mihomo::Choices};
-        use std::sync::Arc;
-        let body = r#"{"proxies":{
+    const BUNDLED_SAMPLE: &str = r#"{"proxies":{
             "GLOBAL":{"name":"GLOBAL","type":"Selector","provider-name":"","dialer-proxy":"","all":["DIRECT","G"],"now":"G"},
             "G":{"name":"G","type":"Selector","provider-name":"","dialer-proxy":"","all":["A","DIRECT"],"now":"A"},
             "A":{"name":"A","type":"Socks5","provider-name":"","dialer-proxy":"B"},
             "B":{"name":"B","type":"Socks5","provider-name":"","dialer-proxy":""},
             "DIRECT":{"name":"DIRECT","type":"Direct","provider-name":"","dialer-proxy":""}}}"#;
+
+    #[test]
+    fn bundled_device_switch_binds_closed_ports_and_live_paths() -> Result<(), PathIssue> {
+        use crate::{control::Mode, managed::BundledSelections, mihomo::Choices};
+        let ordinary = format!("{SOURCE}tun: {{enable: false, strict-route: true, dns-hijack: ['any:53','tcp://any:53']}}\n");
+        let body = BUNDLED_SAMPLE;
+        let bind = |doc: &str, sample: &str| {
+            let choices = Choices::read(doc, sample.as_bytes(), br#"{"providers":{}}"#)?;
+            BundledSelections::bind("a", doc, Mode::Global, choices.into())
+        };
+        let original = bind(&ordinary, body).ok_or(PathIssue::Graph)?;
+        let projected = bind(&ordinary, body)
+            .and_then(|live| live.into_private_tun(None))
+            .ok_or(PathIssue::Graph)?;
+        let target = projected.target_source();
+        assert_ne!(original.revision(), projected.revision());
+        assert!(bound(&target)?.finish_bundled(&original).is_err());
+        assert!(bound(&ordinary)?.finish_bundled(&projected).is_err());
+        assert!(bound(&target.replace("MATCH,G", "MATCH,DIRECT"))?
+            .finish_bundled(&projected)
+            .is_err());
+        let (audit, selected) = bound(&target)?
+            .finish_bundled(&projected)
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert!(audit.private_tun().is_some_and(|tun| tun.strict_route));
+        assert_eq!(audit.modes().initial(), Mode::Global.as_str());
+        assert_eq!(selected.len(), 2);
+        assert!(selected
+            .iter()
+            .any(|s| s.pair().group == "G" && s.pair().member == "A"));
+        for rejected in [
+            ordinary.replace("strict-route: true", "strict-route: false"),
+            ordinary.replace("enable: false", "enable: true"),
+            format!("{ordinary}allow-lan: true\n"),
+            format!("{ordinary}listeners: [{{type: mixed, port: 1080}}]\n"),
+        ] {
+            assert!(bind(&rejected, body)
+                .and_then(|s| s.into_private_tun(None))
+                .is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bundled_device_switch_removes_only_isolated_host_diagnostics() -> Result<(), PathIssue> {
+        use crate::{
+            control::Mode,
+            managed::BundledSelections,
+            mihomo::{Choices, SpeedTest},
+        };
+        let group = "{name: ZEPHYR-SPEED-TEST, type: select, include-all: true, exclude-type: 'Direct|Compatible|Pass', proxies: [REJECT], hidden: true, x-zephyr-owner: host}";
+        let ordinary = SOURCE.replace("proxy-groups: [", &format!("proxy-groups: [{group}, "));
+        let source = format!("{ordinary}tun: {{enable: false, strict-route: true, dns-hijack: ['any:53','tcp://any:53']}}\nlisteners: [{{name: zephyr-speed-test, type: mixed, listen: 127.0.0.1, port: 12345, proxy: ZEPHYR-SPEED-TEST, udp: false, users: [{{username: user, password: private}}]}}]\n");
+        let proof = SpeedTest {
+            owner: "host",
+            username: "user",
+            password: "private",
+            port: 12345,
+        };
+        let sample = BUNDLED_SAMPLE.replace(r#""GLOBAL":{"#,
+            r#""ZEPHYR-SPEED-TEST":{"name":"ZEPHYR-SPEED-TEST","type":"Selector","provider-name":"","dialer-proxy":"","all":["A"],"now":"A"},"GLOBAL":{"#);
+        let project = |doc: &str, response: &str| {
+            let choices = Choices::read(doc, response.as_bytes(), br#"{"providers":{}}"#)?;
+            BundledSelections::bind("a", doc, Mode::Rule, choices.into())?
+                .into_private_tun(Some(&proof))
+        };
+        let verified = project(&source, &sample).ok_or(PathIssue::Graph)?;
+        let target = verified.target_source();
+        assert!(!target.contains("ZEPHYR-SPEED-TEST") && !target.contains("private"));
+        let (config, pins) = bound(&target)?
+            .finish_bundled(&verified)
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert_eq!(pins.len(), 2);
+        assert!(config.private_tun().is_some());
+        assert!(project(&source.replace("private", "changed"), &sample).is_none());
+        assert!(project(
+            &source.replace("MATCH,G", "MATCH,ZEPHYR-SPEED-TEST"),
+            &sample
+        )
+        .is_none());
+        assert!(project(
+            &source,
+            &sample.replace(
+                r#""G"],"now":"G""#,
+                r#""ZEPHYR-SPEED-TEST"],"now":"ZEPHYR-SPEED-TEST""#
+            )
+        )
+        .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn bundled_choices_require_same_source_mode_and_complete_dialer_path() -> Result<(), PathIssue>
+    {
+        use crate::{control::Mode, managed::BundledSelections, mihomo::Choices};
+        use std::sync::Arc;
+        let body = BUNDLED_SAMPLE;
         let read = |text, sample: &str| {
             Choices::read(text, sample.as_bytes(), br#"{"providers":{}}"#)
                 .map(Arc::new)
