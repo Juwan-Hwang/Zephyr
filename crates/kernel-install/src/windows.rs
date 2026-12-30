@@ -300,9 +300,7 @@ pub(super) fn cache_identity(file: &File) -> io::Result<(u64, u64)> {
 
 #[cfg(feature = "singbox")]
 pub(super) fn remove_cache_link(path: &Path, expected: (u64, u64)) -> io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
-    };
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
     let link = File::options()
         .access_mode(DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -311,6 +309,13 @@ pub(super) fn remove_cache_link(path: &Path, expected: (u64, u64)) -> io::Result
     if cache_identity(&link)? != expected {
         return Err(denied());
     }
+    dispose(&link)
+}
+
+pub(super) fn dispose(link: &File) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     let size = u32::try_from(std::mem::size_of_val(&disposition)).map_err(io::Error::other)?;
     // SAFETY: the handle has DELETE and refers to the checked candidate name.
@@ -322,6 +327,59 @@ pub(super) fn remove_cache_link(path: &Path, expected: (u64, u64)) -> io::Result
             ptr::from_ref(&disposition).cast(),
             size,
         )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(super) fn create_for_delivery(path: &Path) -> io::Result<File> {
+    use windows_sys::Win32::{
+        Foundation::GENERIC_WRITE,
+        Storage::FileSystem::{DELETE, WRITE_DAC},
+    };
+    File::options()
+        .access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | DELETE)
+        .share_mode(0)
+        .create_new(true)
+        .open(path)
+}
+
+/// Keep the exclusive source handle through the rename. The zeroed flags
+/// deliberately forbid replacement, including an identical concurrent draft.
+pub(super) fn publish_delivery(file: &File, target: &Path) -> io::Result<()> {
+    use std::mem::{offset_of, size_of, size_of_val};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
+    };
+    let name: Vec<_> = target.as_os_str().encode_wide().collect();
+    if !target.is_absolute() || name.contains(&0) || name.len() >= 32768 {
+        return Err(denied());
+    }
+    let bytes = size_of_val(name.as_slice());
+    let len = size_of::<FILE_RENAME_INFO>() + bytes;
+    let mut buffer = vec![0_usize; len.div_ceil(size_of::<usize>())];
+    let start = buffer.as_mut_ptr().cast::<u8>();
+    let header = FILE_RENAME_INFO {
+        FileNameLength: u32::try_from(bytes).map_err(io::Error::other)?,
+        ..Default::default()
+    };
+    // SAFETY: usize provides pointer alignment for FILE_RENAME_INFO and the
+    // allocation has room for its entire header plus the variable UTF-16 tail.
+    unsafe { start.cast::<FILE_RENAME_INFO>().write(header) };
+    // SAFETY: the separate source contains exactly `bytes` initialized bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            name.as_ptr().cast::<u8>(),
+            start.wrapping_add(offset_of!(FILE_RENAME_INFO, FileName)),
+            bytes,
+        );
+    }
+    let size = u32::try_from(len).map_err(io::Error::other)?;
+    // SAFETY: the handle has DELETE access and buffer stays alive for the call.
+    if unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfo, start.cast(), size)
     } == 0
     {
         return Err(io::Error::last_os_error());

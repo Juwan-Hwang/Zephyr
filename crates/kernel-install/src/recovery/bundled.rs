@@ -8,7 +8,6 @@ pub use check::ProbeLaunch;
 #[cfg(target_os = "linux")]
 pub use check::{BundledCheck, BundledDelivery, BundledRunFile};
 mod image;
-#[cfg(target_os = "linux")]
 mod missing;
 pub use image::{BundledImage, BundledReplay, BundledSource};
 

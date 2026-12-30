@@ -1,11 +1,12 @@
 //! A missing leaf may be restored from an authenticated copy only after
 //! retirement. Never replace a draft or create an unverified parent tree.
-use crate::{invalid, private::identity, provider_file::open_below, ProviderFile};
+use super::directory_id;
+use crate::{invalid, provider_file::open_below, ProviderFile};
+use aes_gcm::aead::Generate as _;
 use sha2::{Digest as _, Sha256};
 use std::{
     fs::File,
     io::{self, Write as _},
-    os::{fd::AsRawFd as _, unix::fs::MetadataExt as _},
     path::Path,
 };
 
@@ -15,7 +16,9 @@ pub(super) struct Leaf {
     digest: [u8; 32],
 }
 
+#[cfg(unix)]
 fn parent(home: &Path, relative: &str) -> io::Result<File> {
+    use std::os::unix::fs::MetadataExt as _;
     let dir = if let Some((path, _)) = relative.rsplit_once('/') {
         open_below(home, path)?
     } else {
@@ -29,6 +32,100 @@ fn parent(home: &Path, relative: &str) -> io::Result<File> {
         return Err(invalid());
     }
     Ok(dir)
+}
+
+#[cfg(windows)]
+fn parent(home: &Path, relative: &str) -> io::Result<File> {
+    crate::provider_file::held_path(home, relative)?
+        .parent()?
+        .try_clone()
+}
+
+fn staging_name() -> io::Result<String> {
+    let id = <[u8; 16]>::try_generate().map_err(|_rng| invalid())?;
+    Ok(format!(".restore-{}", hex::encode(id)))
+}
+
+// Work relative to the original descriptor even if an ancestor is renamed.
+// Never remove a replacement that has taken over the staging name.
+#[cfg(unix)]
+fn publish(
+    dir: &File,
+    relative: &str,
+    bytes: &[u8],
+    ready: impl FnOnce() -> io::Result<()>,
+) -> io::Result<File> {
+    use crate::private::identity;
+    use rustix::fs::{openat, renameat_with, unlinkat, AtFlags, Mode, OFlags, RenameFlags};
+    let leaf = relative.rsplit('/').next().ok_or_else(invalid)?;
+    let name = staging_name()?;
+    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let mut file = File::from(openat(
+        dir,
+        &name,
+        flags | OFlags::CREATE | OFlags::EXCL | OFlags::RDWR,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let original = |held: &File| -> io::Result<bool> {
+        let current = File::from(openat(dir, &name, flags | OFlags::RDONLY, Mode::empty())?);
+        Ok(identity(&current)? == identity(held)?)
+    };
+    let result = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        ready()?;
+        if !original(&file)? {
+            return Err(invalid());
+        }
+        renameat_with(dir, &name, dir, leaf, RenameFlags::NOREPLACE)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if original(&file).unwrap_or(false) {
+            let _ = unlinkat(dir, &name, AtFlags::empty());
+        }
+        return Err(error);
+    }
+    dir.sync_all()?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn publish(
+    dir: &File,
+    home: &Path,
+    relative: &str,
+    bytes: &[u8],
+    ready: impl FnOnce() -> io::Result<()>,
+) -> io::Result<File> {
+    use crate::{provider_file::held_path, windows};
+    let target = held_path(home, relative)?;
+    if directory_id(target.parent()?)? != directory_id(dir)? {
+        return Err(invalid());
+    }
+    let temp = target.path.with_file_name(staging_name()?);
+    let mut file = windows::create_for_delivery(&temp)?;
+    let result = (|| {
+        windows::protect(&file)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        ready()?;
+        target.confirm()?;
+        windows::verify_file(&file)?;
+        windows::publish_delivery(&file, &target.path)
+    })();
+    if let Err(error) = result {
+        windows::dispose(&file)?;
+        return Err(error);
+    }
+    let id = windows::verify_provider(&file)?;
+    file.sync_all()?;
+    drop(file);
+    let current = open_below(home, relative)?;
+    if windows::verify_provider(&current)? != id {
+        return Err(invalid());
+    }
+    Ok(current)
 }
 
 impl Leaf {
@@ -64,7 +161,7 @@ impl Leaf {
     }
 
     pub(super) fn confirm(&self, home: &Path, relative: &str) -> io::Result<()> {
-        if identity(&self.parent)? != identity(&parent(home, relative)?)? {
+        if directory_id(&self.parent)? != directory_id(&parent(home, relative)?)? {
             return Err(invalid());
         }
         if let Some(file) = &self.live {
@@ -90,25 +187,24 @@ impl Leaf {
         if !active() || bytes.is_empty() || <[u8; 32]>::from(Sha256::digest(bytes)) != self.digest {
             return Err(invalid());
         }
-        // Resolve both paths through the held directory. A parent rename
-        // cannot redirect either the write or the no-replace publication.
-        let dir = std::path::PathBuf::from(format!("/proc/self/fd/{}", self.parent.as_raw_fd()));
-        let leaf = relative.rsplit('/').next().ok_or_else(invalid)?;
-        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-        temp.write_all(bytes)?;
-        temp.as_file().sync_all()?;
-        self.confirm(home, relative)?;
-        if !active() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let installed = temp
-            .persist_noclobber(dir.join(leaf))
-            .map_err(|e| e.error)?;
-        self.parent.sync_all()?;
+        let installed = publish(
+            &self.parent,
+            #[cfg(windows)]
+            home,
+            relative,
+            bytes,
+            || {
+                self.confirm(home, relative)?;
+                if !active() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            },
+        )?;
         let file = ProviderFile::verify(home, relative, self.digest, active)?;
         file.require_private()?;
         if !file.same_file(&installed)?
-            || identity(&self.parent)? != identity(&parent(home, relative)?)?
+            || directory_id(&self.parent)? != directory_id(&parent(home, relative)?)?
         {
             return Err(invalid());
         }
@@ -120,8 +216,39 @@ impl Leaf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
+    use std::fs;
 
+    #[test]
+    fn late_cancellation_or_concurrent_draft_never_publishes_the_copy() -> io::Result<()> {
+        use std::cell::Cell;
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let rules = home.join("rules");
+        fs::create_dir(&rules)?;
+        let name = "rules/local.yaml";
+        let path = home.join(name);
+        let bytes = b"protected rules";
+        let mut leaf = Leaf::pin(home, name, Sha256::digest(bytes).into(), None)?;
+        let first = Cell::new(true);
+        let cancelled = leaf.install(home, name, bytes, &|| first.replace(false));
+        assert!(matches!(cancelled, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+        assert_eq!(rules.read_dir()?.count(), 0);
+        first.set(true);
+        let competing = leaf.install(home, name, bytes, &|| {
+            first.replace(false) || fs::write(&path, b"draft").is_ok()
+        });
+        assert!(competing.is_err());
+        assert_eq!(fs::read(&path)?, b"draft");
+        assert_eq!(rules.read_dir()?.count(), 1);
+        fs::remove_file(&path)?;
+        leaf.install(home, name, bytes, &|| true)?;
+        leaf.confirm(home, name)?;
+        assert_eq!(fs::read(&path)?, bytes);
+        assert_eq!(rules.read_dir()?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn hot_restore_only_rebinds_absence_under_the_held_parent() -> io::Result<()> {
         let root = tempfile::tempdir()?;
@@ -152,8 +279,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_the_pinned_missing_leaf_can_be_published() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
         let root = tempfile::tempdir()?;
         let home = root.path();
         let bytes = b"protected rules";

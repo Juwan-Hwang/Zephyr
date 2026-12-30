@@ -46,11 +46,31 @@ pub(crate) fn open_below(home: &Path, relative: &str) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-pub(crate) fn open_below(home: &Path, relative: &str) -> io::Result<File> {
-    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+pub(crate) struct HeldPath {
+    pub(crate) path: std::path::PathBuf,
+    directories: Vec<File>,
+}
+
+#[cfg(windows)]
+impl HeldPath {
+    pub(crate) fn parent(&self) -> io::Result<&File> {
+        self.directories.last().ok_or_else(invalid)
+    }
+
+    pub(crate) fn confirm(&self) -> io::Result<()> {
+        for directory in &self.directories {
+            crate::windows::directory_identity(directory)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn held_path(home: &Path, relative: &str) -> io::Result<HeldPath> {
+    use std::os::windows::fs::OpenOptionsExt as _;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ,
     };
     let components = components(relative)?;
     let (last, parents) = components.split_last().ok_or_else(invalid)?;
@@ -66,23 +86,27 @@ pub(crate) fn open_below(home: &Path, relative: &str) -> io::Result<File> {
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&path)?;
-        let meta = directory.metadata()?;
-        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(invalid());
-        }
+        crate::windows::directory_identity(&directory)?;
         held.push(directory);
     }
+    Ok(HeldPath {
+        path: path.join(last),
+        directories: held,
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn open_below(home: &Path, relative: &str) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    let held = held_path(home, relative)?;
     let file = File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path.join(last))?;
+        .open(&held.path)?;
     crate::windows::verify_provider(&file)?;
-    for parent in &held {
-        if parent.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(invalid());
-        }
-    }
+    held.confirm()?;
     Ok(file)
 }
 
@@ -256,7 +280,7 @@ impl Version {
 impl ProviderFile {
     /// The caller holds the configuration writer and has proved retirement.
     /// Move first, then check the displaced object before unlinking anything.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(crate) fn retire_private(&self, home: &Path) -> io::Result<()> {
         use rustix::fs::{renameat_with, RenameFlags};
         use std::os::unix::fs::MetadataExt as _;
@@ -298,12 +322,16 @@ impl ProviderFile {
         parent.sync_all()
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn same_file(&self, other: &File) -> io::Result<bool> {
         Ok(self.source.version == Version::read(other)?)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(windows)]
+    pub(crate) fn require_private(&self) -> io::Result<()> {
+        crate::windows::verify_file(&self.source.held)
+    }
+
+    #[cfg(unix)]
     pub(crate) fn require_private(&self) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt as _;
         let meta = self.source.held.metadata()?;
@@ -376,7 +404,7 @@ mod tests {
     use super::*;
     use std::{cell::Cell, fs};
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn retire_only_the_pinned_private_delivery() -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;

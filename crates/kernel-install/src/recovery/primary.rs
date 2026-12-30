@@ -97,7 +97,6 @@ fn exclusive(path: &Path) -> io::Result<File> {
 impl Store {
     /// Reserve the same primary slot for a restored bundled process as for
     /// extensions. Pass directly to stdin, never keep a parent-side copy.
-    #[cfg(target_os = "linux")]
     pub fn bundled_input(&self) -> io::Result<std::process::Stdio> {
         self.verify()?;
         Ok(exclusive(&self.root.join(PRIMARY))?.into())
@@ -146,6 +145,7 @@ mod tests {
         let path = store.root.join(PRIMARY);
         let child = primary_input(home.path())?;
         assert!(store.require_retired().is_err());
+        assert!(store.bundled_input().is_err());
         assert!(primary_input(home.path()).is_err());
         Store::request_stop(home.path())?;
         drop(store);
@@ -154,6 +154,11 @@ mod tests {
         let reopened = Store::acquire(home.path())?;
         assert_eq!(reopened.read()?, journal);
         assert!(reopened.stop_requested()?);
+        reopened.require_retired()?;
+        let restored = reopened.bundled_input()?;
+        assert!(primary_input(home.path()).is_err());
+        assert!(reopened.require_retired().is_err());
+        drop(restored);
         reopened.require_retired()?;
         drop(reopened);
         std::fs::remove_file(path)?;
