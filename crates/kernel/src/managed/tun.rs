@@ -56,7 +56,7 @@ impl TunPlan {
                 {
                     ipv6 = Some((ip, prefix));
                 }
-                _ => return None,
+                IpAddr::V4(_) | IpAddr::V6(_) => return None,
             }
         }
         Some(Self {
