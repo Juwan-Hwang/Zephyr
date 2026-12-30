@@ -22,6 +22,13 @@ pub(crate) enum Intent {
         run: crate::kernel::commands::ExpectedRun,
     },
     #[cfg(target_os = "linux")]
+    Version {
+        kind: KernelKind,
+        tag: String,
+        archive: String,
+        run: crate::kernel::commands::ExpectedRun,
+    },
+    #[cfg(target_os = "linux")]
     Select {
         group: usize,
         member: usize,
@@ -392,6 +399,7 @@ pub(super) async fn preflight(
         } => None,
         #[cfg(target_os = "linux")]
         Intent::Preference { run, .. }
+        | Intent::Version { run, .. }
         | Intent::Select { run, .. }
         | Intent::Switch { run, .. } => Some(run),
         _ => return Err(Blocked::UnsupportedTarget),
@@ -401,7 +409,9 @@ pub(super) async fn preflight(
         #[cfg(not(target_os = "linux"))]
         Intent::Check { kind } => Some(*kind),
         #[cfg(target_os = "linux")]
-        Intent::Check { kind } | Intent::Switch { kind, .. } => Some(*kind),
+        Intent::Check { kind } | Intent::Switch { kind, .. } | Intent::Version { kind, .. } => {
+            Some(*kind)
+        }
         #[cfg(target_os = "linux")]
         Intent::Preference { .. } | Intent::Select { .. } => None,
     };
@@ -432,6 +442,30 @@ async fn prepare(
     }
     let base = operation.base;
     let active = operation.work.observer();
+    #[cfg(target_os = "linux")]
+    if let Intent::Version {
+        kind, tag, archive, ..
+    } = intent
+    {
+        let host = app.clone();
+        let request = super::worker(move || {
+            super::profile::version_request(&host, base, kind, &tag, &archive, &active)
+        })
+        .await?;
+        let ready = operation.prepare(request, None).await?;
+        if let Some(reason) = ready
+            .managed
+            .as_ref()
+            .and_then(managed::Review::activation_blocker)
+        {
+            super::PreparedChange::cancel(
+                &app,
+                super::Uuid::parse_str(&ready.plan_id).map_err(|_id| Issue::Stale)?,
+            )?;
+            return Err(reason);
+        }
+        return Ok(ready);
+    }
     let request = super::worker(move || {
         if !active() {
             return Err(Issue::Cancelled);
@@ -445,7 +479,7 @@ async fn prepare(
         ) {
             let target = match &intent {
                 Intent::Preference { change, .. } => Target::Preference(change),
-                Intent::Select { .. } => return Err(Issue::Selection),
+                Intent::Select { .. } | Intent::Version { .. } => return Err(Issue::Selection),
                 Intent::Check { kind } | Intent::Switch { kind, .. } => Target::Exact(*kind),
             };
             let (mut request, _) = switch_request(&app, target, base, &active)?;
@@ -471,6 +505,30 @@ async fn prepare(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn version_preflight_requires_a_run_and_only_accepts_build_coordinates() {
+        let input = json!({
+            "action":"version", "kind":super::super::NATIVE, "tag":"v1.14.11",
+            "archive":"a".repeat(64), "run":{"session":"old", "instance":2, "apply":3}
+        });
+        assert!(serde_json::from_value::<Intent>(input.clone()).is_ok());
+        for field in [
+            "run",
+            "tag",
+            "archive",
+            "build",
+            "profile",
+            "source",
+            "files",
+            "privateUrls",
+        ] {
+            let mut bad = input.clone();
+            bad[field] = serde_json::Value::Null;
+            assert!(serde_json::from_value::<Intent>(bad).is_err());
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

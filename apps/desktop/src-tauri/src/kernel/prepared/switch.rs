@@ -137,16 +137,28 @@ impl Switch {
                 ..
             } => return Err(Issue::CheckOnly.into()),
         };
-        if request.intent != Intent::Activate {
-            return Err(Issue::CheckOnly.into());
-        }
         let base = change.base;
-        let (mut current, text) =
-            check::switch_request(app, check::Target::Exact(request.target), base, &|| {
-                claim.check().is_ok()
-            })?;
-        current.preference = request.preference;
-        cold::confirm_switch(app, &current)?;
+        let active = || claim.check().is_ok();
+        let (current, text) = match request.intent {
+            Intent::Restart if stale.is_empty() => {
+                let text = super::profile::version_text(app, base, request, &active)?;
+                (Arc::clone(request), text)
+            }
+            Intent::Activate => {
+                let (mut current, text) = check::switch_request(
+                    app,
+                    check::Target::Exact(request.target),
+                    base,
+                    &active,
+                )?;
+                current.preference = request.preference;
+                cold::confirm_switch(app, &current)?;
+                (Arc::new(current), text)
+            }
+            Intent::Reapply | Intent::Restart | Intent::Check => {
+                return Err(Issue::CheckOnly.into())
+            }
+        };
         change.require(Base::read(app)?, Some(&current))?;
         let dialog = Arc::clone(&previews.picker)
             .try_lock_owned()

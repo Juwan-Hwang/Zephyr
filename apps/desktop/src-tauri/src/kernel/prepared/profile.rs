@@ -286,6 +286,78 @@ pub(super) fn switch_request(
     prepare(app, Dispatch::Switch(requested), base, active)
 }
 
+fn running_binding(app: &AppHandle, base: Base) -> Result<providers::recovery::Binding, Issue> {
+    use crate::core_manager::core::session::Mode;
+    let state = app.state::<crate::core_manager::CoreState>();
+    let core = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
+    base.require(Base::capture(&core)?)?;
+    let session = core.extension_session().ok_or(Issue::Unconfirmed)?;
+    if Some(session.owner.run) != base.run {
+        return Err(Issue::Stale);
+    }
+    let binding = match &session.mode {
+        Mode::Managed { binding, .. } | Mode::Routed { binding, .. } => binding.clone(),
+        Mode::Native { .. } => return Err(Issue::Selection),
+    };
+    drop(core);
+    Ok(binding)
+}
+
+/// A version change uses the current profile and live choices like a refresh,
+/// but may replace only the build. Installing a release grants no such intent.
+pub(super) fn version_request(
+    app: &AppHandle,
+    base: Base,
+    kind: KernelKind,
+    tag: &str,
+    archive: &str,
+    active: &dyn Fn() -> bool,
+) -> Result<managed::Request, Issue> {
+    let binding = running_binding(app, base)?;
+    if binding.build.kind != kind || binding.build.archive_sha256 == archive {
+        return Err(Issue::Selection);
+    }
+    let selected =
+        super::install::selected_build(app, kind, tag, archive).map_err(|_invalid| Issue::Build)?;
+    let (mut request, _) = prepare(app, Dispatch::Refresh(&binding), base, active)?;
+    if request.source_revision != binding.source_revision {
+        return Err(Issue::RebuildProfile);
+    }
+    request.build = selected;
+    Ok(request)
+}
+
+pub(super) fn version_text(
+    app: &AppHandle,
+    base: Base,
+    request: &managed::Request,
+    active: &dyn Fn() -> bool,
+) -> Result<Arc<AcceptedText>, Issue> {
+    let binding = running_binding(app, base)?;
+    let previous = cold::receipt(
+        &super::install::root(app).map_err(|_root| Issue::Build)?,
+        &binding.build,
+    )
+    .map_err(|_invalid| Issue::Build)?;
+    if request.build == previous || request.source_revision != binding.source_revision {
+        return Err(Issue::Stale);
+    }
+    confirm(app, request)?;
+    plain_profile(app, &request.profile)?;
+    let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
+    let (original, _) = cold::read_profile(&paths.profiles_dir, &request.profile, active)
+        .map_err(|_io| Issue::Read)?;
+    if Sha256::digest(original.as_bytes()).as_slice() != request.source_revision {
+        return Err(Issue::Stale);
+    }
+    let mut text = AcceptedText::new(Arc::clone(&request.input.source));
+    text.profile = Some(Arc::new(ProfileSource {
+        name: request.profile.clone(),
+        original,
+    }));
+    Ok(Arc::new(text))
+}
+
 fn prepare(
     app: &AppHandle,
     dispatch: Dispatch<'_>,

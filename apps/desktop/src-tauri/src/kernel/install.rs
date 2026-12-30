@@ -318,6 +318,57 @@ pub(crate) fn root(app: &AppHandle) -> Result<PathBuf, &'static str> {
         .map_err(|_error| "KERNEL_STORE_UNAVAILABLE")
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn selected_build(
+    app: &AppHandle,
+    kind: KernelKind,
+    tag: &str,
+    archive: &str,
+) -> Result<Option<BuildReceipt>, Failure> {
+    let pin = pinned_plan(kind).map_err(|_manifest| Failure::Store)?;
+    if pin.version.raw == tag && pin.expected_sha256.as_str() == archive {
+        return Ok(None);
+    }
+    let store = app.state::<Installations>();
+    let state = store.0.lock().map_err(|_lock| Failure::Store)?;
+    let found = state
+        .installed_update(kind, tag, archive)
+        .ok_or(Failure::Corrupt)?;
+    drop(state);
+    let key = crate::core_manager::core::crypto::kernel_snapshot_key().ok_or(Failure::Store)?;
+    let directory = root(app).map_err(|_root| Failure::Store)?;
+    let sealed = BuildReceipt::restore_update(&directory, &key, kind, tag, archive)
+        .map_err(|_receipt| Failure::Corrupt)?;
+    (found == sealed)
+        .then_some(Some(sealed))
+        .ok_or(Failure::Corrupt)
+}
+
+#[cfg(target_os = "linux")]
+impl State {
+    fn installed_update(&self, kind: KernelKind, tag: &str, archive: &str) -> Option<BuildReceipt> {
+        self.updates
+            .get(&kind)?
+            .get(tag)
+            .filter(|entry| entry.last_present && entry.receipt.archive_sha256() == archive)
+            .map(|entry| entry.receipt.clone())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn active_archive(app: &AppHandle, kind: KernelKind) -> Option<String> {
+    use crate::core_manager::{core::session::Mode, CoreState};
+    let slot = app.try_state::<CoreState>()?;
+    let core = slot.0.lock().ok()?;
+    let session = core.extension_session()?;
+    let (Mode::Managed { binding, .. } | Mode::Routed { binding, .. }) = &session.mode else {
+        return None;
+    };
+    let archive = (binding.build.kind == kind).then(|| binding.build.archive_sha256.clone());
+    drop(core);
+    archive
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct InstallIssue {
@@ -353,6 +404,9 @@ pub(crate) struct Listing {
     latest: Option<ReleaseHint>,
     requested_update: Option<String>,
     installed_updates: Vec<String>,
+    installed_archives: BTreeMap<String, String>,
+    #[cfg(target_os = "linux")]
+    active_archive: Option<String>,
     unverified_updates: Option<Vec<recovery::UnverifiedUpdate>>,
     inventory_issue: Option<&'static str>,
     pinned_download_bytes: Option<u64>,
@@ -417,10 +471,18 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             .into_iter()
             .collect();
         let mut installed_updates = Vec::new();
+        let mut installed_archives = BTreeMap::new();
+        if let Some(pin) = plan.as_ref().filter(|_| installed == Some(true)) {
+            installed_archives.insert(
+                entry.version.clone(),
+                pin.expected_sha256.as_str().to_owned(),
+            );
+        }
         for (tag, update) in state.updates.get(&kind).into_iter().flatten() {
             let key = (kind, Some(tag.clone()));
             if update.last_present {
                 installed_updates.push(tag.clone());
+                installed_archives.insert(tag.clone(), update.receipt.archive_sha256().to_owned());
             }
             if let Some(issue) = state.storage_issue(&key, &entry.version) {
                 storage_issues.push(issue);
@@ -451,6 +513,9 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             latest,
             requested_update,
             installed_updates,
+            installed_archives,
+            #[cfg(target_os = "linux")]
+            active_archive: active_archive(&app, kind),
             unverified_updates,
             inventory_issue,
             pinned_download_bytes,
@@ -991,6 +1056,11 @@ mod tests {
             },
         );
         state.check_request(kind, Some(tag))?;
+        #[cfg(target_os = "linux")]
+        {
+            state.present.insert((kind, Some(tag.to_owned())), Ok(true));
+            assert!(state.installed_update(kind, tag, &"a".repeat(64)).is_none());
+        }
         assert!(state.check_request(kind, Some("v1.14.12")).is_err());
         let worker = state.jobs.subscribe(kind, 1).ok_or("worker")?;
         assert_eq!(
