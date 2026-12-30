@@ -98,9 +98,17 @@ fn listeners(
             if port == 0 {
                 continue;
             }
-            let ip = match word(socket, 40)? {
-                2 if pcb.get(44)? & 1 != 0 => IpAddr::from(*pcb.get(76..)?.first_chunk::<4>()?),
-                30 if pcb.get(44)? & 2 != 0 => IpAddr::from(*pcb.get(64..)?.first_chunk::<16>()?),
+            // XNU retains AF_INET6 on IPv4-mapped sockets. inp_vflag
+            // determines which part of the address union is meaningful.
+            let ip = match (word(socket, 40)?, *pcb.get(44)?) {
+                (2, 1) | (30, 5) => IpAddr::from(*pcb.get(76..)?.first_chunk::<4>()?),
+                (30, 2) => IpAddr::from(*pcb.get(64..)?.first_chunk::<16>()?),
+                (30, 3) if pcb.get(64..80)? == [0; 16] => {
+                    // A dual-stack wildcard conflicts with either family,
+                    // even when its PID happens to be the retiring process.
+                    evidence.observe(([0; 4], port).into(), protocol, false)?;
+                    IpAddr::from([0; 16])
+                }
                 _ => return None,
             };
             let owned = pcb.get(16..18)? == [0, 0]
@@ -226,20 +234,49 @@ mod tests {
         bytes
     }
 
+    fn udp_record(flags: u8, local: [u8; 16], port: u16) -> Vec<u8> {
+        let mut udp = record();
+        let end = udp.len() - 24;
+        udp.drain(end - 224..end);
+        udp[40..42].fill(0);
+        udp[42..44].copy_from_slice(&port.to_be_bytes());
+        udp[68] = flags;
+        udp[88..104].copy_from_slice(&local);
+        udp[144..146].copy_from_slice(&2_u16.to_ne_bytes());
+        udp[164..168].copy_from_slice(&17_u32.to_ne_bytes());
+        udp[168..172].copy_from_slice(&30_u32.to_ne_bytes());
+        udp
+    }
+
+    #[test]
+    fn mapped_udp_and_dual_stack_wildcards_use_the_effective_family() {
+        let loopback = std::net::Ipv4Addr::LOCALHOST;
+        let mapped = loopback.to_ipv6_mapped().octets();
+        let required = Bindings::from([((loopback, 9090).into(), Udp)]);
+        let check = |extra: &[u8]| {
+            let mut sample = udp_record(5, mapped, 9090);
+            sample.splice(24..24, extra[24..extra.len() - 24].iter().copied());
+            listeners(&required, (42, 501), |_| Some(sample.clone())).is_some()
+        };
+        let mut unrelated = udp_record(5, mapped, 9080);
+        assert!(check(&unrelated));
+        unrelated[40..42].copy_from_slice(&51000_u16.to_be_bytes());
+        assert!(check(&unrelated));
+        assert!(!check(&udp_record(5, mapped, 9090)));
+        assert!(!check(&udp_record(3, [0; 16], 9090)));
+        assert!(check(&udp_record(3, [0; 16], 9080)));
+        assert!(check(&udp_record(2, [0; 16], 9090)));
+        assert!(!check(&udp_record(3, mapped, 9080)));
+        assert!(!check(&udp_record(7, [0; 16], 9080)));
+    }
+
     #[test]
     fn listener_evidence_needs_both_protocols_and_the_matching_pid_and_uid() {
         let mut tcp = record();
         tcp[40..42].fill(0);
         let state = tcp.len() - 24 - 224 + 36;
         tcp[state..state + 4].copy_from_slice(&1_u32.to_ne_bytes());
-        let mut udp = tcp.clone();
-        udp.drain(state - 36..state - 36 + 224);
-        udp[68] = 2;
-        udp[88..104].fill(0);
-        udp[103] = 1;
-        udp[144..146].copy_from_slice(&2_u16.to_ne_bytes());
-        udp[164..168].copy_from_slice(&17_u32.to_ne_bytes());
-        udp[168..172].copy_from_slice(&30_u32.to_ne_bytes());
+        let mut udp = udp_record(2, std::net::Ipv6Addr::LOCALHOST.octets(), 9090);
         let required = Bindings::from([
             (([127, 0, 0, 1], 9090).into(), Tcp),
             ((std::net::Ipv6Addr::LOCALHOST, 9090).into(), Udp),
