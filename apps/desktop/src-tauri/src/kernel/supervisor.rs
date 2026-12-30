@@ -125,8 +125,12 @@ pub mod federation;
 pub(crate) mod foreground;
 #[cfg(target_os = "linux")]
 pub mod idle;
+#[cfg(any(windows, test))]
+mod ip_helper;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+#[cfg(any(windows, test))]
+mod listeners;
 #[cfg(target_os = "macos")]
 pub mod macos_root;
 #[cfg(all(test, target_os = "linux"))]
@@ -148,6 +152,11 @@ pub mod signal;
 mod unix;
 #[cfg(target_os = "windows")]
 mod windows;
+
+#[cfg(target_os = "linux")]
+use linux::owns_listeners;
+#[cfg(windows)]
+use windows::owns_listeners;
 
 /// Native start token (Linux boot ticks, macOS microseconds, Windows FILETIME).
 /// Without a token only the original handle is usable, never a numeric PID.
@@ -705,7 +714,6 @@ impl ManagedChild {
         drop(self);
         result
     }
-    #[cfg(unix)]
     pub(crate) fn identity(&self) -> Option<OwnedPid> {
         lock(&self.0).identity
     }

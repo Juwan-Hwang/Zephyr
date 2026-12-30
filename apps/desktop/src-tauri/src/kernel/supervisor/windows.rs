@@ -24,38 +24,110 @@ pub(super) fn identity(child: &std::process::Child) -> Option<super::OwnedPid> {
 /// process, not just a listener at the configured port.
 pub(super) fn owns_peer(owner: super::OwnedPid, server: u16, client: u16) -> bool {
     use windows_sys::Win32::{
+        NetworkManagement::IpHelper::TCP_TABLE_OWNER_PID_CONNECTIONS, Networking::WinSock::AF_INET,
+    };
+    table(AF_INET, Some(TCP_TABLE_OWNER_PID_CONNECTIONS))
+        .is_some_and(|words| matches_peer(&words, owner.pid, server, client))
+}
+
+pub(super) fn owns_listeners(
+    owner: super::OwnedPid,
+    required: &super::listeners::Bindings,
+) -> bool {
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::WAIT_TIMEOUT,
+        NetworkManagement::IpHelper::{
+            MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCP_STATE_LISTEN,
+            MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID,
+            MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+        },
+        Networking::WinSock::{AF_INET, AF_INET6},
+        System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE,
+        },
+    };
+    const _: () = {
+        assert!(MIB_TCP_STATE_LISTEN == 2);
+        assert!(size_of::<MIB_TCP6ROW_OWNER_PID>() == 56);
+        assert!(size_of::<MIB_UDPROW_OWNER_PID>() == 12);
+        assert!(size_of::<MIB_UDP6ROW_OWNER_PID>() == 28);
+        assert!(std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table) == 4);
+        assert!(std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table) == 4);
+        assert!(std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table) == 4);
+    };
+    // SAFETY: only query and wait rights; no pointers are provided.
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            owner.pid,
+        )
+    };
+    if raw.is_null() {
+        return false;
+    }
+    // SAFETY: OpenProcess returned a new non-null process handle.
+    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // SAFETY: the owned handle stays open across all four snapshots.
+    let live = || unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT };
+    identity_handle(process.as_raw_handle(), owner.pid) == Some(owner)
+        && live()
+        && super::ip_helper::verify(required, owner.pid, |protocol, v6| {
+            let family = if v6 { AF_INET6 } else { AF_INET };
+            table(
+                family,
+                (protocol == zephyr_kernel::NativeTransport::Tcp)
+                    .then_some(TCP_TABLE_OWNER_PID_LISTENER),
+            )
+        })
+        .is_some()
+        && live()
+}
+
+fn table(family: u16, tcp: Option<i32>) -> Option<Vec<u32>> {
+    use windows_sys::Win32::{
         Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR},
-        NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_CONNECTIONS},
-        Networking::WinSock::AF_INET,
+        NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, GetExtendedUdpTable, UDP_TABLE_OWNER_PID,
+        },
     };
     // The table can grow between queries. Bound retries and memory, and
     // discard the entire sample on a short or inconsistent result.
     let mut words = vec![0_u32; 4096];
     for _ in 0..3 {
-        let Ok(mut size) = u32::try_from(std::mem::size_of_val(words.as_slice())) else {
-            return false;
-        };
+        let mut size = u32::try_from(std::mem::size_of_val(words.as_slice())).ok()?;
         // SAFETY: the initialized DWORD array is aligned for the header and
         // rows. The input byte count is exactly its writable allocation.
         let result = unsafe {
-            GetExtendedTcpTable(
-                words.as_mut_ptr().cast(),
-                &mut size,
-                0,
-                u32::from(AF_INET),
-                TCP_TABLE_OWNER_PID_CONNECTIONS,
-                0,
-            )
+            let buffer = words.as_mut_ptr().cast();
+            match tcp {
+                Some(class) => {
+                    GetExtendedTcpTable(buffer, &mut size, 0, u32::from(family), class, 0)
+                }
+                None => GetExtendedUdpTable(
+                    buffer,
+                    &mut size,
+                    0,
+                    u32::from(family),
+                    UDP_TABLE_OWNER_PID,
+                    0,
+                ),
+            }
         };
         match result {
-            NO_ERROR => return matches_peer(&words, owner.pid, server, client),
+            NO_ERROR if size as usize <= std::mem::size_of_val(words.as_slice()) => {
+                words.truncate(size as usize / size_of::<u32>());
+                return Some(words);
+            }
             ERROR_INSUFFICIENT_BUFFER if size <= 16 * 1024 * 1024 => {
                 words.resize((size as usize).div_ceil(size_of::<u32>()), 0);
             }
-            _ => return false,
+            _ => return None,
         }
     }
-    false
+    None
 }
 
 fn matches_peer(table: &[u32], pid: u32, server: u16, client: u16) -> bool {

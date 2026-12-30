@@ -203,7 +203,7 @@ impl ManagedChild {
                     .await?;
                 let owned = timeout_at(
                     deadline,
-                    tokio::task::spawn_blocking(move || linux::owns_listeners(identity, &required)),
+                    tokio::task::spawn_blocking(move || super::owns_listeners(identity, &required)),
                 )
                 .await
                 .ok()?

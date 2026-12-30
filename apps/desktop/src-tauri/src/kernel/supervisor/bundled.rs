@@ -1077,7 +1077,7 @@ impl Standby {
         let observation = runtime.block_on(self.replay(&verified, &permitted, deadline))?;
         self.confirm()?;
         let owner_pid = child.identity().ok_or_else(stale)?;
-        if !linux::owns_listeners(owner_pid, &self.sockets)
+        if !super::owns_listeners(owner_pid, &self.sockets)
             || !verified.capture.matches(launch)
             || !active()
         {

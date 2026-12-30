@@ -141,12 +141,9 @@ impl NativePlan {
         let slot = app.state::<CoreState>();
         let state = slot.0.lock().map_err(|_poison| Issue::Unavailable)?;
         let snapshot = origin.current(&state)?;
-        #[cfg(target_os = "linux")]
         let retiring = state
             .process()
             .and_then(crate::kernel::supervisor::ManagedChild::identity);
-        #[cfg(not(target_os = "linux"))]
-        let retiring = None;
         drop(state);
         check_listeners(sockets, retiring).map_err(|_error| Issue::Occupied)?;
         Ok((snapshot, retiring))
