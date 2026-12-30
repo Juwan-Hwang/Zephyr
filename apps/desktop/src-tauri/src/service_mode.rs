@@ -68,7 +68,6 @@ mod windows {
     use super::{probe_error, Probe, TunServiceStatus};
     use std::time::Duration;
     use zephyr_service::client::Connection;
-    use zephyr_service::protocol::{Request, Response};
 
     const SERVICE_START_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -95,17 +94,6 @@ mod windows {
                 }
             }
             Err(error) => probe_error(&error).status(),
-        }
-    }
-
-    pub fn stop_owned(instance: std::num::NonZeroU64) -> Result<bool, String> {
-        let mut connection = Connection::open().map_err(|error| error.to_string())?;
-        match connection
-            .request(&Request::StopCore { instance })
-            .map_err(|error| error.to_string())?
-        {
-            Response::Stopped { was_running, .. } => Ok(was_running),
-            other => Err(format!("unexpected service response: {other:?}")),
         }
     }
 }

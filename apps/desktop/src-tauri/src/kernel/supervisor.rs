@@ -63,19 +63,14 @@ impl ProcessHandle {
         match self {
             Self::Local(child) => child.kill(),
             Self::Service(process) => {
-                use zephyr_service::protocol::{Request, Response};
+                use zephyr_service::protocol::Request;
                 let response = process
                     .connection
                     .request(&Request::StopCore {
                         instance: process.instance,
                     })
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
-                match response {
-                    Response::Stopped { .. } => Ok(()),
-                    other => Err(std::io::Error::other(format!(
-                        "unexpected service stop response: {other:?}"
-                    ))),
-                }
+                service_stopped(process.instance, &response)
             }
         }
     }
@@ -425,38 +420,63 @@ impl From<Child> for ManagedChild {
     }
 }
 
+#[cfg(any(windows, test))]
+fn service_stopped(
+    expected: std::num::NonZeroU64,
+    reply: &zephyr_service::protocol::Response,
+) -> std::io::Result<()> {
+    use zephyr_service::protocol::Response;
+    if matches!(reply, Response::Stopped { instance, .. } if *instance == expected) {
+        Ok(())
+    } else {
+        Err(std::io::ErrorKind::InvalidData.into())
+    }
+}
+
+#[cfg(any(windows, test))]
+fn service_started<H>(
+    expected: KernelKind,
+    instance: std::num::NonZeroU64,
+    reply: zephyr_service::protocol::Response,
+    take_handle: impl FnOnce(usize) -> H,
+) -> std::io::Result<(u32, H)> {
+    use std::io::ErrorKind::InvalidData;
+    let zephyr_service::protocol::Response::Started {
+        kernel,
+        instance: started,
+        pid,
+        process_handle,
+    } = reply
+    else {
+        return Err(InvalidData.into());
+    };
+    let raw = usize::try_from(process_handle).map_err(|_overflow| InvalidData)?;
+    if raw == 0 || raw == usize::MAX {
+        return Err(InvalidData.into());
+    }
+    // A mismatched reply still transferred a handle to this client.
+    let process = take_handle(raw);
+    if kernel != expected || started != instance || pid == 0 {
+        return Err(InvalidData.into());
+    }
+    Ok((pid, process))
+}
+
 #[cfg(windows)]
 impl ManagedChild {
     /// Adopt the process handle duplicated by the trusted TUN service. The
     /// connection remains owned by the child so dropping it stops the core.
     pub(crate) fn from_service(
         connection: zephyr_service::client::Connection,
+        kernel: KernelKind,
         instance: std::num::NonZeroU64,
         started: zephyr_service::protocol::Response,
     ) -> std::io::Result<Self> {
         use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
-        let zephyr_service::protocol::Response::Started {
-            instance: started_instance,
-            pid,
-            process_handle,
-            ..
-        } = started
-        else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "service did not return a started core",
-            ));
-        };
-        if started_instance != instance || process_handle == 0 || pid == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "service returned an invalid process identity",
-            ));
-        }
-        // SAFETY: the service duplicated this owned process handle into this
-        // process and transfers exactly one ownership reference here.
-        let process =
-            unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(process_handle as *mut _) };
+        let (pid, process) = service_started(kernel, instance, started, |handle| {
+            // SAFETY: the authenticated service transfers one duplicated handle.
+            unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle as *mut _) }
+        })?;
         let identity = windows::identity_handle(process.as_raw_handle(), pid).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -495,6 +515,57 @@ fn service_attempt<C, T>(
         Err(error) if error.is_unreachable() => Ok(None),
         Err(error) => Err(std::io::Error::other(error)),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn service_receipts_are_scoped_to_the_requested_family_and_generation() {
+    use std::num::NonZeroU64;
+    use zephyr_kernel::KernelKind::{Mihomo, SingBox};
+    use zephyr_service::protocol::Response;
+    let current = NonZeroU64::MIN;
+    let other = NonZeroU64::MAX;
+    let handle = Arc::new(());
+    let adopted = std::cell::Cell::new(0);
+    let started = |kernel, instance, pid, process_handle| Response::Started {
+        kernel,
+        instance,
+        pid,
+        process_handle,
+    };
+    let stopped = |instance| Response::Stopped {
+        instance,
+        was_running: true,
+    };
+    let take = |raw| {
+        assert_eq!(raw, 17);
+        adopted.set(adopted.get() + 1);
+        Arc::clone(&handle)
+    };
+    for (reply, transferred) in [
+        (started(Mihomo, current, 42, 17), 1),
+        (started(SingBox, other, 42, 17), 1),
+        (started(SingBox, current, 0, 17), 1),
+        (started(SingBox, current, 42, 0), 0),
+        (started(SingBox, current, 42, u64::MAX), 0),
+        (stopped(current), 0),
+    ] {
+        assert!(
+            service_attempt(Ok(()), |()| service_started(SingBox, current, reply, take)).is_err()
+        );
+        assert_eq!(adopted.take(), transferred);
+        assert_eq!(Arc::strong_count(&handle), 1);
+    }
+    let reply = started(SingBox, current, 42, 17);
+    assert!(service_stopped(current, &reply).is_err());
+    let owned = service_started(SingBox, current, reply, take).unwrap();
+    assert_eq!(adopted.get(), 1);
+    assert_eq!(owned.0, 42);
+    assert_eq!(Arc::strong_count(&handle), 2);
+    drop(owned);
+    assert_eq!(Arc::strong_count(&handle), 1);
+    assert!(service_stopped(current, &stopped(other)).is_err());
+    assert!(service_stopped(current, &stopped(current)).is_ok());
 }
 
 #[cfg(test)]
@@ -943,7 +1014,7 @@ impl Supervisor {
             let response = connection
                 .request(&Request::StartCore(request))
                 .map_err(std::io::Error::other)?;
-            let child = ManagedChild::from_service(connection, instance, response)?;
+            let child = ManagedChild::from_service(connection, identity.kind, instance, response)?;
             let _cleanup = std::fs::remove_file(document);
             Ok(child)
         })

@@ -540,7 +540,7 @@ async fn claim(
     let id = Uuid::parse_str(&ready.plan_id).map_err(|_id| Issue::Stale)?;
     let blocker = match ready.kind {
         KernelKind::Mihomo => None,
-        _ => match ready.managed {
+        KernelKind::SingBox | KernelKind::Xray => match ready.managed {
             Some(review) => review.activation_blocker(),
             None => Some(Issue::CheckOnly.into()),
         },
