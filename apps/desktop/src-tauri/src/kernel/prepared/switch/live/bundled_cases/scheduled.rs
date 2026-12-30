@@ -9,6 +9,8 @@ use crate::{
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+mod recovery;
+
 #[tokio::test]
 #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux kernels"]
 async fn official_subscription_waits_for_idle() -> TestResult {

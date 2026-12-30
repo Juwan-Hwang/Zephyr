@@ -73,7 +73,7 @@ impl Boundary {
     }
 }
 
-fn seal(
+pub(super) fn seal(
     home: &Path,
     name: &str,
     source: &str,
