@@ -235,7 +235,7 @@ impl Undo {
                 &self.fallback,
                 &active,
                 binding,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 instance,
             )
             .map_err(|_check| Issue::Recovery)?;

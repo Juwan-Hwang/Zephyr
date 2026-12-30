@@ -729,7 +729,7 @@ fn recover_ordinary(
         }
         Err(_) => return Err(Failure::Frozen),
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let standby = {
         let mut staged = standby;
         let root = install::root(app).map_err(|_paths| Failure::Frozen)?;

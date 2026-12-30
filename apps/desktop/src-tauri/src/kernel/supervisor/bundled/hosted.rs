@@ -23,14 +23,34 @@ fn accepts(
     build.kind == zephyr_kernel::Kernel::default().kind() && expected.as_ref() == Ok(receipt)
 }
 
-#[cfg(windows)]
-use super::super::{delivery::Tunnel, tun, windows, OwnedPid, Process, ProcessHandle, ProcessRole};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+use super::super::{
+    delivery::Tunnel, tun, OwnedPid, Process, ProcessHandle, ProcessRole, ServiceProcess,
+};
+#[cfg(any(windows, target_os = "macos"))]
 use super::{stale, BundledLaunch, Capture, PrimaryPeer, Sockets, Speed};
-#[cfg(windows)]
-use std::{io, os::windows::io::AsRawHandle as _, sync::Arc};
+#[cfg(any(windows, target_os = "macos"))]
+use std::{io, sync::Arc};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+impl ServiceProcess {
+    fn owns(&self, identity: OwnedPid) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle as _;
+            super::super::windows::identity_handle(self.process.as_raw_handle(), self.pid)
+                == Some(identity)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.pid == identity.pid
+                && self.started_at == identity.started_at
+                && identity.current_root()
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 impl super::ManagedChild {
     /// A receipt permits observation only. Full delivery, device and route
     /// checks still precede admission and are repeated before retirement.
@@ -48,13 +68,12 @@ impl super::ManagedChild {
             && registration.kind == zephyr_kernel::Kernel::default().kind()
             && service.request.kernel == registration.kind
             && service.request.instance.get() == run.instance
-            && windows::identity_handle(service.process.as_raw_handle(), service.pid)
-                == Some(identity))
+            && service.owns(identity))
         .then_some(true)
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) struct Evidence {
     pub(super) plan: zephyr_kernel::managed::TunPlan,
     request: StartCore,
@@ -62,7 +81,7 @@ pub(super) struct Evidence {
     identity: OwnedPid,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Evidence {
     pub(super) fn capture(
         saved: &Capture,
@@ -128,8 +147,7 @@ impl Evidence {
                     && r.owner.role == ProcessRole::Primary
                     && r.kind == self.request.kernel
             })
-            && windows::identity_handle(service.process.as_raw_handle(), service.pid)
-                == Some(self.identity)
+            && service.owns(self.identity)
     }
 
     pub(super) fn matches(&self, peer: &PrimaryPeer) -> bool {
@@ -142,7 +160,7 @@ impl Evidence {
 
     pub(super) async fn sample(self: &Arc<Self>, peer: &PrimaryPeer, serving: bool) -> Option<()> {
         let child = peer.process.upgrade()?;
-        let handle = {
+        let owns_listeners = {
             let process = child.try_lock().ok()?;
             if !self.owns(peer, &process)
                 || (!serving
@@ -151,17 +169,27 @@ impl Evidence {
             {
                 return None;
             }
-            let ProcessHandle::Service(service) = &process.child else {
-                return None;
-            };
-            service.process.try_clone().ok()?
+            #[cfg(windows)]
+            {
+                let ProcessHandle::Service(service) = &process.child else {
+                    return None;
+                };
+                let handle = service.process.try_clone().ok()?;
+                move |identity, required: &Sockets| {
+                    super::super::windows::owns_listeners_handle(&handle, identity, required)
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                super::super::darwin::owns_listeners
+            }
         };
         let proof = Arc::clone(self);
         let device = tokio::task::spawn_blocking(move || {
             let controller = [(proof.plan.controller, zephyr_kernel::NativeTransport::Tcp)].into();
             let required = if serving { &proof.sockets } else { &controller };
             let device = serving.then(|| tun::observe(&proof.plan));
-            windows::owns_listeners_handle(&handle, proof.identity, required).then_some(device)
+            owns_listeners(proof.identity, required).then_some(device)
         })
         .await
         .ok()??;

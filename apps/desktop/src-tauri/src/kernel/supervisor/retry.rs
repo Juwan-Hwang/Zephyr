@@ -609,7 +609,7 @@ fn native_material(
         .map_err(|_io| Failure::Frozen)?;
     Ok(Material {
         files: super::recovery::Admission {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             host: None,
             snapshot,
             launch: Some(launch),
@@ -638,7 +638,7 @@ fn managed_material(
     let launch = checked
         .verify_for_admission()
         .map_err(|_io| Failure::Frozen)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let host = if binding.elevated {
         let Delivery::Clash(clash) = &checked;
         Some(
@@ -650,7 +650,7 @@ fn managed_material(
     };
     Ok(Material {
         files: super::recovery::Admission {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             host,
             snapshot,
             launch: Some(launch),
@@ -740,7 +740,7 @@ impl FallbackCheck<'_> {
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             RecoveryAccess::Bundled(access) => {
                 let standby = access.bind(store, self.key, old)?;
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 let standby = {
                     let mut staged = standby;
                     staged.reserve_host(self.root, instance)?;
@@ -797,7 +797,7 @@ impl Standby {
         }
         match &self.delivery {
             StandbyDelivery::Managed(plan, _) => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if plan.binding.elevated != plan.files.host.is_some() {
                     return Err(Failure::Frozen);
                 }
@@ -815,7 +815,7 @@ impl Standby {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn managed_prior(&self) -> Option<&Binding> {
         match &self.delivery {
             StandbyDelivery::Managed(plan, _) => Some(&plan.binding),
@@ -838,7 +838,7 @@ impl Standby {
         Ok(plan)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn prepare_rollback(
         &self,
         owner: ProcessOwner,
@@ -859,7 +859,7 @@ impl Standby {
         host.rollback_budget(&clash.checked, &clash.audited, owner.run.instance)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn host(&self) -> Option<&super::privileged::Hosted> {
         match &self.delivery {
             StandbyDelivery::Managed(plan, _) => plan.files.host.as_ref(),
@@ -1115,7 +1115,7 @@ impl AdmittedRetry<'_, Binding, Delivery> {
         self.launch_with(host, |supervisor, material, owner, snapshot, lifecycle| {
             let live = supervisor.start_managed(
                 material.checked,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 material.files.host,
                 material.binding,
                 owner,

@@ -13,7 +13,7 @@ use std::time::Duration;
 use tauri::Manager as _;
 use zephyr_kernel::recovery::{Change, Health};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use super::super::cold::activation::Return;
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 use crate::kernel::{providers::recovery::Binding, supervisor::ManagedChild};
@@ -27,9 +27,9 @@ struct Fallback {
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 enum Validation {
     Unchecked,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Direct,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Reversing(Box<Return>),
     Bundled(Option<Box<Binding>>),
 }
@@ -51,9 +51,9 @@ impl Validation {
             _ => return Err(Failure::Stale),
         };
         let active = || !stopping() && window.evidence_current();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let owner = ProcessOwner::rollback(window.change())?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(prior) = standby.managed_prior() {
             let binding = binding.ok_or(Failure::Stale)?;
             if binding.activation.is_some() || binding.preference.is_some() {
@@ -84,7 +84,7 @@ impl Validation {
             .project_bundled(undo)
             .and_then(|plan| {
                 plan.revalidate_rollback(
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     owner,
                     retiring,
                     &active,
@@ -109,12 +109,12 @@ impl Validation {
             .and_then(ManagedChild::identity);
         match self {
             Self::Unchecked => return Err(Issue::Recovery),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Self::Direct => standby.confirm(retiring),
             Self::Bundled(undo) => standby
                 .project_bundled(undo.as_deref())
                 .and_then(|plan| plan.admit(retiring)),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Self::Reversing(projection) => {
                 standby.confirm_with(retiring, Some(&|saved| projection.confirm(app, saved)))
             }

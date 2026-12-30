@@ -213,7 +213,7 @@ pub struct Reservation<B, D> {
 }
 
 pub(super) struct Admission {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) host: Option<super::privileged::Hosted>,
     pub(super) snapshot: AdmissionFiles,
     pub(super) launch: Option<zephyr_kernel_install::LaunchCheck>,
@@ -221,7 +221,7 @@ pub(super) struct Admission {
 
 impl Admission {
     pub(super) fn confirm(&self) -> io::Result<()> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(host) = &self.host {
             host.confirm(None)?;
         }
@@ -262,7 +262,7 @@ impl<B, D> Reservation<B, D> {
             let launch = checked(&mut self.checked)?;
             let target = self.change.target.id;
             let files = Admission {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 host: None,
                 snapshot: store.hold_snapshot(target)?,
                 launch,
@@ -319,7 +319,7 @@ impl<B, D> Ready<B, D> {
             self.standby
                 .iter()
                 .try_for_each(|old| old.confirm(retiring))?;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if let (Some(host), Some(old)) = (
                 &self.files.host,
                 self.standby.as_ref().and_then(Standby::host),
@@ -337,7 +337,7 @@ impl<B, D> Ready<B, D> {
             self.pending.base,
         )?;
         Ok(Applying {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             host: self.files.host,
             standby: self.standby,
             expected,
@@ -401,7 +401,7 @@ impl Reservation<super::bundled::Binding, super::bundled::Fallback> {
             if target.binding != pending.binding || !active() {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let target = {
                 let mut staged = target;
                 staged.reserve_host(check.root, pending.owner.run.instance)?;
@@ -449,7 +449,7 @@ impl Ready<super::bundled::Binding, super::bundled::Standby> {
 }
 
 pub struct Applying<B, D> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     host: Option<super::privileged::Hosted>,
     standby: Option<Standby>,
     expected: Journal,

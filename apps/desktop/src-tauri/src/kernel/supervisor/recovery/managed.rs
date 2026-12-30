@@ -178,7 +178,7 @@ impl super::Reservation<Binding, Pending> {
             #[cfg(target_os = "linux")]
             Pending::Routed(routed) => routed.receipt_mut()?.verify_for_admission().map(Some),
         })?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let ready = {
             let mut staged = ready;
             if staged.pending.binding.elevated {
@@ -248,13 +248,13 @@ impl ManagedApplying {
         host: &mut impl SessionHost<Binding, ManagedRun>,
         commit: impl FnOnce(&Binding) -> io::Result<()>,
     ) -> io::Result<ManagedRun> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let (applying, prepared) = {
             let mut transaction = self;
             let prepared = transaction.host.take();
             (transaction, prepared)
         };
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let applying = self;
         applying.launch_with(
             store,
@@ -262,7 +262,7 @@ impl ManagedApplying {
             |candidate, binding, owner, snapshot, _store, lifecycle| {
                 let live = supervisor.start_managed(
                     candidate.into_delivery(),
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     prepared,
                     binding,
                     owner,
@@ -318,7 +318,7 @@ impl super::ClaimedRollback<'_> {
             // This legacy direct replay carries no pre-retirement authorization.
             let live = supervisor.start_managed(
                 delivery,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 None,
                 binding,
                 owner,
@@ -334,7 +334,9 @@ impl Supervisor {
     pub(in crate::kernel::supervisor) fn start_managed(
         &self,
         delivery: Delivery,
-        #[cfg(windows)] prepared: Option<super::super::privileged::Hosted>,
+        #[cfg(any(windows, target_os = "macos"))] prepared: Option<
+            super::super::privileged::Hosted,
+        >,
         binding: Binding,
         owner: ProcessOwner,
         snapshot: Snapshot,
@@ -346,7 +348,7 @@ impl Supervisor {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if binding.elevated != prepared.is_some() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -376,12 +378,12 @@ impl Supervisor {
                         super::super::tun::changes::opening(plan)
                     })
                     .transpose()?;
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 let child = match prepared {
                     Some(hosted) => hosted.start(self, clash.checked, &clash.audited, owner)?,
                     None => self.monitored(clash.checked, owner)?,
                 };
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 let child = self.monitored(clash.checked, owner)?;
                 let facts = runtime
                     .block_on(child.confirm_managed(owner, Arc::clone(&clash.audited), deadline))

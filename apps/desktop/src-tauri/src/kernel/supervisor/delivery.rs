@@ -219,6 +219,10 @@ impl ManagedChild {
                 if &tun.plan != plan || !process.accepts(owner) {
                     return None;
                 }
+                #[cfg(target_os = "macos")]
+                if process.local() || !process.identity?.current_root() {
+                    return None;
+                }
                 Some((owner, process.identity?))
             })
             .await?;
@@ -249,6 +253,10 @@ impl ManagedChild {
         .ok()?;
         self.with_process(deadline, |process| {
             if !process.accepts(owner) || process.identity != Some(identity) {
+                return None;
+            }
+            #[cfg(target_os = "macos")]
+            if process.local() || !identity.current_root() {
                 return None;
             }
             let tun = process.delivery.tun.as_mut()?;

@@ -68,12 +68,12 @@ impl Foreground {
             && core.process().is_some()
             && core.run_ref().is_some()
         {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let service = core
                 .process()
                 .and_then(|child| child.bundled_service(core.run_ref()?))
                 .ok_or(Issue::Unconfirmed)?;
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             let service = false;
             return Self::bundled(service, tun.confirmed());
         }

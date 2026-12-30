@@ -35,7 +35,7 @@ use zephyr_kernel_install::{
     AdmissionFiles,
 };
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod hosted;
 
 fn stale() -> io::Error {
@@ -160,7 +160,7 @@ impl Capture {
     ) -> io::Result<Verified> {
         let launch = BundledLaunch::verify(home, exe, &self.args, active)?;
         let verified = Verified {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             hosted: hosted::Evidence::capture(&self, &launch)?,
             capture: Arc::new(self),
             launch: Arc::new(launch),
@@ -176,24 +176,24 @@ impl Capture {
 pub struct Verified {
     capture: Arc<Capture>,
     launch: Arc<BundledLaunch>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     hosted: Option<Arc<hosted::Evidence>>,
 }
 
 impl Verified {
     pub(crate) const fn hosted(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         return self.hosted.is_some();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         false
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn device(&self) -> Option<&zephyr_kernel::managed::TunPlan> {
         self.hosted.as_ref().map(|proof| &proof.plan)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     const fn device(&self) -> Option<&zephyr_kernel::managed::TunPlan> {
         None
     }
@@ -206,7 +206,7 @@ impl Verified {
         {
             return false;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(proof) = &self.hosted {
             return proof.matches(&saved.peer);
         }
@@ -308,7 +308,7 @@ impl Verified {
                 return None;
             }
             let choices = self.choices(deadline).await?;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if let Some(proof) = &self.hosted {
                 proof.sample(peer, serving).await?;
                 if serving {
@@ -1110,7 +1110,7 @@ impl Fallback {
             delivery.require_trial_slot()?;
         }
         let standby = Standby {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             host: None,
             pool: self.pool,
             sockets: listeners(&self.text, &self.binding)?,
@@ -1204,7 +1204,7 @@ fn without_diagnostic(mut sockets: Sockets, receipt: Option<&Speed>) -> io::Resu
 }
 
 pub struct Standby {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) host: Option<super::privileged::Hosted>,
     pool: Option<zephyr_kernel_install::BundledPool>,
     sockets: Sockets,
@@ -1302,7 +1302,7 @@ impl RecoveryIntent<'_> {
             .checked_pool(self.root, &check.launch().paths().home)
             .map_err(io::Error::other)?;
         let standby = Standby {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             host: None,
             pool,
             sockets: listeners(&text, &binding)?,
@@ -1343,7 +1343,7 @@ impl Restored {
 }
 
 impl Standby {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn reserve_host(&mut self, root: &Path, instance: u64) -> io::Result<()> {
         if self.host.is_some() {
             return Err(stale());
@@ -1369,13 +1369,13 @@ impl Standby {
     /// Do not carry forward a port reservation or a service budget as proof.
     pub(crate) fn revalidate_rollback(
         &mut self,
-        #[cfg(windows)] owner: ProcessOwner,
+        #[cfg(any(windows, target_os = "macos"))] owner: ProcessOwner,
         retiring: Option<super::OwnedPid>,
         active: &dyn Fn() -> bool,
     ) -> io::Result<()> {
         let revision = network::awake_revision().ok_or_else(stale)?;
         if !self.check_rollback(
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             owner,
             retiring,
             active,
@@ -1391,7 +1391,7 @@ impl Standby {
     // failed file, socket or authenticated pipe check is always terminal.
     fn check_rollback(
         &self,
-        #[cfg(windows)] owner: ProcessOwner,
+        #[cfg(any(windows, target_os = "macos"))] owner: ProcessOwner,
         retiring: Option<super::OwnedPid>,
         active: &dyn Fn() -> bool,
         revision: u64,
@@ -1401,7 +1401,7 @@ impl Standby {
         }
         self.confirm_files()?;
         super::native::check_listeners(&self.sockets, retiring)?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(host) = &self.host {
             if !self.binding.elevated || !active() {
                 return Err(stale());
@@ -1413,7 +1413,7 @@ impl Standby {
         } else if self.binding.elevated {
             return Err(stale());
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         if self.binding.elevated {
             return Err(stale());
         }
@@ -1425,7 +1425,7 @@ impl Standby {
 
     fn admit_rollback(
         &mut self,
-        #[cfg(windows)] owner: ProcessOwner,
+        #[cfg(any(windows, target_os = "macos"))] owner: ProcessOwner,
         lifecycle: &dyn SessionHost<Binding, Restored>,
         active: &dyn Fn() -> bool,
     ) -> io::Result<()> {
@@ -1434,7 +1434,7 @@ impl Standby {
         for _ in 0..3 {
             let revision = network::awake_revision().ok_or_else(stale)?;
             if !self.check_rollback(
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 owner,
                 None,
                 active,
@@ -1469,7 +1469,7 @@ impl Standby {
 
     pub(crate) fn admit(&self, retiring: Option<super::OwnedPid>) -> io::Result<()> {
         // A validated device image alone is not an authorization to start it.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(host) = &self.host {
             if !self.binding.elevated {
                 return Err(stale());
@@ -1478,7 +1478,7 @@ impl Standby {
         } else if self.binding.elevated {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         if self.binding.elevated {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -1657,7 +1657,7 @@ impl Standby {
         self.delivery.after_retirement()?;
         if let Some(lifecycle) = rollback {
             self.admit_rollback(
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 owner,
                 lifecycle,
                 active,
@@ -1700,9 +1700,9 @@ impl Standby {
             super::lock(&child.0).recovery_file = Some(filename);
             (child, Some(closed))
         } else {
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             return Err(stale());
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 let host = self.host.take().ok_or_else(stale)?;
                 (
@@ -1735,7 +1735,7 @@ impl Standby {
             overlay: self.binding.overlay,
         };
         let verified = Verified {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             hosted: hosted::Evidence::capture(&capture, launch)?,
             capture: Arc::new(capture),
             launch: Arc::clone(launch),

@@ -730,7 +730,7 @@ impl ReturnToBundled {
         source: &RecoverySource,
         active: &dyn Fn() -> bool,
         undo: &Binding,
-        #[cfg(windows)] instance: u64,
+        #[cfg(any(windows, target_os = "macos"))] instance: u64,
     ) -> io::Result<Self> {
         let (standby, host) = reopen_for(app, store, key, source.snapshot, active, Some(undo))?;
         if !matches!(source.access, RecoveryAccess::Bundled(_))
@@ -738,7 +738,7 @@ impl ReturnToBundled {
         {
             return Err(denied());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let standby = {
             let mut staged = standby;
             staged.reserve_host(&host.paths.app_data_dir.join("kernels"), instance)?;
