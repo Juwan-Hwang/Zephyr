@@ -1,7 +1,10 @@
 //! A controller can confirm a generation, not an OS route. Bind both
 //! addresses to one adapter and require actual route selection as well as
 //! installed default routes. No probe transmits a packet.
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 use zephyr_kernel::managed::TunPlan;
 
 #[cfg(target_os = "macos")]
@@ -42,37 +45,120 @@ impl Addresses {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct Defaults {
-    v4: u8,
-    v6: u8,
+    v4: Family,
+    v6: Family,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct Family {
+    coverage: u8,
+    edges: BTreeSet<u128>,
+    local: BTreeSet<u128>,
+}
+
+impl Family {
+    // A more specific route changes the winner only within its own interval.
+    // Partition at *both* ends, including host routes and overlapping prefixes.
+    fn record(
+        &mut self,
+        width: u8,
+        address: u128,
+        bits: u8,
+        ours: bool,
+        local: bool,
+    ) -> Option<()> {
+        let shift = width.checked_sub(bits)?;
+        if bits != 0 {
+            let start = (address >> shift) << shift;
+            self.edges.insert(start);
+            if let Some(after) = start.checked_add(1 << shift) {
+                self.edges.insert(after);
+            }
+            if local && bits == width {
+                self.local.insert(start);
+            }
+        }
+        if ours {
+            self.coverage |= match (bits, address) {
+                (0, 0) => u8::MAX,
+                (1, 0) => 0x7f,
+                (1..=8, high) if high == 1 << shift => 1 << (8 - bits),
+                _ => 0,
+            };
+        }
+        (self.edges.len() <= 2048).then_some(())
+    }
+
+    // sing-tun's Darwin auto-route splits each family into the eight
+    // prefixes 128/1, 64/2, ..., 1/8 (excluding the all-zero first byte).
+    fn selected(
+        &self,
+        width: u8,
+        end: u128,
+        exceptions: &[(u128, u128)],
+        test: impl Fn(u128) -> bool,
+    ) -> bool {
+        if self.coverage != u8::MAX {
+            return false;
+        }
+        let mut edges = self.edges.clone();
+        edges.extend((1..=8).map(|bits| 1_u128 << (width - bits)));
+        edges.insert(end);
+        for &(low, high) in exceptions {
+            edges.extend([low, high]);
+        }
+        let first = 1_u128 << (width - 8);
+        let starts = edges.range(first..=end);
+        starts.clone().zip(starts.skip(1)).all(|(&low, &high)| {
+            self.local.contains(&low)
+                || exceptions.iter().any(|&(a, b)| (a..b).contains(&low))
+                || test(low + u128::from(high - low > 2))
+        })
+    }
 }
 
 impl Defaults {
-    // sing-tun's Darwin auto-route splits each family into the eight
-    // prefixes 128/1, 64/2, ..., 1/8 (excluding the all-zero first byte).
-    fn route(&mut self, network: IpAddr, bits: u8) {
-        let (covered, value) = match network {
-            IpAddr::V4(ip) => (&mut self.v4, u128::from(ip.to_bits()) << 96),
-            IpAddr::V6(ip) => (&mut self.v6, ip.to_bits()),
-        };
-        *covered |= match (bits, value) {
-            (0, 0) => u8::MAX,
-            (1, 0) => 0x7f,
-            (1..=8, high) if high == 1 << (128 - bits) => 1 << (8 - bits),
-            _ => 0,
-        };
+    fn record(&mut self, network: IpAddr, bits: u8, ours: bool, local: bool) -> Option<()> {
+        match network {
+            IpAddr::V4(ip) => self
+                .v4
+                .record(32, u128::from(ip.to_bits()), bits, ours, local),
+            IpAddr::V6(ip) => self.v6.record(128, ip.to_bits(), bits, ours, local),
+        }
     }
 
-    fn selected(&self, plan: &TunPlan, source: impl Fn(IpAddr) -> Option<IpAddr>) -> bool {
-        self.v4 == u8::MAX
-            && self.v6 == u8::MAX
-            && [Ipv4Addr::new(64, 0, 0, 1), Ipv4Addr::new(192, 0, 2, 1)]
-                .into_iter()
-                .all(|ip| source(ip.into()) == Some(plan.ipv4.0.into()))
-            && [0x2001, 0x3000].into_iter().all(|prefix| {
-                source(Ipv6Addr::new(prefix, 0xdb8, 0, 0, 0, 0, 0, 1).into())
-                    == Some(plan.ipv6.0.into())
+    fn selected(
+        &self,
+        plan: &TunPlan,
+        dns: &BTreeSet<IpAddr>,
+        source: impl Fn(IpAddr, u16) -> Option<IpAddr>,
+    ) -> bool {
+        // Exclude only local hosts, loopback, link-local and non-unicast space.
+        // In particular, a competing private network is NOT an implicit bypass.
+        let v4 = [(127 << 24, 128 << 24), (0xa9fe << 16, 0xa9ff << 16)];
+        let v6 = [(0xfe80 << 112, 0xfec0 << 112)];
+        !dns.is_empty()
+            && dns.len() <= 64
+            && dns.iter().all(|&ip| {
+                if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+                    return false;
+                }
+                let expected = if ip.is_ipv4() {
+                    IpAddr::V4(plan.ipv4.0)
+                } else {
+                    IpAddr::V6(plan.ipv6.0)
+                };
+                ip != expected && source(ip, 53) == Some(expected)
+            })
+            && self.v4.selected(32, 224 << 24, &v4, |word| {
+                u32::try_from(word).is_ok_and(|bits| {
+                    source(Ipv4Addr::from_bits(bits).into(), 443) == Some(plan.ipv4.0.into())
+                })
+            })
+            && self.v6.selected(128, 255 << 120, &v6, |word| {
+                source(Ipv6Addr::from_bits(word).into(), 443) == Some(plan.ipv6.0.into())
             })
     }
 }
@@ -82,21 +168,40 @@ pub(super) fn observe(plan: &TunPlan) -> Option<Device> {
     use std::net::UdpSocket;
     let device = platform::addresses(plan)?.device()?;
     let routes = platform::routes(device)?;
-    let selected = routes.selected(plan, |target| {
+    let resolvers = platform::resolvers()?;
+    let selected = routes.selected(plan, &resolvers, |target, port| {
         let socket = match target {
             IpAddr::V4(_) => UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)),
             IpAddr::V6(_) => UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)),
         }
         .ok()?;
-        socket.connect((target, 53)).ok()?;
+        socket.connect((target, port)).ok()?;
         Some(socket.local_addr().ok()?.ip())
     });
-    (selected && platform::addresses(plan)?.device() == Some(device)).then_some(device)
+    (selected
+        && platform::addresses(plan)?.device() == Some(device)
+        && platform::routes(device)? == routes
+        && platform::resolvers()? == resolvers)
+        .then_some(device)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dns() -> BTreeSet<IpAddr> {
+        [
+            Ipv4Addr::new(172, 19, 0, 2).into(),
+            Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 2).into(),
+        ]
+        .into()
+    }
+
+    impl Defaults {
+        fn route(&mut self, ip: IpAddr, bits: u8) {
+            assert!(self.record(ip, bits, true, false).is_some());
+        }
+    }
 
     fn plan() -> TunPlan {
         TunPlan {
@@ -140,7 +245,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                routes.selected(&plan, |ip| Some(if ip.is_ipv4() {
+                routes.selected(&plan, &dns(), |ip, _| Some(if ip.is_ipv4() {
                     plan.ipv4.0.into()
                 } else {
                     plan.ipv6.0.into()
@@ -153,7 +258,7 @@ mod tests {
     #[test]
     fn partial_or_displaced_defaults_never_count_as_ready() {
         let plan = plan();
-        let source = |ip: IpAddr| {
+        let source = |ip: IpAddr, _| {
             Some(if ip.is_ipv4() {
                 plan.ipv4.0.into()
             } else {
@@ -164,10 +269,60 @@ mod tests {
         routes.route(Ipv4Addr::UNSPECIFIED.into(), 0);
         routes.route(Ipv6Addr::UNSPECIFIED.into(), 1);
         routes.route(Ipv6Addr::UNSPECIFIED.into(), 1);
-        assert!(!routes.selected(&plan, source));
+        assert!(!routes.selected(&plan, &dns(), source));
         routes.route(Ipv6Addr::from_bits(1 << 127).into(), 1);
-        assert!(routes.selected(&plan, source));
-        assert!(!routes.selected(&plan, |ip| ip.is_ipv6().then(|| plan.ipv6.0.into())));
-        assert!(!routes.selected(&plan, |ip| ip.is_ipv4().then(|| plan.ipv4.0.into())));
+        assert!(routes.selected(&plan, &dns(), source));
+        assert!(!routes.selected(&plan, &dns(), |ip, _| ip
+            .is_ipv6()
+            .then(|| plan.ipv6.0.into())));
+        assert!(!routes.selected(&plan, &dns(), |ip, _| ip
+            .is_ipv4()
+            .then(|| plan.ipv4.0.into())));
+    }
+
+    #[test]
+    fn competing_segments_hosts_and_dns_are_checked_independently() {
+        let plan = plan();
+        let mut routes = Defaults::default();
+        routes.route(Ipv4Addr::UNSPECIFIED.into(), 0);
+        routes.route(Ipv6Addr::UNSPECIFIED.into(), 0);
+        let source = |ip: IpAddr, _| {
+            Some(if ip.is_ipv4() {
+                plan.ipv4.0.into()
+            } else {
+                plan.ipv6.0.into()
+            })
+        };
+        let resolvers = dns();
+        assert!(!routes.selected(&plan, &BTreeSet::new(), source));
+        for (network, bits, sample) in [
+            (IpAddr::from([1, 0, 0, 0]), 8, IpAddr::from([1, 0, 0, 1])),
+            ([192, 0, 2, 96].into(), 27, [192, 0, 2, 97].into()),
+            ([203, 0, 113, 5].into(), 32, [203, 0, 113, 5].into()),
+            (
+                [0x2401, 2, 3, 4, 0, 0, 0, 0].into(),
+                64,
+                [0x2401, 2, 3, 4, 0, 0, 0, 1].into(),
+            ),
+        ] {
+            assert!(routes.record(network, bits, false, false).is_some());
+            assert!(!routes.selected(&plan, &resolvers, |ip, port| {
+                if ip == sample {
+                    Some([192, 0, 2, 44].into())
+                } else {
+                    source(ip, port)
+                }
+            }));
+        }
+        for server in &resolvers {
+            assert!(!routes.selected(&plan, &resolvers, |ip, port| {
+                if ip == *server && port == 53 {
+                    None
+                } else {
+                    source(ip, port)
+                }
+            }));
+        }
+        assert!(routes.selected(&plan, &resolvers, source));
     }
 }

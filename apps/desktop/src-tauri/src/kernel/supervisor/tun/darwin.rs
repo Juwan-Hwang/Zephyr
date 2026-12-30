@@ -1,4 +1,4 @@
-use super::{Addresses, Defaults, Device, IpAddr, TunPlan};
+use super::{Addresses, BTreeSet, Defaults, Device, IpAddr, TunPlan};
 use std::{ffi::CStr, mem::size_of, ptr};
 
 struct Interfaces(*mut libc::ifaddrs);
@@ -149,24 +149,69 @@ pub(super) fn routes(device: Device) -> Option<Defaults> {
         let (message, tail) = rest.split_at_checked(usize::from(header.rtm_msglen))?;
         rest = tail;
         let mut payload = message.get(bytes.len()..)?;
-        let reject = libc::RTF_HOST
-            | libc::RTF_REJECT
-            | libc::RTF_BLACKHOLE
-            | libc::RTF_IFSCOPE
-            | libc::RTF_DEAD
-            | libc::RTF_CONDEMNED;
-        let required = libc::RTA_DST | libc::RTA_NETMASK;
-        if u32::from(header.rtm_index) != device.index
-            || header.rtm_flags & (reject | libc::RTF_UP) != libc::RTF_UP
-            || header.rtm_addrs & required != required
+        let reject = libc::RTF_IFSCOPE | libc::RTF_DEAD | libc::RTF_CONDEMNED;
+        if header.rtm_flags & (reject | libc::RTF_UP) != libc::RTF_UP
+            || header.rtm_addrs & libc::RTA_DST == 0
         {
             continue;
         }
-        let network = decode(take(&mut payload)?)?;
+        let Some(network) = decode(take(&mut payload)?) else {
+            continue;
+        };
         if header.rtm_addrs & libc::RTA_GATEWAY != 0 {
             take(&mut payload)?;
         }
-        found.route(network, prefix(take(&mut payload)?, network)?);
+        let bits = if header.rtm_flags & libc::RTF_HOST != 0 {
+            if network.is_ipv4() {
+                32
+            } else {
+                128
+            }
+        } else if header.rtm_addrs & libc::RTA_NETMASK != 0 {
+            prefix(take(&mut payload)?, network)?
+        } else {
+            return None;
+        };
+        let ours = u32::from(header.rtm_index) == device.index
+            && header.rtm_flags & (libc::RTF_REJECT | libc::RTF_BLACKHOLE) == 0;
+        found.record(network, bits, ours, header.rtm_flags & libc::RTF_LOCAL != 0)?;
     }
     Some(found)
+}
+
+pub(super) fn resolvers() -> Option<BTreeSet<IpAddr>> {
+    use system_configuration::{
+        core_foundation::{
+            array::CFArray,
+            base::{CFType, TCFType, ToVoid},
+            dictionary::CFDictionary,
+            string::CFString,
+        },
+        dynamic_store::SCDynamicStoreBuilder,
+    };
+    let store = SCDynamicStoreBuilder::new("Zephyr.Tun").build()?;
+    let keys = store.get_keys("State:/Network/Service/[^/]+/DNS")?;
+    let mut servers = BTreeSet::new();
+    let global = CFString::new("State:/Network/Global/DNS");
+    for key in std::iter::once(global).chain(keys.iter().map(|key| key.clone())) {
+        let settings = store.get(key)?.downcast_into::<CFDictionary>()?;
+        let name = CFString::new("ServerAddresses");
+        let value = settings.find(name.as_concrete_TypeRef().to_void())?;
+        // SAFETY: dynamic store property lists contain retained CF objects.
+        let values = unsafe { CFType::wrap_under_get_rule(*value) }.downcast_into::<CFArray>()?;
+        if values.is_empty()
+            || settings
+                .find(CFString::new("ServerPort").as_concrete_TypeRef().to_void())
+                .is_some()
+        {
+            return None;
+        }
+        for item in &values {
+            // SAFETY: values retains each property list object through this read.
+            let address =
+                unsafe { CFType::wrap_under_get_rule(*item) }.downcast_into::<CFString>()?;
+            servers.insert(address.to_string().parse().ok()?);
+        }
+    }
+    Some(servers)
 }

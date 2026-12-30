@@ -1,4 +1,4 @@
-use super::{Addresses, Defaults, Device, IpAddr, TunPlan};
+use super::{Addresses, BTreeSet, Defaults, Device, IpAddr, TunPlan};
 use std::ptr;
 use windows_sys::Win32::{
     Foundation::NO_ERROR,
@@ -106,13 +106,89 @@ pub(super) fn routes(device: Device) -> Option<Defaults> {
     let rows = unsafe { std::slice::from_raw_parts((*table.0).Table.as_ptr(), count) };
     let mut defaults = Defaults::default();
     for row in rows {
-        if row.Loopback == 0
-            && row.ValidLifetime != 0
-            && id(row.InterfaceIndex, row.InterfaceLuid) == device
-        {
+        if row.ValidLifetime != 0 {
             let prefix = &row.DestinationPrefix;
-            defaults.route(address(&prefix.Prefix)?, prefix.PrefixLength);
+            defaults.record(
+                address(&prefix.Prefix)?,
+                prefix.PrefixLength,
+                row.Loopback == 0 && id(row.InterfaceIndex, row.InterfaceLuid) == device,
+                row.Loopback != 0,
+            )?;
         }
     }
     Some(defaults)
+}
+
+pub(super) fn resolvers() -> Option<BTreeSet<IpAddr>> {
+    use std::mem::{size_of, MaybeUninit};
+    use windows_sys::Win32::{
+        Foundation::ERROR_BUFFER_OVERFLOW,
+        NetworkManagement::IpHelper::{
+            GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+            GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH,
+        },
+        Networking::WinSock::{SOCKADDR_IN, SOCKADDR_IN6},
+    };
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_UNICAST;
+    let mut size = 0;
+    // SAFETY: null output requests the required allocation size.
+    if unsafe {
+        GetAdaptersAddresses(
+            u32::from(AF_UNSPEC),
+            flags,
+            ptr::null(),
+            ptr::null_mut(),
+            &mut size,
+        )
+    } != ERROR_BUFFER_OVERFLOW
+        || !(1..=16 * 1024 * 1024).contains(&size)
+    {
+        return None;
+    }
+    let rows = (size as usize).div_ceil(size_of::<IP_ADAPTER_ADDRESSES_LH>());
+    let mut table = vec![MaybeUninit::<IP_ADAPTER_ADDRESSES_LH>::uninit(); rows];
+    let mut next = table.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    // SAFETY: the aligned buffer has at least size bytes. Reject growth races.
+    if unsafe { GetAdaptersAddresses(u32::from(AF_UNSPEC), flags, ptr::null(), next, &mut size) }
+        != NO_ERROR
+    {
+        return None;
+    }
+    let mut servers = BTreeSet::new();
+    // SAFETY: the adapter chain belongs to the live table allocation.
+    while let Some(adapter) = unsafe { next.as_ref() } {
+        next = adapter.Next;
+        if adapter.OperStatus != IfOperStatusUp {
+            continue;
+        }
+        let mut current = adapter.FirstDnsServerAddress;
+        // SAFETY: the DNS chain is in the same OS-filled allocation.
+        while let Some(entry) = unsafe { current.as_ref() } {
+            current = entry.Next;
+            let raw = entry.Address.lpSockaddr;
+            let len = usize::try_from(entry.Address.iSockaddrLength).ok()?;
+            if raw.is_null() || len < size_of::<u16>() {
+                return None;
+            }
+            // SAFETY: family is the first two bytes; read only the sized member.
+            let ip = unsafe {
+                match raw.cast::<u16>().read_unaligned() {
+                    AF_INET if len >= size_of::<SOCKADDR_IN>() => IpAddr::from(
+                        raw.cast::<SOCKADDR_IN>()
+                            .read_unaligned()
+                            .sin_addr
+                            .S_un
+                            .S_addr
+                            .to_ne_bytes(),
+                    ),
+                    AF_INET6 if len >= size_of::<SOCKADDR_IN6>() => {
+                        IpAddr::from(raw.cast::<SOCKADDR_IN6>().read_unaligned().sin6_addr.u.Byte)
+                    }
+                    _ => return None,
+                }
+            };
+            servers.insert(ip);
+        }
+    }
+    Some(servers)
 }
