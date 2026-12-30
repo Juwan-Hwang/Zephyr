@@ -17,6 +17,11 @@ export function kernelDiagnostics() {
     return invoke(COMMANDS.KERNEL_DIAGNOSTICS);
 }
 
+/** @param {string[]} names */
+export function analyzeProfileKernels(names) {
+    return invoke(COMMANDS.ANALYZE_PROFILE_KERNELS, { names });
+}
+
 /** @param {import('./kernel-client/session.js').RunRef} run
  * @param {'status' | {apply: number} | {defer: number}} [request] */
 export function kernelRefresh(run, request = 'status') {

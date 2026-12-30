@@ -10,6 +10,7 @@
 
 import { invoke, abortLatencyTests } from '../../api.js';
 import { inactiveKernelEditor } from '../kernel/inactive.js';
+import { profileEvidence } from '../kernel/profile-evidence.js';
 import { getConfig, restartCore } from '../../kernel-client.js';
 import { switchToConfig, postRestartRecovery, restartedProfile, persistActiveConfig } from '../lifecycle.js';
 import { beginProfileRename, currentProfile, followProfileName, isMinimalConfigRunning, noteProfileRenamed, profileRenamesSettled } from '../active-profile.js';
@@ -2297,6 +2298,7 @@ export function initSubscriptionSettings({
     // ---- Config management (renderConfigs) ----
     /** @type {number} Render revision — incremented to invalidate stale in-flight renders */
     let _renderRev = 0;
+    const evidence = profileEvidence();
 
     /** @type {Promise<void>} Order saves run one after another (Alt+arrow repeats). */
     let _orderSaveQueue = Promise.resolve();
@@ -2510,6 +2512,7 @@ export function initSubscriptionSettings({
         const focusedBefore = focusedCardControl();
         // An Add still downloading keeps its placeholder below the cards.
         const pendingAdds = [...configsList.querySelectorAll(':scope > .sub-card-pending')];
+        evidence.reset();
         configsList.replaceChildren();
 
         // Mouse-based drag reorder (HTML5 DnD unreliable in Tauri WebView)
@@ -3036,11 +3039,12 @@ export function initSubscriptionSettings({
                 if (report) item.appendChild(report);
             }
 
-            if (!isCurrent && !configInfo.metadata_unavailable) {
-                const editor = inactiveKernelEditor(name, configInfo.kernel ?? null, () => {
+            if (!configInfo.metadata_unavailable) {
+                const editor = isCurrent ? null : inactiveKernelEditor(name, configInfo.kernel ?? null, () => {
                     invalidateConfigsCache();
                     void renderConfigs(true);
                 });
+                evidence.add(item, configInfo, editor);
                 if (editor) item.appendChild(editor);
             }
 
@@ -3231,6 +3235,7 @@ export function initSubscriptionSettings({
             _configUpdatedUnsub();
             _subscriptionUpdatedUnsub();
             _pageShownObserver?.disconnect();
+            evidence.reset();
             // A card held mid-drag goes back and its floating copy goes away:
             // the listeners that would end the drag are removed next.
             cancelActiveDrag?.();
