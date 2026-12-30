@@ -15,7 +15,7 @@ mod managed;
 pub use managed::{ExtensionImage, ManagedImage, ManagedSource};
 mod primary;
 #[cfg(any(target_os = "macos", all(test, unix)))]
-pub use primary::host_witness;
+pub use primary::HostWitness;
 mod receipts;
 #[cfg(feature = "singbox")]
 pub(crate) use primary::helper_input;

@@ -2,7 +2,30 @@
 //! an authenticated stream. No path, command, member name or companion count
 //! crosses the boundary. Close the connection on any framing or policy error.
 use super::{ErrorCode, StartCore, VerifiedInputs, MAX_CONFIG_BYTES};
-use std::io::{self, Read, Write};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    path::Path,
+};
+
+fn member(path: &Path, limit: usize) -> Result<Vec<u8>, ErrorCode> {
+    use rustix::fs::{open, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = File::from(open(path, flags, Mode::empty()).map_err(|_io| ErrorCode::CoreMissing)?);
+    let meta = file.metadata().map_err(|_io| ErrorCode::CoreMissing)?;
+    let len = usize::try_from(meta.len()).map_err(|_size| ErrorCode::CoreMissing)?;
+    if !meta.is_file() || !(1..=limit).contains(&len) {
+        return Err(ErrorCode::CoreMissing);
+    }
+    let mut bytes = Vec::with_capacity(len);
+    file.take(meta.len() + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_io| ErrorCode::CoreMissing)?;
+    if bytes.len() != len {
+        return Err(ErrorCode::CoreMissing);
+    }
+    Ok(bytes)
+}
 
 fn send(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     let len = u32::try_from(bytes.len()).map_err(|_size| io::ErrorKind::InvalidInput)?;
@@ -32,6 +55,22 @@ fn receive(reader: &mut impl Read, limit: usize) -> Result<Vec<u8>, ErrorCode> {
 }
 
 impl VerifiedInputs {
+    /// Read the checked installation as the desktop user. Companion names
+    /// come only from the host's pin table, never a profile or IPC request.
+    pub fn installed(start: &StartCore, delivered: &[u8], exe: &Path) -> Result<Self, ErrorCode> {
+        let parent = exe
+            .parent()
+            .filter(|p| p.is_absolute())
+            .ok_or(ErrorCode::CoreMissing)?;
+        Self::read(start, delivered.to_vec(), |plan, name, limit| {
+            if name == plan.install_name {
+                member(exe, limit)
+            } else {
+                member(&parent.join(name), limit)
+            }
+        })
+    }
+
     /// The desktop reads its own files. Send only the original delivery,
     /// then the executable and companions in the verifier's pinned order.
     pub fn send_snapshot(&self, writer: &mut impl Write) -> io::Result<()> {
@@ -61,6 +100,21 @@ impl VerifiedInputs {
 mod tests {
     use super::*;
     use sha2::{Digest as _, Sha256};
+
+    #[test]
+    fn desktop_rejects_links_and_oversized_or_empty_members() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("member");
+        std::fs::write(&file, [])?;
+        assert_eq!(member(&file, 2), Err(ErrorCode::CoreMissing));
+        std::fs::write(&file, [1, 2])?;
+        assert_eq!(member(&file, 1), Err(ErrorCode::CoreMissing));
+        assert_eq!(member(&file, 2), Ok(vec![1, 2]));
+        let link = dir.path().join("alias");
+        std::os::unix::fs::symlink(&file, &link)?;
+        assert_eq!(member(&link, 2), Err(ErrorCode::CoreMissing));
+        Ok(())
+    }
 
     #[test]
     fn bounded_frames_leave_the_next_message_intact() -> io::Result<()> {

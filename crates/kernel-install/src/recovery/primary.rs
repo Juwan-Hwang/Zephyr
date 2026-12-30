@@ -57,7 +57,7 @@ fn open_input(path: &Path) -> io::Result<File> {
 /// Transfer an unlocked read-only descriptor during host preparation.
 /// Never recreate a missing slot or contend with a serving predecessor.
 #[cfg(any(target_os = "macos", all(test, unix)))]
-pub fn host_witness(home: &Path) -> io::Result<File> {
+fn host_witness(home: &Path) -> io::Result<File> {
     use crate::private::{identity, open_private, private_directory};
     let path = private_directory(home, DIRECTORY)?.join(PRIMARY);
     let file = open_input(&path)?;
@@ -65,6 +65,26 @@ pub fn host_witness(home: &Path) -> io::Result<File> {
         return Err(invalid());
     }
     Ok(file)
+}
+
+/// Keep only the identity in the GUI. A duplicate of the transferred open
+/// file description would keep the child's flock alive after its death.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub struct HostWitness((u64, u64));
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+impl HostWitness {
+    pub fn prepare(home: &Path) -> io::Result<(Self, File)> {
+        let file = host_witness(home)?;
+        Ok((Self(crate::private::identity(&file)?), file))
+    }
+
+    pub fn confirm(&self, home: &Path) -> io::Result<()> {
+        if self.0 != crate::private::identity(&host_witness(home)?)? {
+            return Err(invalid());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -191,7 +211,8 @@ mod tests {
         let home = tempfile::tempdir()?;
         assert!(host_witness(home.path()).is_err());
         let serving = primary_input(home.path())?;
-        let witness = host_witness(home.path())?;
+        let (identity, witness) = HostWitness::prepare(home.path())?;
+        identity.confirm(home.path())?;
         assert!(matches!(
             witness.try_lock(),
             Err(std::fs::TryLockError::WouldBlock)
@@ -199,8 +220,11 @@ mod tests {
         drop(serving);
         let next = primary_input(home.path())?;
         drop(next);
-        std::fs::remove_file(home.path().join(DIRECTORY).join(PRIMARY))?;
+        let slot = home.path().join(DIRECTORY).join(PRIMARY);
+        std::fs::rename(&slot, home.path().join("moved"))?;
         assert!(host_witness(home.path()).is_err());
+        write_new_private_file(&slot, &[])?;
+        assert!(identity.confirm(home.path()).is_err());
         Ok(())
     }
 

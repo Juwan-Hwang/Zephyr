@@ -542,10 +542,17 @@ impl CheckedConfig {
 
     /// The privileged host resolves this installation independently from
     /// the caller token. Never infer it from the candidate's working directory.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[must_use]
     pub fn installation_root(&self) -> &Path {
         &self.probed.build.root
+    }
+
+    /// Only the ordinary GUI reads the executable for Darwin host staging.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn host_executable(&self) -> PathBuf {
+        self.probed.build.executable()
     }
 
     /// Construct only the adapter's exact invocation. The supervisor must

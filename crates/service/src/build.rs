@@ -327,6 +327,9 @@ mod tests {
                 }
                 std::fs::read(parent.join(name)).map_err(|_error| ErrorCode::CoreMissing)
             };
+            #[cfg(unix)]
+            let inputs = VerifiedInputs::installed(&request, config, &path)?;
+            #[cfg(not(unix))]
             let inputs = VerifiedInputs::read(&request, config.to_vec(), read)?;
             #[cfg(unix)]
             crate::darwin::tests::round_trip(&request, &inputs)?;
