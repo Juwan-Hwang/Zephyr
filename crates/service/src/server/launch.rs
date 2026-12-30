@@ -112,6 +112,7 @@ pub fn start(
     client: Arc<OwnedHandle>,
     primary_token: &OwnedHandle,
     snapshot: super::snapshot::Snapshot,
+    primary: Option<OwnedHandle>,
 ) -> Result<Core, String> {
     if state.stopping() {
         return Err("stopping".to_owned());
@@ -182,6 +183,29 @@ pub fn start(
         // SAFETY: `process` has full access, as returned by CreateProcess.
         unsafe { TerminateProcess(raw(&process), 1) };
         return Err(format!("AssignProcessToJobObject failed: {err}"));
+    }
+    if let Some(lease) = primary {
+        let mut remote = std::ptr::null_mut();
+        // SAFETY: the current process pseudo-handle is always available.
+        let current = unsafe { GetCurrentProcess() };
+        // SAFETY: the suspended process is in our kill-on-close job. Only
+        // this non-inheritable, wait-only duplicate lives until its exit.
+        let copied = unsafe {
+            DuplicateHandle(
+                current,
+                raw(&lease),
+                raw(&process),
+                &mut remote,
+                SYNCHRONIZE,
+                0,
+                0,
+            )
+        };
+        if copied == 0 || remote.is_null() {
+            // SAFETY: the process is still suspended and owned by this call.
+            unsafe { TerminateProcess(raw(&process), 1) };
+            return Err("primary lease transfer failed".to_owned());
+        }
     }
     // SAFETY: `thread` is the suspended main thread of the new process.
     if unsafe { ResumeThread(raw(&thread)) } == u32::MAX {

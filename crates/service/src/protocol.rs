@@ -16,7 +16,8 @@ use std::num::NonZeroU64;
 use zephyr_kernel::KernelKind;
 
 /// Bumped whenever a request or response changes shape or meaning.
-pub const PROTOCOL_VERSION: u32 = 5;
+// v6 requires the managed extension to hold the installation's primary slot.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The service's name in the service control manager.
 pub const SERVICE_NAME: &str = "ZephyrService";
@@ -403,7 +404,7 @@ mod tests {
             protocol: PROTOCOL_VERSION,
         })
         .unwrap_or_default();
-        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":5}\n");
+        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":6}\n");
         let line = encode(&Response::Error {
             code: ErrorCode::ProtocolMismatch,
         })

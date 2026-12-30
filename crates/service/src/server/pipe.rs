@@ -162,6 +162,7 @@ fn serve(pipe: OwnedHandle) {
                     return Err(ErrorCode::NotAuthorized);
                 }
                 let snapshot = Snapshot::prepare(&caller, &sid, start)?;
+                let lease_user = caller.try_clone().map_err(|_io| ErrorCode::Internal)?;
                 let client_handle = Arc::clone(&peer);
                 Ok(move || {
                     snapshot.validate_policy()?;
@@ -170,7 +171,8 @@ fn serve(pipe: OwnedHandle) {
                     {
                         return Err(ErrorCode::NotAuthorized);
                     }
-                    launch::start(state, client_handle, &elevated, snapshot)
+                    let primary = snapshot.claim_primary(&lease_user)?;
+                    launch::start(state, client_handle, &elevated, snapshot, primary)
                         .map_err(|_error| ErrorCode::LaunchFailed)
                 })
             }),

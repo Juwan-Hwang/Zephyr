@@ -15,6 +15,8 @@ use zephyr_service::{
     protocol::{ErrorCode, StartCore, APP_IDENTIFIER},
 };
 
+mod primary;
+
 fn read(path: &Path, limit: usize) -> Result<Vec<u8>, ErrorCode> {
     let file = File::options()
         .read(true)
@@ -85,12 +87,24 @@ impl Directory {
 
 pub struct Snapshot {
     _directory: Directory,
+    primary: Option<primary::Witness>,
     launch: LaunchSpec,
     kernel: KernelKind,
     delivered: Vec<u8>,
 }
 
 impl Snapshot {
+    pub fn claim_primary(&self, caller: &OwnedHandle) -> Result<Option<OwnedHandle>, ErrorCode> {
+        self.primary
+            .as_ref()
+            .map(|slot| {
+                let _user = token::Impersonation::begin(caller)
+                    .map_err(|_error| ErrorCode::NotAuthorized)?;
+                slot.claim().map(OwnedHandle::from)
+            })
+            .transpose()
+    }
+
     pub const fn launch(&self) -> &LaunchSpec {
         &self.launch
     }
@@ -104,7 +118,7 @@ impl Snapshot {
     }
 
     pub fn prepare(caller: &OwnedHandle, sid: &str, start: &StartCore) -> Result<Self, ErrorCode> {
-        let inputs = {
+        let (inputs, primary) = {
             let _user =
                 token::Impersonation::begin(caller).map_err(|_error| ErrorCode::NotAuthorized)?;
             let roaming =
@@ -114,12 +128,15 @@ impl Snapshot {
                 return Err(ErrorCode::InvalidRequest);
             }
             let kernels = root.join("kernels");
+            let primary = (start.kernel == KernelKind::SingBox)
+                .then(|| primary::Witness::prepare(&kernels))
+                .transpose()?;
             let document = kernels
                 .join(start.kernel.id())
                 .join("host")
                 .join(start.instance.to_string());
             let delivered = read(&document, MAX_CONFIG_BYTES)?;
-            VerifiedInputs::read(start, delivered, |plan, name, limit| {
+            let inputs = VerifiedInputs::read(start, delivered, |plan, name, limit| {
                 let source = match plan.kind {
                     KernelKind::Xray => return Err(ErrorCode::PolicyDenied),
                     KernelKind::Mihomo => root.join("core"),
@@ -132,7 +149,8 @@ impl Snapshot {
                     }
                 };
                 read(&source.join(name), limit)
-            })?
+            })?;
+            (inputs, primary)
         };
         let directory = Directory::new(sid)?;
         let bin = directory.0.join("bin");
@@ -150,6 +168,7 @@ impl Snapshot {
         write(&command.config, inputs.delivered())?;
         Ok(Self {
             _directory: directory,
+            primary,
             launch: command.launch,
             kernel: start.kernel,
             delivered: inputs.delivered().to_vec(),
