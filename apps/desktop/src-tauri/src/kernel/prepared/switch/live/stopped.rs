@@ -40,20 +40,21 @@ async fn invoke(window: &WebviewWindow, cmd: &str, body: Value) -> Result<Value,
     }
 }
 
+async fn launch(window: &WebviewWindow, explicit: bool, force: bool) -> Result<Value, String> {
+    invoke(
+        window,
+        "start_core",
+        json!({
+            "configPath": "test.yaml", "customArgs": [], "force": force, "explicitStart": explicit,
+        }),
+    )
+    .await
+}
+
 async fn exercise(window: &WebviewWindow, first: bool) -> TestResult {
     let app = window.app_handle();
     let paths = resolve_app_paths(app)?;
     let home = paths.app_data_dir.join("kernels");
-    let launch = |explicit, force| {
-        invoke(
-            window,
-            "start_core",
-            json!({
-                "configPath": "test.yaml", "customArgs": [], "force": force, "explicitStart": explicit,
-            }),
-        )
-    };
-    let stop = || invoke(window, "stop_core", json!({}));
     init_prism(app).await?;
     app.state::<SettingsState>().0.lock().unwrap().kernel.kind = KernelKind::Xray;
     if first {
@@ -69,12 +70,12 @@ async fn exercise(window: &WebviewWindow, first: bool) -> TestResult {
     startup::begin(app, true);
     assert!(startup::wait_for_scheduler(app).await);
     if first {
-        assert_eq!(launch(false, false).await?["managed"], true);
+        assert_eq!(launch(window, false, false).await?["managed"], true);
         wait_for_stable(&home).await?;
-        stop().await?;
+        invoke(window, "stop_core", json!({})).await?;
     }
-    assert!(launch(false, false).await.is_err());
-    assert!(launch(false, true).await.is_err());
+    assert!(launch(window, false, false).await.is_err());
+    assert!(launch(window, false, true).await.is_err());
     assert!(app
         .state::<CoreState>()
         .0
@@ -83,31 +84,37 @@ async fn exercise(window: &WebviewWindow, first: bool) -> TestResult {
         .run_ref()
         .is_none());
     assert_eq!(Store::acquire(&home)?.read()?.resume(), Resume::Stopped);
-    let live = launch(true, first).await?;
+    let live = launch(window, true, first).await?;
     assert_eq!(live["managed"], true);
     assert!(live["run"].is_object());
-    assert!(launch(true, true).await.is_err());
+    assert!(launch(window, true, true).await.is_err());
     wait_for_stable(&home).await?;
     if first {
         core_process::kill_cores_on_exit(app);
         assert!(Store::acquire(&home)?.stop_requested()?);
         return Ok(());
     }
-    stop().await?;
+    resume_bundled(window, &home, &live).await
+}
+
+async fn resume_bundled(window: &WebviewWindow, home: &Path, live: &Value) -> TestResult {
+    let app = window.app_handle();
+    let paths = resolve_app_paths(app)?;
+    invoke(window, "stop_core", json!({})).await?;
     app.state::<SettingsState>().0.lock().unwrap().kernel.kind = KernelKind::Mihomo;
-    assert!(launch(true, true).await.is_err());
-    assert_eq!(Store::acquire(&home)?.read()?.resume(), Resume::Stopped);
+    assert!(launch(window, true, true).await.is_err());
+    assert_eq!(Store::acquire(home)?.read()?.resume(), Resume::Stopped);
     let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
     fs::copy(
         Path::new(&releases).join("mihomo"),
         paths.core_dir.join(core_process::core_binary_name()),
     )?;
-    let bundled = launch(true, true).await?;
+    let bundled = launch(window, true, true).await?;
     assert!(bundled["run"].is_object());
     assert_ne!(live["run"], bundled["run"]);
     assert!(startup::is_ordinary(app));
-    assert!(Store::acquire(&home)?.read()?.active().is_none());
-    stop().await?;
+    assert!(Store::acquire(home)?.read()?.active().is_none());
+    invoke(window, "stop_core", json!({})).await?;
     Ok(())
 }
 
@@ -115,7 +122,11 @@ async fn exercise(window: &WebviewWindow, first: bool) -> TestResult {
     deprecated,
     reason = "pump the real WebView event loop with a bounded async test"
 )]
-async fn session(dir: &Path, first: bool) -> TestResult {
+fn session(dir: &Path, first: bool) -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let _entered = runtime.enter();
     let mut app = application(dir)?;
     let window = tauri::WebviewWindowBuilder::new(
         &app,
@@ -137,21 +148,23 @@ async fn session(dir: &Path, first: bool) -> TestResult {
         exercise(&window, first).await
     };
     let mut pending = std::pin::pin!(tokio::time::timeout(Duration::from_secs(180), test));
-    loop {
-        app.run_iteration(|_, _| {});
-        tokio::select! {
-            result = &mut pending => return result?,
-            () = tokio::time::sleep(Duration::from_millis(10)) => (),
+    runtime.block_on(async {
+        loop {
+            app.run_iteration(|_, _| {});
+            tokio::select! {
+                result = &mut pending => return result?,
+                () = tokio::time::sleep(Duration::from_millis(10)) => (),
+            }
         }
-    }
+    })
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated XDG_DATA_HOME, Xvfb, Xray and mihomo"]
-async fn official_explicit_start_after_stop_and_reopen() -> TestResult {
+fn official_explicit_start_after_stop_and_reopen() -> TestResult {
     const FIRST: &str = "ZEPHYR_STOP_FIRST_SESSION";
     if let Some(dir) = std::env::var_os(FIRST) {
-        return session(Path::new(&dir), true).await;
+        return session(Path::new(&dir), true);
     }
     let data = std::env::var_os("XDG_DATA_HOME").ok_or("isolated data home")?;
     let dir = tempfile::Builder::new()
@@ -166,5 +179,5 @@ async fn official_explicit_start_after_stop_and_reopen() -> TestResult {
     if !status.success() {
         return Err(io::Error::other("first session failed").into());
     }
-    session(dir.path(), false).await
+    session(dir.path(), false)
 }

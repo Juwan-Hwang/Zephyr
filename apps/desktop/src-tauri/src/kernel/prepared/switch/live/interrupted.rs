@@ -308,6 +308,67 @@ fn check_settings(
     Ok(())
 }
 
+async fn repair_draft(host: &AppHandle, home: &Path, core_dir: &Path) -> TestResult {
+    let path = core_dir.join("run_config.yaml");
+    let saved = core_dir.join("saved-draft");
+    let draft = b"other draft";
+    let stale = core_process::user_stop_count();
+    assert!(startup::retry_publication(host, stale).await.is_err());
+    core_process::stop_core(host.clone()).await?;
+    assert_eq!(fs::read(&path)?, draft);
+    core_process::kill_cores_on_exit(host);
+    let (_, reopened) = Store::startup(home)?.ok_or("missing journal")?;
+    assert_eq!(reopened.resume(), zephyr_kernel::recovery::Resume::Stopped);
+    assert_eq!(reopened.active().unwrap().stage, Stage::Publishing);
+    assert_eq!(fs::read(&path)?, draft);
+    let current = core_process::user_stop_count();
+    assert!(startup::retry_publication(host, current).await.is_err());
+    fs::rename(&path, &saved)?;
+    assert!(startup::retry_publication(host, stale).await.is_err());
+    assert!(!path.try_exists()?);
+    startup::retry_publication(host, current).await?;
+    assert_eq!(fs::read(saved)?, draft);
+    assert!(fs::read(path)?
+        .windows(MARKER.len())
+        .any(|part| part == MARKER.as_bytes()));
+    let repaired = Store::acquire(home)?.read()?;
+    assert!(repaired.active().is_none());
+    assert_eq!(repaired.resume(), zephyr_kernel::recovery::Resume::Stopped);
+    assert!(startup::require_ordinary(host).is_err());
+    startup::StoppedStart::capture(host, current)?;
+    Ok(())
+}
+
+async fn check_publication(
+    host: &AppHandle,
+    home: &Path,
+    core_dir: &Path,
+    boundary: Boundary,
+    result: Result<(), String>,
+) -> TestResult {
+    let draft = fs::read(core_dir.join("run_config.yaml"))?;
+    let journal = Store::acquire(home)?.read()?;
+    assert!(host
+        .state::<CoreState>()
+        .0
+        .lock()
+        .unwrap()
+        .run_ref()
+        .is_none());
+    if boundary == Boundary::Publishing {
+        result?;
+        assert!(journal.active().is_none());
+        assert!(draft
+            .windows(MARKER.len())
+            .any(|part| part == MARKER.as_bytes()));
+        return Ok(());
+    }
+    assert_eq!(result.unwrap_err(), "KERNEL_PUBLICATION_BLOCKED");
+    assert_eq!(journal.active().unwrap().stage, Stage::Publishing);
+    assert_eq!(draft, b"other draft");
+    repair_draft(host, home, core_dir).await
+}
+
 async fn exercise(host: &AppHandle, boundary: Boundary, bundled: bool) -> TestResult {
     let paths = resolve_app_paths(host)?;
     let home = paths.app_data_dir.join("kernels");
@@ -335,55 +396,9 @@ async fn exercise(host: &AppHandle, boundary: Boundary, bundled: bool) -> TestRe
     let startup =
         tokio::time::timeout(Duration::from_secs(45), startup::wait_for_ordinary(host)).await?;
     if matches!(boundary, Boundary::Publishing | Boundary::Draft) {
-        let draft = fs::read(paths.core_dir.join("run_config.yaml"))?;
-        let journal = Store::acquire(&home)?.read()?;
         assert_eq!(original.metadata()?.ino(), file.metadata()?.ino());
         assert!(fs::read(file)? == serde_json::to_vec(&expected)?);
-        assert!(host
-            .state::<CoreState>()
-            .0
-            .lock()
-            .unwrap()
-            .run_ref()
-            .is_none());
-        if boundary == Boundary::Publishing {
-            startup?;
-            assert!(journal.active().is_none());
-            assert!(draft
-                .windows(MARKER.len())
-                .any(|part| part == MARKER.as_bytes()));
-        } else {
-            assert_eq!(startup.unwrap_err(), "KERNEL_PUBLICATION_BLOCKED");
-            assert_eq!(journal.active().unwrap().stage, Stage::Publishing);
-            assert_eq!(draft, b"other draft");
-            let stale = core_process::user_stop_count();
-            assert!(startup::retry_publication(host, stale).await.is_err());
-            core_process::stop_core(host.clone()).await?;
-            assert_eq!(fs::read(paths.core_dir.join("run_config.yaml"))?, draft);
-            core_process::kill_cores_on_exit(host);
-            let (_, reopened) = Store::startup(&home)?.ok_or("missing journal")?;
-            assert_eq!(reopened.resume(), zephyr_kernel::recovery::Resume::Stopped);
-            assert_eq!(reopened.active().unwrap().stage, Stage::Publishing);
-            assert_eq!(fs::read(paths.core_dir.join("run_config.yaml"))?, draft);
-            let current = core_process::user_stop_count();
-            assert!(startup::retry_publication(host, current).await.is_err());
-            let path = paths.core_dir.join("run_config.yaml");
-            let saved = paths.core_dir.join("saved-draft");
-            fs::rename(&path, &saved)?;
-            assert!(startup::retry_publication(host, stale).await.is_err());
-            assert!(!path.try_exists()?);
-            startup::retry_publication(host, current).await?;
-            assert_eq!(fs::read(saved)?, draft);
-            assert!(fs::read(path)?
-                .windows(MARKER.len())
-                .any(|part| part == MARKER.as_bytes()));
-            let repaired = Store::acquire(&home)?.read()?;
-            assert!(repaired.active().is_none());
-            assert_eq!(repaired.resume(), zephyr_kernel::recovery::Resume::Stopped);
-            assert!(startup::require_ordinary(host).is_err());
-            startup::StoppedStart::capture(host, current)?;
-        }
-        return Ok(());
+        return check_publication(host, &home, &paths.core_dir, boundary, startup).await;
     }
     assert!(startup.is_err());
     check_settings(host, boundary, &file, &original, expected)?;
