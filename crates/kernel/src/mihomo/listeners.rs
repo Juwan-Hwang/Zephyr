@@ -333,9 +333,12 @@ mod tests {
         );
         assert!(!crate::KernelKind::Mihomo.permits_private_tun(ports.closed()));
         let mut expected: Value = serde_yaml::from_slice(bytes).map_err(|_parse| "original")?;
-        expected["tun"]["enable"] = Value::Bool(false);
+        *expected
+            .get_mut("tun")
+            .and_then(|tun| tun.get_mut("enable"))
+            .ok_or("device flag")? = Value::Bool(false);
         for key in RollbackPorts::KEYS {
-            expected[key] = Value::from(0);
+            *expected.get_mut(key).ok_or("proxy port")? = Value::from(0);
         }
         assert_eq!(
             serde_yaml::from_slice::<Value>(ports.closed()).ok(),

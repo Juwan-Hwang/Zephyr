@@ -66,16 +66,7 @@ impl BundledSelections {
     ) -> Option<Self> {
         use crate::mihomo::{speed, RollbackPorts};
         let ports = RollbackPorts::for_host(self.target.as_bytes(), speed)?;
-        let mut doc: Value = serde_yaml::from_slice(ports.closed()).ok()?;
-        let root = doc.as_mapping_mut()?;
-        if root.contains_key("<<")
-            || root
-                .get("allow-lan")
-                .is_some_and(|v| v.as_bool() != Some(false))
-        {
-            return None;
-        }
-        if let Some(proof) = speed {
+        let diagnostic = if let Some(proof) = speed {
             let source = serde_yaml::from_str(&self.target).ok()?;
             if !proof.isolated(&self.target)
                 || self
@@ -86,21 +77,12 @@ impl BundledSelections {
             {
                 return None;
             }
-            let index = speed::owned(&source, proof)?;
-            root.get_mut("proxy-groups")?
-                .as_sequence_mut()?
-                .remove(index);
-            self.removed_speed = true;
-        }
-        let tun = root.get_mut("tun")?.as_mapping_mut()?;
-        if tun.get("enable")?.as_bool()? || !tun.get("strict-route")?.as_bool()? {
-            return None;
-        }
-        tun.insert(Value::from("enable"), Value::Bool(true));
-        let text = serde_yaml::to_string(&doc).ok()?;
-        if serde_yaml::from_str::<Value>(&text).ok()? != doc {
-            return None;
-        }
+            Some(speed::owned(&source, proof)?)
+        } else {
+            None
+        };
+        let text = crate::managed::project_device(&ports, diagnostic)?;
+        self.removed_speed = diagnostic.is_some();
         self.target = text.into();
         self.target_digest = Sha256::digest(self.target.as_bytes()).into();
         self.revision = Sha256::new()

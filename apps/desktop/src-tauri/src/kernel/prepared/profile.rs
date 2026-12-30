@@ -321,24 +321,16 @@ fn project(
     launch: &providers::Launch,
 ) -> Result<(String, u16, Option<providers::Speed>), Issue> {
     if launch.elevated {
-        // The desktop stays unprivileged. Override its local TUN suppression
-        // only for this service request and never add a diagnostic listener.
-        prefs.tun_enabled = Some(true);
-        let (mut yaml, port) =
+        // Rebuild the same ordinary input as the live switch, including
+        // host port overrides. Never inject a diagnostic listener here.
+        prefs.tun_enabled = Some(false);
+        let (yaml, port) =
             core_process::project_runtime_policy(original, secret, Some(&prefs), None)
                 .ok_or(Issue::Read)?;
-        yaml.apply_merge().map_err(|_merge| Issue::Read)?;
-        if yaml
-            .get("allow-lan")
-            .is_some_and(|v| v.as_bool() != Some(false))
-        {
-            return Err(Issue::Privilege);
-        }
-        return Ok((
-            serde_yaml::to_string(&yaml).map_err(|_yaml| Issue::Read)?,
-            port,
-            None,
-        ));
+        let ordinary = serde_yaml::to_string(&yaml).map_err(|_yaml| Issue::Read)?;
+        let source =
+            zephyr_kernel::managed::device_only_source(&ordinary).ok_or(Issue::Privilege)?;
+        return Ok((source, port, None));
     }
     let (effective, port, _) =
         core_process::prepare_runtime_config(original, secret, Some(&prefs)).ok_or(Issue::Read)?;
@@ -434,6 +426,9 @@ fn prepare(
         authorized(&settings, &profile, family)?
     };
     let launch = cold::launch(&settings, target).ok_or(Issue::Privilege)?;
+    if refresh.is_some_and(|binding| binding.elevated != launch.elevated) {
+        return Err(Issue::Stale);
+    }
     super::admission::desktop(app)?;
     let selections = if refresh.is_some() {
         super::previous::Origin::refresh_selections(app, base)?
@@ -975,7 +970,7 @@ pub(super) fn route_notice(target: KernelKind, hosted: bool, elevated: bool) -> 
         } else {
             "If there is an ordinary previous profile, recovery will attempt to restore it without TUN."
         };
-        Some(format!("Allow the Windows service to run the pinned {name} build with administrator privileges?\n\nThis profile will manage device-wide IPv4, IPv6 and DNS routes, including after refresh or recovery. The new process will not provide local proxy ports or a speed-test listener. Switching interrupts existing connections. Traffic may bypass the tunnel while it is disconnected. {fallback}"))
+        Some(format!("Allow the Windows service to run the pinned {name} build with administrator privileges?\n\nThis profile will manage device-wide IPv4, IPv6 and DNS routes. It will disable the speed-test listener and local proxy ports from both the profile and global settings, including after refresh, restart or recovery. Switching interrupts existing connections. Traffic may bypass the tunnel while it is disconnected. {fallback}"))
     } else if hosted {
         Some(format!("Stop device-wide TUN and start {name} without administrator privileges?\n\nThis interrupts connections. IPv4, IPv6 and DNS traffic may go directly to the network. The saved TUN preference stays on. If this switch fails, the Windows service may restart the previous privileged tunnel."))
     } else {
@@ -1262,7 +1257,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_tun_projection_keeps_user_listeners_for_the_terminal_audit() {
+    fn managed_tun_projection_rejects_unapproved_listeners() {
         let prefs = core_process::GlobalPreferences {
             tun_enabled: Some(false),
             ..core_process::GlobalPreferences::default()
@@ -1280,10 +1275,51 @@ mod tests {
         assert_eq!(doc["tun"]["strict-route"].as_bool(), Some(true));
         assert_eq!(doc["tun"]["dns-hijack"].as_sequence().unwrap().len(), 2);
         assert!(render(&format!("{source}<<: {{allow-lan: true}}\n")).is_err());
-        let (text, _, _) = render(&format!("{source}mixed-port: 9091\n")).unwrap();
-        let doc: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
-        assert_eq!(doc["mixed-port"].as_u64(), Some(9091));
+        for extra in [
+            "listeners: [{type: http, port: 9091}]",
+            "dns: {enable: true, listen: '127.0.0.1:5252'}",
+            "redir-port: 1234",
+            "mixed-port: invalid",
+        ] {
+            assert!(render(&format!("{source}{extra}\n")).is_err());
+        }
         assert_eq!(prefs.tun_enabled, Some(false));
+    }
+
+    #[test]
+    fn managed_tun_restart_and_refresh_close_profile_and_global_ports_only_on_the_host() {
+        let source = "mixed-port: 7890\nport: 7891\nsocks-port: 7892\ntun: {enable: true, strict-route: true, dns-hijack: ['any:53', 'tcp://any:53']}\nrules: ['MATCH,DIRECT']\n";
+        let service = providers::Launch {
+            elevated: true,
+            ..providers::Launch::default()
+        };
+        for ports in [None, Some(8000_u16)] {
+            let prefs = core_process::GlobalPreferences {
+                tun_enabled: Some(false),
+                mixed_port: ports,
+                http_port: ports.map(|p| p + 1),
+                socks_port: ports.map(|p| p + 2),
+                ..core_process::GlobalPreferences::default()
+            };
+            for secret in ["restart", "refresh"] {
+                let (text, _, speed) = project(source, secret, prefs.clone(), &service).unwrap();
+                let doc: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+                assert!(speed.is_none());
+                assert_eq!(doc["tun"]["enable"].as_bool(), Some(true));
+                assert_eq!(doc["secret"].as_str(), Some(secret));
+                for key in ["port", "socks-port", "mixed-port"] {
+                    assert_eq!(doc[key].as_u64(), Some(0));
+                }
+            }
+            let (ordinary, _, _) =
+                project(source, "local", prefs, &providers::Launch::default()).unwrap();
+            let doc: serde_yaml::Value = serde_yaml::from_str(&ordinary).unwrap();
+            assert_eq!(doc["tun"]["enable"].as_bool(), Some(false));
+            assert_eq!(
+                doc["mixed-port"].as_u64(),
+                Some(u64::from(ports.unwrap_or(7890)))
+            );
+        }
     }
 
     #[test]

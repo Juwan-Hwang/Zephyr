@@ -1,5 +1,41 @@
+use crate::mihomo::RollbackPorts;
 use serde_json::Value;
+use serde_yaml::Value as Yaml;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+/// Rebuild the device-only input after profile and host preferences have
+/// been applied, before any runtime diagnostics are injected. Like a live
+/// switch this still requires consent, translation and a final inbound audit.
+#[must_use]
+pub fn device_only_source(ordinary: &str) -> Option<String> {
+    project_device(&RollbackPorts::prepare(ordinary.as_bytes())?, None)
+}
+
+pub(crate) fn project_device(ports: &RollbackPorts, diagnostic: Option<usize>) -> Option<String> {
+    let mut doc: Yaml = serde_yaml::from_slice(ports.closed()).ok()?;
+    let root = doc.as_mapping_mut()?;
+    if root.contains_key("<<")
+        || root
+            .get("allow-lan")
+            .is_some_and(|v| v.as_bool() != Some(false))
+    {
+        return None;
+    }
+    if let Some(index) = diagnostic {
+        let groups = root.get_mut("proxy-groups")?.as_sequence_mut()?;
+        if groups.get(index)?.get("name")?.as_str()? != crate::mihomo::speed::GROUP {
+            return None;
+        }
+        groups.remove(index);
+    }
+    let tun = root.get_mut("tun")?.as_mapping_mut()?;
+    if tun.get("enable")?.as_bool()? || !tun.get("strict-route")?.as_bool()? {
+        return None;
+    }
+    tun.insert(Yaml::from("enable"), Yaml::Bool(true));
+    let text = serde_yaml::to_string(&doc).ok()?;
+    (serde_yaml::from_str::<Yaml>(&text).ok()? == doc).then_some(text)
+}
 
 /// Expected device and controller for a self-contained managed launch. This
 /// is neither permission to elevate nor evidence of installed system routes.

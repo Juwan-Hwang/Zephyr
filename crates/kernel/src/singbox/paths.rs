@@ -1614,6 +1614,43 @@ mod tests {
             "DIRECT":{"name":"DIRECT","type":"Direct","provider-name":"","dialer-proxy":""}}}"#;
 
     #[test]
+    fn bundled_device_switch_survives_stop_start_and_refresh() -> Result<(), PathIssue> {
+        use crate::{
+            control::Mode,
+            managed::{device_only_source, BundledSelections},
+            mihomo::Choices,
+        };
+        let source = format!("{SOURCE}port: 17891\nsocks-port: 17892\ntun: {{enable: false, strict-route: true, dns-hijack: ['any:53','tcp://any:53']}}\n");
+        let choices = Choices::read(&source, BUNDLED_SAMPLE.as_bytes(), br#"{"providers":{}}"#)
+            .ok_or(PathIssue::Graph)?;
+        let live = BundledSelections::bind("a", &source, Mode::Rule, choices.into())
+            .and_then(|s| s.into_private_tun(None))
+            .ok_or(PathIssue::Graph)?;
+        let (switch, pins) = bound(&live.target_source())?
+            .finish_bundled(&live)
+            .map_err(|_issue| PathIssue::Graph)?;
+        let device = switch.private_tun().ok_or(PathIssue::Graph)?;
+        drop(live);
+        let fresh = device_only_source(&source).ok_or(PathIssue::Graph)?;
+        let (restart, _) = bound(&fresh)?
+            .finish_profile(None)
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert!(restart.private_tun() == Some(device));
+        let updated = source.replace("17890", "17990");
+        let refresh = device_only_source(&updated).ok_or(PathIssue::Graph)?;
+        let audited = bound(&refresh)?
+            .finish(&pins)
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert!(audited.private_tun() == Some(device));
+        assert_eq!(switch.bytes(), audited.bytes());
+        assert!(device_only_source(&format!(
+            "{updated}listeners: [{{type: mixed, port: 1080}}]\n"
+        ))
+        .is_none());
+        Ok(())
+    }
+
+    #[test]
     fn bundled_device_switch_binds_closed_ports_and_live_paths() -> Result<(), PathIssue> {
         use crate::{control::Mode, managed::BundledSelections, mihomo::Choices};
         let ordinary = format!("{SOURCE}tun: {{enable: false, strict-route: true, dns-hijack: ['any:53','tcp://any:53']}}\n");

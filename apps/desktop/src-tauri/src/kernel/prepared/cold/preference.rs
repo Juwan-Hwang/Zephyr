@@ -322,6 +322,51 @@ mod tests {
     use KernelKind::Mihomo;
     const TARGET: KernelSelection = release(NATIVE);
 
+    #[cfg(windows)]
+    #[test]
+    fn managed_tun_saved_switch_binds_restart_and_refresh_to_the_same_profile_and_ports() {
+        use super::super::{authorized, launch, running_revision};
+        let name = "current.yaml";
+        let settings = Settings {
+            last_config: Some(name.into()),
+            tun_enabled: Some(true),
+            mixed_port: Some(7890),
+            ..Settings::default()
+        };
+        if settings.to_global_prefs().tun_enabled != Some(false) {
+            // An elevated desktop cannot use the suppressed ordinary predecessor.
+            assert!(switch_revision(&settings, name, None).is_none());
+            return;
+        }
+        for edit in [
+            PreferenceEdit::Default {
+                before: KernelSelection::MIHOMO,
+                after: TARGET,
+            },
+            PreferenceEdit::Override {
+                before: None,
+                after: Some(NATIVE),
+            },
+        ] {
+            let commit = project(&settings, name, None, edit, NATIVE).unwrap();
+            let mut saved = settings.clone();
+            let family = match edit {
+                PreferenceEdit::Default { after, .. } => {
+                    saved.kernel = after;
+                    None
+                }
+                PreferenceEdit::Override { after, .. } => after,
+            };
+            assert!(launch(&saved, NATIVE).unwrap().elevated);
+            assert_eq!(authorized(&saved, name, family), Ok((NATIVE, commit.after)));
+            let refresh = |s: &Settings| running_revision(s, name, family, NATIVE, Some([3; 32]));
+            assert_eq!(refresh(&saved), Some(commit.after));
+            assert!(authorized(&saved, "other.yaml", family).is_err());
+            saved.mixed_port = Some(7891);
+            assert_ne!(refresh(&saved), Some(commit.after));
+        }
+    }
+
     #[test]
     fn managed_tun_temporary_undo_requires_both_original_host_stamps() {
         use zephyr_kernel::{BuildIdentity, KernelVersion, Platform};

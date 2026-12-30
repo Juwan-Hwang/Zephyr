@@ -90,14 +90,17 @@ pub(super) fn switch_to(
 }
 
 fn switch_stamp(settings: &Settings, baseline: Revision, target: KernelKind) -> Option<Revision> {
-    if !matches!(target, KernelKind::SingBox | KernelKind::Xray)
-        || launch(settings, target).is_none()
-    {
+    if !matches!(target, KernelKind::SingBox | KernelKind::Xray) {
         return None;
     }
+    let domain = if launch(settings, target)?.elevated {
+        "zephyr/foreground-switch/device-only/v1"
+    } else {
+        "zephyr/foreground-switch/v1"
+    };
     Some(
         Sha256::new()
-            .chain_update(b"zephyr/foreground-switch/v1")
+            .chain_update(domain)
             .chain_update(baseline)
             .chain_update(target.id())
             .finalize()
@@ -161,13 +164,17 @@ pub(super) fn host_revision(
         || selected.kind != kind
         || (kind == KernelKind::Mihomo && !settings.custom_args.is_empty())
         || selected.flavor != zephyr_kernel::Flavor::Release
-        || launch(settings, kind).is_none()
     {
         return None;
     }
+    let launch = launch(settings, kind)?;
     // Bind routing and protection choices, excluding unrelated UI preferences.
     let bytes = serde_json::to_vec(&(
-        "zephyr/managed-host/v2",
+        if launch.elevated {
+            "zephyr/managed-host/device-only/v1"
+        } else {
+            "zephyr/managed-host/v2"
+        },
         profile,
         (selected, override_kind),
         settings.node_federation,
