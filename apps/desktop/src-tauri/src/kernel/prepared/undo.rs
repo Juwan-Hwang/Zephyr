@@ -232,7 +232,7 @@ impl Undo {
                 app,
                 store,
                 key,
-                old,
+                &self.fallback,
                 &active,
                 binding,
                 #[cfg(windows)]

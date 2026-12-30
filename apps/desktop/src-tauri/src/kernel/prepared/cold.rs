@@ -118,8 +118,17 @@ fn pinned(settings: &Settings, kind: KernelKind) -> bool {
             == KernelChannel::Pinned
 }
 
-// Only an explicit host preference can request a device. A profile's own
-// tun.enable, or an installed service alone, is never a grant.
+// A profile's own tun.enable or an installed service is never a grant.
+fn device_policy(settings: &Settings) -> bool {
+    cfg!(windows)
+        && settings.tun_enabled == Some(true)
+        && !settings.protect_during_disconnect
+        && settings.allow_lan != Some(true)
+        && settings.node_federation != Some(true)
+        && settings.dns_rewrite_enabled != Some(true)
+        && settings.custom_args.is_empty()
+}
+
 pub(super) fn launch(settings: &Settings, kind: KernelKind) -> Option<super::providers::Launch> {
     if !pinned(settings, kind) {
         return None;
@@ -127,19 +136,11 @@ pub(super) fn launch(settings: &Settings, kind: KernelKind) -> Option<super::pro
     if super::supports_unprivileged_policy(settings) {
         return Some(super::providers::Launch::default());
     }
-    if !cfg!(windows)
-        || settings.tun_enabled != Some(true)
-        || settings.protect_during_disconnect
-        || settings.allow_lan == Some(true)
-        || settings.node_federation == Some(true)
-        || settings.dns_rewrite_enabled == Some(true)
-        || !settings.custom_args.is_empty()
-    {
+    if !device_policy(settings) {
         return None;
     }
-    // An ordinary Windows desktop suppresses the saved TUN setting for
-    // bundled launches. Keep that setting in the host stamp. Only an
-    // observed non-TUN predecessor or an explicit profile edit can use it.
+    // Ordinary bundled starts still suppress TUN. A hosted predecessor
+    // requires its own process receipt and independent device observation.
     let elevated = match kind {
         KernelKind::SingBox => true,
         KernelKind::Mihomo if settings.to_global_prefs().tun_enabled == Some(false) => false,
@@ -630,6 +631,9 @@ impl OrdinaryHost {
             self.settings.lock().map_err(|_lock| denied())?
         };
         let current = preference::projected_host(&settings, &self.profile, choice, undo);
+        if binding.elevated && !device_policy(&settings) {
+            return Err(denied());
+        }
         drop(settings);
         if binding.host != self.host || current != Some(self.host) || binding.mode != self.mode {
             return Err(denied());
@@ -637,13 +641,19 @@ impl OrdinaryHost {
         self.file.confirm(&self.paths.profiles_dir)
     }
 
-    fn policy(self, app: &AppHandle, first: Option<bundled::Fallback>) -> Arc<bundled::Access> {
+    fn policy(
+        self,
+        app: &AppHandle,
+        elevated: bool,
+        first: Option<bundled::Fallback>,
+    ) -> Arc<bundled::Access> {
         let handle = app.clone();
         #[cfg(windows)]
         let host = Arc::new(self);
         #[cfg(not(windows))]
         let host = self;
         Arc::new(bundled::Access {
+            elevated,
             first: std::sync::Mutex::new(first),
             #[cfg(windows)]
             project: {
@@ -669,7 +679,8 @@ pub(super) fn reopen(
     active: &dyn Fn() -> bool,
 ) -> io::Result<(bundled::Standby, Arc<bundled::Access>)> {
     let (standby, host) = reopen_for(app, store, key, snapshot, active, None)?;
-    Ok((standby, host.policy(app, None)))
+    let access = host.policy(app, standby.binding.elevated, None);
+    Ok((standby, access))
 }
 
 fn reopen_for(
@@ -695,6 +706,7 @@ fn reopen_for(
         snapshot,
     }
     .reopen(store, key, active)?;
+    host.confirm_for(&standby.binding, undo)?;
     Ok((standby, host))
 }
 
@@ -710,12 +722,17 @@ impl ReturnToBundled {
         app: &AppHandle,
         store: &Store,
         key: &[u8; 32],
-        snapshot: Snapshot,
+        source: &RecoverySource,
         active: &dyn Fn() -> bool,
         undo: &Binding,
         #[cfg(windows)] instance: u64,
     ) -> io::Result<Self> {
-        let (standby, host) = reopen_for(app, store, key, snapshot, active, Some(undo))?;
+        let (standby, host) = reopen_for(app, store, key, source.snapshot, active, Some(undo))?;
+        if !matches!(source.access, RecoveryAccess::Bundled(_))
+            || source.access.elevated() != standby.binding.elevated
+        {
+            return Err(denied());
+        }
         #[cfg(windows)]
         let standby = {
             let mut staged = standby;
@@ -736,9 +753,10 @@ impl ReturnToBundled {
     ) -> io::Result<crate::kernel::supervisor::retry::Standby> {
         self.host.confirm_for(&self.standby.binding, Some(undo))?;
         self.standby.admit(Some(retiring))?;
+        let access = self.host.policy(app, self.standby.binding.elevated, None);
         Ok(crate::kernel::supervisor::retry::Standby::bundled(
             self.standby,
-            self.host.policy(app, None),
+            access,
         ))
     }
 }
@@ -749,8 +767,14 @@ fn observe_ordinary(
     capture: bundled::Capture,
     active: &dyn Fn() -> bool,
 ) -> Result<(OrdinaryHost, bundled::Observation), Issue> {
-    super::native::eligible(app)?;
+    let hosted = super::admission::bundled_source(app)?;
     let (host, original) = OrdinaryHost::read(app, active)?;
+    if hosted {
+        let settings = host.settings.lock().map_err(|_lock| Issue::Unavailable)?;
+        if !device_policy(&settings) {
+            return Err(Issue::Privilege);
+        }
+    }
     if host.profile != capture.profile().name || original != capture.profile().original {
         return Err(Issue::RebuildProfile);
     }
@@ -760,6 +784,9 @@ fn observe_ordinary(
     let verified = capture
         .verify(&paths.core_dir, &exe, active)
         .map_err(|_build| Issue::Build)?;
+    if verified.hosted() != hosted {
+        return Err(Issue::Stale);
+    }
     let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let observation = tokio::runtime::Handle::current()
         .block_on(verified.observe(host.mode, until))
@@ -823,7 +850,7 @@ pub(super) fn ordinary(
         .map_err(|_check| Issue::Recovery)?;
     let source = RecoverySource {
         snapshot: first.snapshot(),
-        access: RecoveryAccess::Bundled(host.policy(app, Some(first))),
+        access: RecoveryAccess::Bundled(host.policy(app, verified.hosted(), Some(first))),
     };
     Ok((observation, Arc::new(source), sealed))
 }

@@ -100,12 +100,14 @@ pub(crate) enum RecoveryAccess {
 }
 
 impl RecoveryAccess {
-    pub(crate) const fn elevated(&self) -> bool {
-        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-        if let Self::Managed { binding, .. } = self {
-            return binding.elevated;
+    pub(crate) fn elevated(&self) -> bool {
+        match self {
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            Self::Managed { binding, .. } => binding.elevated,
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            Self::Bundled(access) => access.elevated,
+            Self::Native(_) => false,
         }
-        false
     }
 }
 
@@ -732,6 +734,10 @@ impl<R: ForegroundRun> SessionHost<R::Binding, R> for SessionOwner<'_, R> {
             self.revision = revision;
             self.uncertain = true;
             child.terminate()?;
+            #[cfg(windows)]
+            if previous.hosted() {
+                super::tun_manager::set_tun_mode(false);
+            }
             self.uncertain = false;
             self.bundled = None;
             return Ok(());

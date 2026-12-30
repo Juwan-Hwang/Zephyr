@@ -181,10 +181,20 @@ pub struct Verified {
 }
 
 impl Verified {
-    fn device(&self) -> Option<&zephyr_kernel::managed::TunPlan> {
+    pub(crate) const fn hosted(&self) -> bool {
         #[cfg(windows)]
-        return self.hosted.as_ref().map(|proof| &proof.plan);
+        return self.hosted.is_some();
         #[cfg(not(windows))]
+        false
+    }
+
+    #[cfg(windows)]
+    fn device(&self) -> Option<&zephyr_kernel::managed::TunPlan> {
+        self.hosted.as_ref().map(|proof| &proof.plan)
+    }
+
+    #[cfg(not(windows))]
+    const fn device(&self) -> Option<&zephyr_kernel::managed::TunPlan> {
         None
     }
 
@@ -792,6 +802,7 @@ fn effective_dns(text: &AcceptedText, overlay: bool) -> io::Result<EffectiveDns>
 /// successor in the observation window must independently reopen the same
 /// sealed image, never retain the original secret or live process.
 pub struct Access {
+    pub(crate) elevated: bool,
     pub first: std::sync::Mutex<Option<Fallback>>,
     pub authorize: Arc<Authorize>,
     #[cfg(windows)]
@@ -820,7 +831,7 @@ impl Access {
         } else {
             (self.reopen)(store, key, expected)?
         };
-        if standby.binding.snapshot != expected {
+        if standby.binding.snapshot != expected || standby.binding.elevated != self.elevated {
             return Err(stale());
         }
         (self.authorize)(&standby.binding)?;
@@ -846,10 +857,10 @@ fn listeners(text: &AcceptedText, binding: &Binding) -> io::Result<Sockets> {
     without_diagnostic(sockets, binding.speed.as_ref())
 }
 
-fn without_diagnostic(mut sockets: Sockets, speed: Option<&Speed>) -> io::Result<Sockets> {
+fn without_diagnostic(mut sockets: Sockets, receipt: Option<&Speed>) -> io::Result<Sockets> {
     // BundledCheck has verified the complete listener and its hidden group.
     // This pinned build cannot restore that listener with a port PATCH.
-    if let Some(speed) = speed {
+    if let Some(speed) = receipt {
         let diagnostic = (
             std::net::SocketAddr::from(([127, 0, 0, 1], speed.port)),
             zephyr_kernel::NativeTransport::Tcp,
@@ -1211,7 +1222,7 @@ impl Standby {
         }
         self.delivery.after_retirement()?;
         self.admit(None)?;
-        let lease = (!self.binding.elevated)
+        let local_lease = (!self.binding.elevated)
             .then(|| store.bundled_input())
             .transpose()?;
         // The lease excludes supervised launches, not an orphan started
@@ -1227,7 +1238,7 @@ impl Standby {
         if !active() || !network::awake_at(self.network) {
             return Err(stale());
         }
-        let (child, closed) = if let Some(lease) = lease {
+        let (child, closed) = if let Some(lease) = local_lease {
             let closed = self.delivery.controller_only(active)?;
             let filename = closed.command().args.last().ok_or_else(stale)?.clone();
             let mut command = crate::kernel::launch::command(closed.command());
@@ -1770,6 +1781,7 @@ pub(crate) mod tests {
         let launch = Arc::clone(&observation.verified.launch);
         let dir = root.to_owned();
         let access = Access {
+            elevated: false,
             first: std::sync::Mutex::new(Some(first)),
             #[cfg(windows)]
             project: Arc::new(|_, _| Err(stale())),

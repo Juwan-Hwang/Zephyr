@@ -13,11 +13,20 @@ use zephyr_kernel::{control::Fact, KernelKind};
 /// The desktop must remain ordinary even when a separate host owns the
 /// device. The legacy TUN flag belongs to the bundled core, never the host.
 pub(super) fn desktop(app: &AppHandle) -> Result<(), Issue> {
-    if tun_manager::is_tun_mode()
-        || tun_manager::is_tun_toggling()
-        || !crate::sys_proxy::ownership_absent(app)
-    {
+    if tun_manager::is_tun_toggling() || !crate::sys_proxy::ownership_absent(app) {
         return Err(Issue::Unconfirmed);
+    }
+    if tun_manager::is_tun_mode() {
+        #[cfg(not(windows))]
+        return Err(Issue::Unconfirmed);
+        #[cfg(windows)]
+        {
+            let state = app.state::<super::CoreState>();
+            let core = state.0.try_lock().map_err(|_lock| Issue::Busy)?;
+            if !matches!(Foreground::read(&core)?, Foreground::BundledTun) {
+                return Err(Issue::Unconfirmed);
+            }
+        }
     }
     zephyr_kernel_install::check_native_privileges().map_err(|_error| Issue::Privilege)
 }
@@ -27,6 +36,7 @@ enum Foreground {
     Idle,
     Ordinary,
     Bundled,
+    BundledTun,
     Hosted,
 }
 
@@ -59,28 +69,46 @@ impl Foreground {
                 }
             }
         }
+        if core.kernel() == KernelKind::Mihomo
+            && core.extension_session().is_none()
+            && core.process().is_some()
+            && core.run_ref().is_some()
+        {
+            #[cfg(windows)]
+            let service = core
+                .process()
+                .and_then(|child| child.bundled_service(core.run_ref()?))
+                .ok_or(Issue::Unconfirmed)?;
+            #[cfg(not(windows))]
+            let service = false;
+            return Self::bundled(service, tun.confirmed());
+        }
         if tun.confirmed() == Some(true) {
             return Err(Issue::Unconfirmed);
         }
         if core.run_ref().is_none() && core.process().is_none() && core.started_at().is_none() {
             Ok(Self::Idle)
-        } else if core.kernel() == KernelKind::Mihomo
-            && core.extension_session().is_none()
-            && core.process().is_some()
-            && core.run_ref().is_some()
-        {
-            // This only permits preparation. Origin still has to authenticate
-            // the controller, launch, mode and listeners before retirement.
-            Ok(Self::Bundled)
         } else {
             Ok(Self::Ordinary)
         }
+    }
+
+    fn bundled(service: bool, enabled: Option<bool>) -> Result<Self, Issue> {
+        if enabled.is_some_and(|value| value != service) {
+            return Err(Issue::Unconfirmed);
+        }
+        Ok(if service {
+            Self::BundledTun
+        } else {
+            Self::Bundled
+        })
     }
 
     const fn permits(self, elevated: bool) -> bool {
         match self {
             Self::Idle => true,
             Self::Ordinary | Self::Bundled => !elevated,
+            Self::BundledTun => false,
             Self::Hosted => elevated,
         }
     }
@@ -88,7 +116,8 @@ impl Foreground {
     const fn permits_crossing(self, target: KernelKind, elevated: bool) -> bool {
         matches!(
             (self, target, elevated),
-            (Self::Bundled, KernelKind::SingBox, true) | (Self::Hosted, KernelKind::Mihomo, false)
+            (Self::Bundled | Self::BundledTun, KernelKind::SingBox, true)
+                | (Self::Hosted, KernelKind::Mihomo, false)
         )
     }
 }
@@ -103,6 +132,15 @@ fn foreground(app: &AppHandle, elevated: bool) -> Result<Foreground, Issue> {
     let slot = Foreground::read(&core);
     drop(core);
     slot
+}
+
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+pub(super) fn bundled_source(app: &AppHandle) -> Result<bool, Issue> {
+    match foreground(app, false)? {
+        Foreground::Bundled => Ok(false),
+        Foreground::BundledTun => Ok(true),
+        Foreground::Idle | Foreground::Ordinary | Foreground::Hosted => Err(Issue::Unconfirmed),
+    }
 }
 
 /// Raw native, refresh and recovery do not carry a profile-change grant.
@@ -123,7 +161,7 @@ fn transition(
 ) -> Result<bool, Issue> {
     let slot = foreground(app, elevated)?;
     if slot.permits(elevated) || (crossing && slot.permits_crossing(target, elevated)) {
-        Ok(matches!(slot, Foreground::Hosted))
+        Ok(matches!(slot, Foreground::Hosted | Foreground::BundledTun))
     } else {
         Err(Issue::Unconfirmed)
     }
@@ -279,12 +317,22 @@ mod tests {
             (Foreground::Idle, true, true),
             (Foreground::Ordinary, true, false),
             (Foreground::Bundled, true, false),
+            (Foreground::BundledTun, false, false),
             (Foreground::Hosted, false, true),
         ] {
             assert_eq!(slot.permits(false), ordinary);
             assert_eq!(slot.permits(true), hosted);
         }
         assert!(Foreground::Bundled.permits_crossing(KernelKind::SingBox, true));
+        assert!(Foreground::BundledTun.permits_crossing(KernelKind::SingBox, true));
+        assert!(!Foreground::BundledTun.permits_crossing(KernelKind::SingBox, false));
+        assert!(!Foreground::BundledTun.permits_crossing(KernelKind::Mihomo, false));
+        assert!(Foreground::bundled(true, Some(false)).is_err());
+        assert!(Foreground::bundled(false, Some(true)).is_err());
+        assert!(matches!(
+            Foreground::bundled(true, None),
+            Ok(Foreground::BundledTun)
+        ));
         assert!(Foreground::Hosted.permits_crossing(KernelKind::Mihomo, false));
         assert!(!Foreground::Ordinary.permits_crossing(KernelKind::SingBox, true));
         assert!(!Foreground::Bundled.permits_crossing(KernelKind::Xray, true));

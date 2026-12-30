@@ -31,6 +31,30 @@ use super::{stale, BundledLaunch, Capture, PrimaryPeer, Sockets, Speed};
 use std::{io, os::windows::io::AsRawHandle as _, sync::Arc};
 
 #[cfg(windows)]
+impl super::ManagedChild {
+    /// A receipt permits observation only. Full delivery, device and route
+    /// checks still precede admission and are repeated before retirement.
+    pub(crate) fn bundled_service(&self, run: crate::kernel::state::RunRef) -> Option<bool> {
+        let process = self.0.try_lock().ok()?;
+        let ProcessHandle::Service(service) = &process.child else {
+            return Some(false);
+        };
+        let registration = process.registration.as_ref()?;
+        let identity = process.identity?;
+        (!process.requested
+            && process.checked.is_none()
+            && registration.owner.role == ProcessRole::Primary
+            && registration.owner.run == run
+            && registration.kind == zephyr_kernel::Kernel::default().kind()
+            && service.request.kernel == registration.kind
+            && service.request.instance.get() == run.instance
+            && windows::identity_handle(service.process.as_raw_handle(), service.pid)
+                == Some(identity))
+        .then_some(true)
+    }
+}
+
+#[cfg(windows)]
 pub(super) struct Evidence {
     pub(super) plan: zephyr_kernel::managed::TunPlan,
     request: StartCore,
