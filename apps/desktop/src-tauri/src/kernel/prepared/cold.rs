@@ -30,7 +30,9 @@ use tauri::Manager as _;
 use zephyr_core::config::sanitizer::sanitize_config_file_name;
 use zephyr_kernel::{control::Mode, recovery::Snapshot, KernelKind};
 use zephyr_kernel_install::recovery::{BundledLaunch, SealedSnapshot, Store};
-use zephyr_kernel_install::{read_provider_file, BuildReceipt, ProviderFile, VerifiedBuild};
+use zephyr_kernel_install::{
+    read_provider_file, BuildReceipt, ProfileRevision, ProviderFile, VerifiedBuild,
+};
 
 type Revision = [u8; 32];
 
@@ -433,7 +435,9 @@ fn policy(
     let settings = Arc::clone(&app.state::<SettingsState>().0);
     let profile = binding.profile.clone();
     let digest = binding.source_revision;
-    let files = [source(&paths.profiles_dir, &profile, on_disk, active)?];
+    // Both the live policy and its fallback can survive a scheduled save.
+    // Neither may hold the editable name open between authorizations.
+    let file = source(&paths.profiles_dir, &profile, on_disk, active)?.into_profile_revision();
     let access = ManagedAccess {
         authorize: Arc::new(move |saved| {
             if saved.profile != profile
@@ -472,7 +476,7 @@ fn policy(
             if !authorized {
                 return Err(denied());
             }
-            ProviderFile::confirm_batch(&files, &paths.profiles_dir)
+            file.confirm(&paths.profiles_dir)
         }),
         resolve: Arc::new(move |saved| VerifiedBuild::reopen(&root, &saved.build, pins.as_ref())),
     };
@@ -486,7 +490,7 @@ struct OrdinaryHost {
     profile: String,
     host: Revision,
     mode: Mode,
-    file: ProviderFile,
+    file: ProfileRevision,
     paths: AppPaths,
     settings: Arc<std::sync::Mutex<Settings>>,
 }
@@ -542,7 +546,7 @@ impl OrdinaryHost {
                 profile,
                 host,
                 mode,
-                file,
+                file: file.into_profile_revision(),
                 paths,
                 settings,
             },
@@ -566,7 +570,7 @@ impl OrdinaryHost {
         if binding.host != self.host || current != Some(self.host) || binding.mode != self.mode {
             return Err(denied());
         }
-        ProviderFile::confirm_batch(std::slice::from_ref(&self.file), &self.paths.profiles_dir)
+        self.file.confirm(&self.paths.profiles_dir)
     }
 
     fn policy(self, app: &AppHandle, first: Option<bundled::Fallback>) -> Arc<bundled::Access> {
@@ -700,7 +704,8 @@ pub(super) fn switch_choices(
         return Err(Issue::Stale);
     }
     drop(settings);
-    ProviderFile::confirm_batch(std::slice::from_ref(&host.file), &host.paths.profiles_dir)
+    host.file
+        .confirm(&host.paths.profiles_dir)
         .map_err(|_changed| Issue::RebuildProfile)?;
     Ok((choices, stamp))
 }
@@ -831,9 +836,9 @@ mod tests {
         let digest = Sha256::digest(body).into();
         assert!(source(dir.path(), "../a.yaml", digest, &|| true).is_err());
         assert!(source(dir.path(), profile, [0; 32], &|| true).is_err());
-        let files = [source(dir.path(), profile, digest, &|| true)?];
+        let file = source(dir.path(), profile, digest, &|| true)?.into_profile_revision();
         std::fs::write(path, b"mode: direct\n")?;
-        assert!(ProviderFile::confirm_batch(&files, dir.path()).is_err());
+        assert!(file.confirm(dir.path()).is_err());
         Ok(())
     }
 }

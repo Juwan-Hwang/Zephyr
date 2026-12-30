@@ -63,7 +63,6 @@ pub(super) struct ManagedPlan {
 }
 
 impl ManagedPlan {
-    #[cfg(target_os = "linux")]
     pub(super) fn identity(&self) -> &zephyr_kernel::BuildIdentity {
         &self.binding.build
     }

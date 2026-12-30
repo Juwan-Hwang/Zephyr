@@ -246,6 +246,36 @@ pub struct ProviderFile {
     digest: [u8; 32],
 }
 
+/// Identity of an editable profile, not a lease on a launch dependency.
+/// Sessions and their recovery policies may outlive many atomic saves.
+#[derive(PartialEq, Eq)]
+pub struct ProfileRevision {
+    relative: String,
+    version: Version,
+    digest: [u8; 32],
+}
+
+impl ProfileRevision {
+    /// Reopen under the trusted home. The strong handle (including Windows
+    /// deny-delete sharing) lives only for the duration of this check.
+    pub fn confirm(&self, home: &Path) -> io::Result<()> {
+        let held = open_below(home, &self.relative)?;
+        let version = Version::read(&held)?;
+        if version != self.version {
+            return Err(invalid());
+        }
+        ProviderFile {
+            source: SourceFile {
+                held,
+                version,
+                relative: self.relative.clone(),
+            },
+            digest: self.digest,
+        }
+        .revalidate(home, &|| true)
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(crate) struct Version {
     id: (u64, u64),
@@ -278,6 +308,15 @@ impl Version {
 }
 
 impl ProviderFile {
+    #[must_use]
+    pub fn into_profile_revision(self) -> ProfileRevision {
+        ProfileRevision {
+            relative: self.source.relative,
+            version: self.source.version,
+            digest: self.digest,
+        }
+    }
+
     /// Keep the original file index live while trading the provider's
     /// deny-delete reservation for a handle that can retire this exact name.
     #[cfg(windows)]
@@ -449,6 +488,39 @@ impl ProviderFile {
 mod tests {
     use super::*;
     use std::{cell::Cell, fs};
+
+    #[test]
+    fn editable_revision_releases_the_name_but_rejects_replacement() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let profile = home.join("work.yaml");
+        let next = home.join("next");
+        fs::write(&profile, b"one")?;
+        let mut revisions = Vec::new();
+        for (before, after) in [(b"one", b"two"), (b"two", b"two"), (b"two", b"one")] {
+            let pinned =
+                ProviderFile::verify(home, "work.yaml", Sha256::digest(before).into(), &|| true)?;
+            fs::write(&next, after)?;
+            #[cfg(windows)]
+            assert!(fs::rename(&next, &profile).is_err());
+            let revision = pinned.into_profile_revision();
+            revision.confirm(home)?;
+            fs::rename(&next, &profile)?;
+            assert!(revision.confirm(home).is_err());
+            revisions.push(revision);
+        }
+        let snapshot =
+            ProviderFile::verify(home, "work.yaml", Sha256::digest(b"one").into(), &|| true)?
+                .into_profile_revision();
+        let modified = fs::metadata(&profile)?.modified()?;
+        fs::write(&profile, b"two")?;
+        File::options()
+            .write(true)
+            .open(&profile)?
+            .set_modified(modified)?;
+        assert!(snapshot.confirm(home).is_err());
+        Ok(())
+    }
 
     #[cfg(windows)]
     #[test]
