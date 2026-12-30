@@ -22,7 +22,7 @@ impl<T> Drop for Table<T> {
     }
 }
 
-fn address(raw: &SOCKADDR_INET) -> Option<IpAddr> {
+pub(super) fn address(raw: &SOCKADDR_INET) -> Option<IpAddr> {
     // SAFETY: the OS reports the active sockaddr union member in its common header.
     match unsafe { raw.si_family } {
         // SAFETY: AF_INET selects the network-order IPv4 address.
@@ -37,7 +37,7 @@ fn address(raw: &SOCKADDR_INET) -> Option<IpAddr> {
     }
 }
 
-fn id(index: u32, luid: NET_LUID_LH) -> Device {
+pub(super) fn id(index: u32, luid: NET_LUID_LH) -> Device {
     // SAFETY: Value is the scalar view of the entire OS-provided LUID.
     Device {
         index,

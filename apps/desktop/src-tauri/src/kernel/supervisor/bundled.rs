@@ -1457,6 +1457,16 @@ impl Standby {
             return Err(stale());
         }
         self.confirm()?;
+        #[cfg(windows)]
+        let opening = if let Some(plan) = verified.device().cloned() {
+            Some(
+                tokio::task::spawn_blocking(move || super::tun::changes::opening(&plan))
+                    .await
+                    .map_err(|_| stale())??,
+            )
+        } else {
+            None
+        };
         ready::write_primary(
             &capture.peer,
             capture.port,
@@ -1491,6 +1501,12 @@ impl Standby {
             || !global_verified(&confirmed.choices)
         {
             return Err(stale());
+        }
+        #[cfg(windows)]
+        if let Some(pending) = opening {
+            pending.opened(&ManagedChild(
+                capture.peer.process.upgrade().ok_or_else(stale)?,
+            ))?;
         }
         Ok(confirmed)
     }

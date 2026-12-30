@@ -7,6 +7,10 @@ use std::{
 };
 use zephyr_kernel::managed::TunPlan;
 
+#[cfg(any(windows, test))]
+#[path = "tun/changes.rs"]
+pub(super) mod changes;
+
 #[cfg(target_os = "macos")]
 #[path = "tun/darwin.rs"]
 mod platform;
@@ -203,7 +207,7 @@ mod tests {
         }
     }
 
-    fn plan() -> TunPlan {
+    pub(super) fn plan() -> TunPlan {
         TunPlan {
             controller: (Ipv4Addr::LOCALHOST, 9090).into(),
             interface: None,

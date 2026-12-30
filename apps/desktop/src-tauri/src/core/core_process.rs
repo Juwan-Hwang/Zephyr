@@ -4788,7 +4788,7 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
 // Stop and prepared-build rollback must not recreate each other's retired file.
 pub(crate) static RUN_CONFIG_CLEANUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Caller owns RUN_CONFIG_CLEANUP_LOCK, but not the foreground mutex.
+/// Caller owns `RUN_CONFIG_CLEANUP_LOCK`, but not the foreground mutex.
 fn cleanup_run_config(app: &AppHandle) {
     if let Ok(paths) = resolve_app_paths(app) {
         let run_config_path = paths.core_dir.join("run_config.yaml");

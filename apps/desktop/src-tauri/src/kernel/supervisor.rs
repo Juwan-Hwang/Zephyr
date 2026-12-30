@@ -226,6 +226,8 @@ pub mod routed;
 pub mod signal;
 #[cfg(any(windows, target_os = "macos", test))]
 mod tun;
+#[cfg(windows)]
+pub(crate) use tun::changes::defer as defer_device_change;
 #[cfg(unix)]
 mod unix;
 #[cfg(target_os = "windows")]
@@ -434,6 +436,8 @@ impl Process {
             return Ok(());
         }
         self.requested = true;
+        #[cfg(windows)]
+        let retired = self.delivery.tun.as_ref().and_then(tun::changes::retiring);
         #[cfg(unix)]
         if graceful && unix::request_stop(&self.child) {
             let deadline = std::time::Instant::now() + Duration::from_millis(500);
@@ -465,6 +469,10 @@ impl Process {
         } else {
             let status = self.child.wait()?;
             self.publish(status);
+        }
+        #[cfg(windows)]
+        if let Some(confirm) = retired {
+            confirm();
         }
         Ok(())
     }

@@ -103,6 +103,7 @@ impl Default for WindowsShutdownSignal {
 ///
 /// Kept alive on the heap until `CancelMibChangeNotify2` returns, which Windows
 /// guarantees is a synchronous barrier after which no callback can execute.
+#[derive(Clone)]
 struct CallbackContext {
     event_tx: Sender<NetworkChangeReason>,
     shutdown: Arc<AtomicBool>,
@@ -128,8 +129,8 @@ fn dispatch_native_ip_change(ctx: &CallbackContext) {
 
 unsafe extern "system" fn unicast_ip_change_callback(
     caller_context: *const c_void,
-    _row: *const MIB_UNICASTIPADDRESS_ROW,
-    _notification_type: MIB_NOTIFICATION_TYPE,
+    row: *const MIB_UNICASTIPADDRESS_ROW,
+    notification_type: MIB_NOTIFICATION_TYPE,
 ) {
     if caller_context.is_null() {
         return;
@@ -138,6 +139,16 @@ unsafe extern "system" fn unicast_ip_change_callback(
         // SAFETY: `caller_context` points to the heap-allocated `CallbackContext`
         // owned by `run_windows_watcher_loop` until `CancelMibChangeNotify2` returns.
         let ctx = unsafe { &*caller_context.cast::<CallbackContext>() };
+        // SAFETY: IP Helper lends a nullable row for this callback only. Use
+        // just the address and interface key, never the optional attributes.
+        if unsafe { row.as_ref() }.is_some_and(|row| {
+            let replay = ctx.clone();
+            crate::kernel::supervisor::defer_device_change(row, notification_type, move || {
+                dispatch_native_ip_change(&replay);
+            })
+        }) {
+            return;
+        }
         dispatch_native_ip_change(ctx);
     }));
 }
@@ -304,6 +315,30 @@ pub fn start_windows_listener(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn unknown_address_change_still_revokes_readiness_and_notifies_coordinator() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let ctx = CallbackContext {
+            event_tx: tx,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_signal: WindowsShutdownSignal::new(),
+        };
+        let before = network::revision();
+        // SAFETY: the context outlives this synchronous call and the row is optional.
+        unsafe {
+            unicast_ip_change_callback(
+                std::ptr::from_ref(&ctx).cast(),
+                std::ptr::null(),
+                windows_sys::Win32::NetworkManagement::IpHelper::MibParameterNotification,
+            );
+        }
+        assert_ne!(network::revision(), before);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NetworkChangeReason::NativeEvent(_))
+        ));
+    }
 
     #[test]
     fn windows_watcher_exits_promptly_when_shutdown_signaled() {

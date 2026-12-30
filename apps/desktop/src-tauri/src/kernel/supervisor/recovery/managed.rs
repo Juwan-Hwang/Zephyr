@@ -368,6 +368,15 @@ impl Supervisor {
                 }
                 let receipt = clash.checked.receipt();
                 #[cfg(windows)]
+                let opening = prepared
+                    .as_ref()
+                    .map(|_| {
+                        let plan = providers::hosted_tun(&clash.audited)
+                            .ok_or(io::ErrorKind::PermissionDenied)?;
+                        super::super::tun::changes::opening(plan)
+                    })
+                    .transpose()?;
+                #[cfg(windows)]
                 let child = match prepared {
                     Some(hosted) => hosted.start(self, clash.checked, &clash.audited, owner)?,
                     None => self.monitored(clash.checked, owner)?,
@@ -377,6 +386,10 @@ impl Supervisor {
                 let facts = runtime
                     .block_on(child.confirm_managed(owner, Arc::clone(&clash.audited), deadline))
                     .ok_or(io::ErrorKind::TimedOut)?;
+                #[cfg(windows)]
+                if let Some(pending) = opening {
+                    pending.opened(&child)?;
+                }
                 let protocol = Protocol::Clash {
                     audited: clash.audited,
                     effective: clash.effective,
