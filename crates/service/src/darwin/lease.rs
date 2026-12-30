@@ -130,7 +130,12 @@ impl Witness {
     ) -> Result<P, ErrorCode> {
         let guard = EXEC.lock().map_err(|_lock| ErrorCode::Internal)?;
         self.0.try_lock().map_err(|_busy| ErrorCode::Occupied)?;
-        validate(&self.0, self.1)?;
+        if let Err(code) = validate(&self.0, self.1) {
+            // No transfer yet. Release synchronously even on filesystems
+            // where the final close is processed asynchronously.
+            self.0.unlock().map_err(|_io| ErrorCode::Internal)?;
+            return Err(code);
+        }
         let result = spawn(self.0);
         drop(guard);
         result
