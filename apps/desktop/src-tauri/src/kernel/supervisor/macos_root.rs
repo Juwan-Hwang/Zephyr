@@ -92,8 +92,9 @@ pub(super) fn occupied(exe: &Path) -> std::io::Result<bool> {
 
 fn ordinary_occupied(exe: &Path) -> std::io::Result<bool> {
     use std::io;
-    // libproc.h: proc_listpids returns bytes, unlike proc_listallpids.
-    const PROC_UID_ONLY: u32 = 3;
+    // XNU bsd/sys/proc_info.h: 3 selects a TTY device, 4 the effective UID.
+    // proc_listpids returns bytes, unlike proc_listallpids.
+    const PROC_UID_ONLY: u32 = 4;
     let expected = exe.canonicalize()?;
     let mut pids = vec![0_i32; 65_536];
     let size = i32::try_from(std::mem::size_of_val(pids.as_slice()))

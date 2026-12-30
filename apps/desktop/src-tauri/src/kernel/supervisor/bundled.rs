@@ -52,6 +52,47 @@ fn require_vacant(paths: &zephyr_kernel::KernelPaths) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn bundled_recovery_without_controlling_terminal() -> io::Result<()> {
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "ZEPHYR_TEST_DETACHED_RECOVERY";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "kernel::supervisor::bundled::bundled_recovery_without_controlling_terminal",
+            ])
+            .env(CHILD, "1")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return Ok(());
+    }
+
+    // SAFETY: only this isolated test process changes its own session.
+    if unsafe { libc::setsid() } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    assert!(std::fs::File::open("/dev/tty").is_err());
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let paths = zephyr_kernel::KernelPaths {
+        exe: home.join("test-primary"),
+        canonical: home.join("profile.yaml"),
+        rendered: home.join("run.yaml"),
+        home,
+    };
+    std::fs::copy("/bin/cat", &paths.exe)?;
+    require_vacant(&paths)?;
+    // Hold the candidate open on stdin, then simulate its failed startup.
+    let mut candidate = Command::new(&paths.exe).stdin(Stdio::piped()).spawn()?;
+    let blocked = require_vacant(&paths);
+    assert!(candidate.wait()?.success());
+    assert!(blocked.is_err_and(|error| error.kind() == io::ErrorKind::InvalidData));
+    require_vacant(&paths)
+}
+
 /// Copy only small fields under the core mutex. The weak peer is not a
 /// signal capability. It expires on reload, replacement or user stop.
 #[derive(Clone)]
