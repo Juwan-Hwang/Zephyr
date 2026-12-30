@@ -178,8 +178,8 @@ impl BundledRunFile {
         self.confirm()
     }
 
-    /// The process starts from the separate controller-only file. Until the
-    /// journal releases the transition, no trial can occupy the ordinary path.
+    /// The process starts from the separate controller-only file. Publish
+    /// only after durable promotion, before releasing the journal.
     pub fn publish_after_promotion(&self) -> io::Result<()> {
         let mut state = self.state()?;
         if !matches!(*state, State::Trial(_)) {

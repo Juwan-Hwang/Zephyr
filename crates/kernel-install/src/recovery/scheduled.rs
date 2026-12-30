@@ -20,6 +20,7 @@ impl Sealed {
             return false;
         }
         journal.active().is_some_and(|active| match active.stage {
+            Stage::Publishing => false,
             Stage::Stable | Stage::Restored(_) => active.current().is_some_and(|s| s.id == self.id),
             Stage::Applying
             | Stage::Observing

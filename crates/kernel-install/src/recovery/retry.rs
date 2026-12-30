@@ -231,6 +231,7 @@ fn owns_primary(journal: &Journal, run: Run) -> bool {
         Stage::Restored(current) => current == run,
         Stage::Applying
         | Stage::Observing
+        | Stage::Publishing
         | Stage::Restoring(_)
         | Stage::RecoveryFailed
         | Stage::StartFailed => false,

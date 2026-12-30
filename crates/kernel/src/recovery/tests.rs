@@ -239,7 +239,7 @@ fn stability_requires_fresh_local_success_and_two_consecutive_failures_are_final
 }
 
 #[test]
-fn ordinary_release_is_atomic_and_requires_the_exact_stable_generation() -> Test {
+fn ordinary_promotion_requires_the_exact_stable_generation() -> Test {
     let b = change(2);
     let c = change(3);
     let now = Instant::now();
@@ -271,14 +271,71 @@ fn ordinary_release_is_atomic_and_requires_the_exact_stable_generation() -> Test
         newer.promote_ordinary(&samples, b.target),
         Err(Error::Stale)
     );
-    let released = observing.promote_ordinary(&samples, b.target)?;
-    assert_eq!(released.revision(), observing.revision() + 1);
+    assert_eq!(observing.release_ordinary(b), Err(Error::Stale));
+    assert_eq!(
+        observing.promote(&samples)?.release_ordinary(b),
+        Err(Error::Stale)
+    );
+    let publishing = observing.promote_ordinary(&samples, b.target)?;
+    assert_eq!(publishing.revision(), observing.revision() + 1);
+    let released = publishing.release_ordinary(b)?;
+    assert_eq!(released.revision(), publishing.revision() + 1);
     assert!(released.active().is_none());
     restart(&released, Resume::Normal)?;
     assert_eq!(
         released.promote_ordinary(&samples, b.target),
         Err(Error::Stale)
     );
+    Ok(())
+}
+
+#[test]
+fn interrupted_publication_keeps_both_images_but_no_restart_or_rollback_grant() -> Test {
+    let a = change(1).target;
+    let b = change(2);
+    let c = change(3);
+    let now = Instant::now();
+    let mut window = Observation::new(b, now);
+    window.sample(b, now + Duration::from_secs(10), true)?;
+    let publishing = Journal::default()
+        .prepare(b, Some(a))?
+        .apply(b, Some(a))?
+        .verified(b)?
+        .promote_ordinary(&window, b.target)?;
+    restart(&publishing, Resume::Repair)?;
+    assert_eq!(
+        publishing.snapshot_ids(),
+        BTreeSet::from([a.id, b.target.id])
+    );
+    assert_eq!(publishing.active().and_then(Transition::current), None);
+    assert_eq!(publishing.prepare(c, Some(b.target)), Err(Error::Frozen));
+    assert_eq!(
+        publishing.restore(b, c.target.run, false),
+        Err(Error::Stale)
+    );
+    assert_eq!(publishing.restore(b, c.target.run, true), Err(Error::Stale));
+    assert_eq!(
+        publishing.undo(b, c.operation, c.target.run),
+        Err(Error::Stale)
+    );
+    for wrong in [
+        Change {
+            operation: c.operation,
+            ..b
+        },
+        Change {
+            target: c.target,
+            ..b
+        },
+    ] {
+        assert_eq!(publishing.release_ordinary(wrong), Err(Error::Stale));
+    }
+    let stopped = publishing.stop()?;
+    restart(&stopped, Resume::Stopped)?;
+    assert_eq!(stopped.release_ordinary(b), Err(Error::Stale));
+    let released = publishing.release_ordinary(b)?;
+    assert!(released.snapshot_ids().is_empty());
+    assert_eq!(released.release_ordinary(b), Err(Error::Stale));
     Ok(())
 }
 

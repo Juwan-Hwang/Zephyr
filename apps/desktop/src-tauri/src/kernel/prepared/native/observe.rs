@@ -300,24 +300,33 @@ fn finish(
                     }
                     drop(slot);
                 }
-                let result = window.promote(&mut store);
+                let promoted = match window.promote(&mut store) {
+                    Ok(record) => record,
+                    Err(error) => return Ok(Err(error)),
+                };
+                if stopping() {
+                    return Err(Issue::Stale.into());
+                }
                 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-                if result.is_ok() && access.is_some() && !stopping() {
+                if access.is_some() {
                     if let Some(old) = fallback.standby.as_ref() {
                         old.release_bundled_file();
                     }
                 }
-                if result.is_ok() && access.is_none() && !stopping() {
+                if access.is_none() {
                     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                     if let Some(file) = window.trial_file() {
+                        let result = store.publish_ordinary(&promoted, change, &stopping, || {
+                            file.publish_after_promotion()
+                        });
                         app.state::<super::startup::Startup>()
-                            .published(file.publish_after_promotion())
+                            .published(result)
                             .map_err(|_error| Issue::Recovery)?;
-                        return Ok(result);
+                        return Ok(Ok(()));
                     }
                     super::startup::ordinary(app);
                 }
-                Ok(result)
+                Ok(Ok(()))
             }) {
                 Ok(Ok(())) => notify(app, change, Code::Stable),
                 Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => {

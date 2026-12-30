@@ -349,7 +349,7 @@ impl StabilityWindow {
     pub fn promote(
         &self,
         store: &mut zephyr_kernel_install::recovery::Store,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<zephyr_kernel::recovery::Journal> {
         let current = store.read()?;
         if store.stop_requested()?
             || !self.evidence_current()
@@ -366,7 +366,6 @@ impl StabilityWindow {
                 return j.promote_ordinary(&self.window, self.change.target);
             }
             j.promote(&self.window)
-        })?;
-        Ok(())
+        })
     }
 }

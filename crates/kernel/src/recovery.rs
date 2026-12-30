@@ -37,6 +37,9 @@ pub struct Change {
 pub enum Stage {
     Applying,
     Observing,
+    /// A bundled trial passed observation, but its ordinary file is not
+    /// acknowledged yet. Neither extension retry nor rollback owns this run.
+    Publishing,
     Stable,
     Restoring(Run),
     Restored(Run),
@@ -83,6 +86,7 @@ impl Transition {
             Stage::Restoring(run) | Stage::Restored(run) => Some(run),
             Stage::Applying
             | Stage::Observing
+            | Stage::Publishing
             | Stage::Stable
             | Stage::RecoveryFailed
             | Stage::StartFailed => None,
@@ -144,7 +148,11 @@ impl Transition {
                 self.fallback.is_some() && self.fresh_process(run)
             }
             Stage::StartFailed => self.fallback.is_none(),
-            Stage::Applying | Stage::Observing | Stage::Stable | Stage::RecoveryFailed => true,
+            Stage::Applying
+            | Stage::Observing
+            | Stage::Publishing
+            | Stage::Stable
+            | Stage::RecoveryFailed => true,
         }
     }
 
@@ -159,9 +167,11 @@ impl Transition {
                 run,
                 ..self.fallback?
             }),
-            Stage::Applying | Stage::Restoring(_) | Stage::RecoveryFailed | Stage::StartFailed => {
-                None
-            }
+            Stage::Applying
+            | Stage::Publishing
+            | Stage::Restoring(_)
+            | Stage::RecoveryFailed
+            | Stage::StartFailed => None,
         }
     }
 
@@ -312,7 +322,7 @@ impl Journal {
                 Stage::Observing => Resume::VerifyTarget,
                 Stage::Restoring(run) => Resume::VerifyRestore(run),
                 Stage::Stable | Stage::Restored(_) => Resume::Normal,
-                Stage::RecoveryFailed | Stage::StartFailed => Resume::Repair,
+                Stage::Publishing | Stage::RecoveryFailed | Stage::StartFailed => Resume::Repair,
             },
         }
     }
@@ -433,8 +443,8 @@ impl Journal {
         self.advance(window.change, Stage::Observing, Stage::Stable)
     }
 
-    /// Promote and return an ordinary primary to its own supervisor in one
-    /// revision. A crash must not leave a stable extension record for it.
+    /// Commit the promotion before retiring the predecessor file. Keep both
+    /// snapshots until the ordinary path has been durably published.
     pub fn promote_ordinary(
         &self,
         window: &Observation,
@@ -443,7 +453,23 @@ impl Journal {
         if self.resume() != Resume::VerifyTarget || window.change.target != published {
             return Err(Error::Stale);
         }
-        let mut next = self.promote(window)?;
+        if window.result != Health::Stable {
+            return Err(Error::Frozen);
+        }
+        self.advance(window.change, Stage::Observing, Stage::Publishing)
+    }
+
+    /// Only the publisher of this exact delivery can release the journal.
+    pub fn release_ordinary(&self, change: Change) -> Result<Self, Error> {
+        let active = self.active.ok_or(Error::Stale)?;
+        if self.stopped
+            || self.prepared.is_some()
+            || active.stage != Stage::Publishing
+            || active.change != change
+        {
+            return Err(Error::Stale);
+        }
+        let mut next = self.next()?;
         next.active = None;
         Ok(next)
     }
@@ -551,6 +577,7 @@ impl Journal {
             Stage::Restored(_) => transition.stage = Stage::Restored(verified.run),
             Stage::Applying
             | Stage::Observing
+            | Stage::Publishing
             | Stage::Restoring(_)
             | Stage::RecoveryFailed
             | Stage::StartFailed => return Err(Error::Stale),

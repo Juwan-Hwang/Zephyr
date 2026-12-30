@@ -245,6 +245,32 @@ impl Store {
         self.commit(expected, &[], PENDING, advance)
     }
 
+    /// The file rename and journal rename cannot be atomic together. A
+    /// failed or interrupted publication must retain the promoted images.
+    pub fn publish_ordinary(
+        &mut self,
+        expected: &Journal,
+        change: Change,
+        stopping: &dyn Fn() -> bool,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let released = expected
+            .release_ordinary(change)
+            .map_err(io::Error::other)?;
+        if self.uncertain || self.read()? != *expected {
+            return Err(invalid());
+        }
+        if stopping() || self.stop_requested()? {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        publish()?;
+        if stopping() || self.stop_requested()? {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.update(expected, |_| Ok(released))?;
+        Ok(())
+    }
+
     /// Consume exactly one reservation while the old process still owns the
     /// listeners. An admission error must not abandon the old observation.
     pub fn apply_reserved(
@@ -439,6 +465,58 @@ mod tests {
             .sample(change, now + std::time::Duration::from_secs(10), true)
             .map_err(io::Error::other)?;
         store.update(&store.read()?, |j| j.promote(&window))
+    }
+
+    #[test]
+    fn ordinary_file_failure_and_stop_survive_a_restart() -> io::Result<()> {
+        for stop in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let home = dir.path();
+            let mut store = Store::acquire(home)?;
+            let reserved = store.reserve(&store.read()?, TARGET, None, &[material()?])?;
+            let applying = store.apply_reserved(&reserved, TARGET, None)?;
+            let observing = store.update(&applying, |j| j.verified(TARGET))?;
+            let now = std::time::Instant::now();
+            let mut window = Observation::new(TARGET, now);
+            window
+                .sample(TARGET, now + std::time::Duration::from_secs(10), true)
+                .map_err(io::Error::other)?;
+            let pending =
+                store.update(&observing, |j| j.promote_ordinary(&window, TARGET.target))?;
+            assert!(store
+                .publish_ordinary(&observing, TARGET, &|| false, || unreachable!())
+                .is_err());
+            assert!(store
+                .publish_ordinary(&pending, TARGET, &|| true, || unreachable!())
+                .is_err());
+            assert!(store
+                .publish_ordinary(&pending, TARGET, &|| false, || Err(invalid()))
+                .is_err());
+            drop(store);
+            let (mut store, reopened) = Store::startup(home)?.ok_or_else(invalid)?;
+            assert_eq!(reopened, pending);
+            assert_eq!(reopened.resume(), Resume::Repair);
+            assert_eq!(store.read_snapshot(&[8; 32], TARGET.target.id)?, [1]);
+            let publication = store.publish_ordinary(&reopened, TARGET, &|| false, || {
+                if stop {
+                    Store::request_stop(home)?;
+                }
+                Ok(())
+            });
+            assert_eq!(publication.is_ok(), !stop);
+            drop(store);
+            let (_, final_record) = Store::startup(home)?.ok_or_else(invalid)?;
+            assert_eq!(final_record.active().is_some(), stop);
+            assert_eq!(
+                final_record.resume(),
+                if stop {
+                    Resume::Stopped
+                } else {
+                    Resume::Normal
+                }
+            );
+        }
+        Ok(())
     }
 
     #[test]
