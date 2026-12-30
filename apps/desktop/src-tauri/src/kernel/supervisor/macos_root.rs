@@ -82,6 +82,53 @@ pub(super) fn image(pid: u32) -> Option<std::path::PathBuf> {
     path.is_absolute().then(|| path.to_path_buf())
 }
 
+/// A process found by enumeration can block publication, never authorize a stop.
+pub(super) fn occupied(exe: &Path) -> std::io::Result<bool> {
+    if recorded(exe).map_err(std::io::Error::other)?.is_some() {
+        return Ok(true);
+    }
+    ordinary_occupied(exe)
+}
+
+fn ordinary_occupied(exe: &Path) -> std::io::Result<bool> {
+    use std::io;
+    // libproc.h: proc_listpids returns bytes, unlike proc_listallpids.
+    const PROC_UID_ONLY: u32 = 3;
+    let expected = exe.canonicalize()?;
+    let mut pids = vec![0_i32; 65_536];
+    let size = i32::try_from(std::mem::size_of_val(pids.as_slice()))
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    // SAFETY: the buffer is aligned for pid_t and holds exactly size bytes.
+    let bytes =
+        unsafe { libc::proc_listpids(PROC_UID_ONLY, uid(), pids.as_mut_ptr().cast(), size) };
+    let count = usize::try_from(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+    if bytes >= size || !count.is_multiple_of(size_of::<i32>()) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    pids.truncate(count / size_of::<i32>());
+    let own = i32::try_from(std::process::id()).map_err(|_| io::ErrorKind::InvalidData)?;
+    if !pids.contains(&own) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    for pid in pids {
+        let id = u32::try_from(pid).map_err(|_| io::ErrorKind::InvalidData)?;
+        if let Some(path) = image(id) {
+            if path == expected {
+                return Ok(true);
+            }
+            continue;
+        }
+        // SAFETY: signal zero tests existence only. Never target a group.
+        if pid <= 1
+            || unsafe { libc::kill(pid, 0) } == 0
+            || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(false)
+}
+
 /// A root-owned record binds the PID and native start time to this user's
 /// privileged launch. Ignore stale PIDs. An inaccessible live process blocks
 /// teardown rather than being treated as dead.
@@ -133,4 +180,13 @@ pub(crate) fn recorded(exe: &Path) -> Result<Option<OwnedPid>, String> {
         return Err("Cannot verify privileged kernel image".to_owned());
     }
     Ok(Some(owned))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn same_user_image_blocks_publication() -> std::io::Result<()> {
+        assert!(super::ordinary_occupied(&std::env::current_exe()?)?);
+        Ok(())
+    }
 }

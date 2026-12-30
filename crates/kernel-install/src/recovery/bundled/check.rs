@@ -391,6 +391,13 @@ impl BundledCheck {
 }
 
 impl BundledDelivery {
+    /// For checking directory occupancy before publishing missing files.
+    /// Only `installed` authorizes building the startup command.
+    #[must_use]
+    pub fn paths(&self) -> &zephyr_kernel::KernelPaths {
+        self.check.launch.paths()
+    }
+
     #[must_use]
     pub const fn run_file(&self) -> &BundledRunFile {
         &self.file

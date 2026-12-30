@@ -1,7 +1,7 @@
 //! Leave an ordinary primary running throughout preparation. Only the host
 //! holding its exact accepted generation may seal it as the stable fallback.
 use super::{
-    linux, network,
+    network,
     recovery::{ClaimedRollback, Failure, Rollback, SessionHost},
     ManagedChild, PrimaryPeer, ProcessOwner, Supervisor,
 };
@@ -37,6 +37,19 @@ use zephyr_kernel_install::{
 
 fn stale() -> io::Error {
     io::ErrorKind::InvalidData.into()
+}
+
+fn require_vacant(paths: &zephyr_kernel::KernelPaths) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let occupied = super::linux::occupied(&paths.exe, &paths.home, None)?;
+    #[cfg(windows)]
+    let occupied = crate::core_manager::core::core_process::win_stray::occupied(&paths.home);
+    #[cfg(target_os = "macos")]
+    let occupied = super::macos_root::occupied(&paths.exe)?;
+    if occupied {
+        return Err(stale());
+    }
+    Ok(())
 }
 
 /// Copy only small fields under the core mutex. The weak peer is not a
@@ -838,7 +851,7 @@ impl Restored {
 }
 
 impl Standby {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn stage_interrupted_trial(&mut self) -> io::Result<()> {
         self.delivery.after_retirement()?;
         self.delivery.install_trial(&|| true)?;
@@ -992,15 +1005,16 @@ impl Standby {
         self.delivery.after_retirement()?;
         self.admit(None)?;
         let lease = store.bundled_input()?;
+        // The lease excludes supervised launches, not an orphan started
+        // outside the journal. Check before publication and again on launch.
+        require_vacant(self.delivery.paths())?;
         if self.binding.activation.is_some() {
             self.delivery.install_trial(active)?;
         } else {
             self.delivery.install(active)?;
         }
         let launch = self.delivery.installed()?;
-        if linux::occupied(&launch.paths().exe, &launch.paths().home, None)? {
-            return Err(stale());
-        }
+        require_vacant(launch.paths())?;
         let closed = self.delivery.controller_only(active)?;
         let filename = closed.command().args.last().ok_or_else(stale)?.clone();
         let mut command = crate::kernel::launch::command(closed.command());
@@ -1153,7 +1167,7 @@ impl super::Supervisor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests {
     use super::*;
     use std::{fs, net::TcpListener, path::PathBuf, process::Stdio, time::Duration};
@@ -1805,6 +1819,8 @@ pub(crate) mod tests {
         );
         fs::remove_file(&launch.paths().rendered)?;
         let mut standby = fallback.bind(&store, &[2; 32], &|| true)?;
+        assert!(require_vacant(standby.delivery.paths()).is_err());
+        assert!(!launch.paths().rendered.try_exists()?);
         assert!(standby.admit(None).is_err());
         standby.admit(core.process().and_then(ManagedChild::identity))?;
         for change in 0..3 {
@@ -1844,6 +1860,7 @@ pub(crate) mod tests {
         assert!(verified.current(&*previous_slot.lock().map_err(|_lock| stale())?));
         retiring.retire(transition)?;
         assert!(retiring.snapshot().is_none());
+        require_vacant(standby.delivery.paths())?;
         assert!(previous_slot
             .lock()
             .map_err(|_lock| stale())?

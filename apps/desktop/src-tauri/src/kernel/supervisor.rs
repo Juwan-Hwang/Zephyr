@@ -111,7 +111,7 @@ impl From<Child> for ProcessHandle {
 }
 use zephyr_kernel_install::{BundledPool, BundledWriter, CheckedConfig, RuntimeLease};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub mod bundled;
 #[cfg(target_os = "linux")]
 pub(crate) mod comparison;

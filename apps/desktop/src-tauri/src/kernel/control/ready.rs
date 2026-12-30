@@ -321,7 +321,6 @@ pub(crate) async fn selectors(
     .await
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) async fn read_primary(
     peer: &crate::kernel::supervisor::PrimaryPeer,
     port: u16,
@@ -344,7 +343,6 @@ pub(crate) async fn read_primary(
 
 /// An acknowledgement alone cannot prove that the selection took effect.
 /// Re-read all groups and the mode before publishing the replacement.
-#[cfg(target_os = "linux")]
 pub(crate) async fn write_primary(
     peer: &crate::kernel::supervisor::PrimaryPeer,
     port: u16,
@@ -367,7 +365,6 @@ pub(crate) async fn write_primary(
     .flatten()
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) async fn reject_challenge(
     peer: &crate::kernel::supervisor::PrimaryPeer,
     port: u16,

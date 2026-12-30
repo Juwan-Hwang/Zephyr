@@ -325,7 +325,7 @@ impl Ready<NativeBinding, CheckedConfig> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl Reservation<super::bundled::Binding, super::bundled::Fallback> {
     pub(crate) fn preflight_bundled(
         self,
@@ -356,7 +356,7 @@ impl Reservation<super::bundled::Binding, super::bundled::Fallback> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl Ready<super::bundled::Binding, super::bundled::Standby> {
     pub(crate) fn begin(
         self,
@@ -456,7 +456,7 @@ impl NativeApplying {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl Applying<super::bundled::Binding, super::bundled::Standby> {
     pub(crate) fn run_file(&self) -> zephyr_kernel_install::recovery::BundledRunFile {
         self.candidate.checked.run_file().clone()

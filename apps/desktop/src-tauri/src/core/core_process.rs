@@ -240,16 +240,19 @@ pub(crate) mod win_stray {
     /// its files, but never infer ownership or request terminate rights here.
     pub fn occupied(core_dir: &Path) -> bool {
         let core_dirs = path_forms(core_dir);
-        core_process_ids().into_iter().any(|pid| {
+        let Some(pids) = core_process_ids() else {
+            return true;
+        };
+        pids.into_iter().any(|pid| {
             // SAFETY: the return value is checked before use.
             let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             if process.is_null() {
-                return false;
+                return true;
             }
             let image = image_path(process);
             // SAFETY: this is the handle opened above, closed exactly once.
             unsafe { CloseHandle(process) };
-            image.is_some_and(|image_file| {
+            image.is_none_or(|image_file| {
                 path_forms(&image_file).iter().any(|image| {
                     core_dirs
                         .iter()
@@ -260,12 +263,12 @@ pub(crate) mod win_stray {
     }
 
     /// The ids of running processes named like the core, this one excepted.
-    fn core_process_ids() -> Vec<u32> {
+    fn core_process_ids() -> Option<Vec<u32>> {
         let mut pids = Vec::new();
         // Safety: a documented Windows API; the result is checked below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-            return pids;
+            return None;
         }
         let own_pid = std::process::id();
         // Safety: the structure consists of integers and an integer array.
@@ -274,6 +277,7 @@ pub(crate) mod win_stray {
         // Safety: `snapshot` is a valid snapshot handle and `entry` has its
         // size set, as the API requires.
         let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+        let started = more;
         while more {
             let name: Vec<u16> = entry
                 .szExeFile
@@ -289,9 +293,11 @@ pub(crate) mod win_stray {
             // Safety: as for `Process32FirstW` above.
             more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
         }
+        // SAFETY: read the enumeration status before CloseHandle changes it.
+        let complete = started && unsafe { GetLastError() } == ERROR_NO_MORE_FILES;
         // Safety: `snapshot` is a valid handle that is not used afterwards.
         unsafe { CloseHandle(snapshot) };
-        pids
+        complete.then_some(pids)
     }
 
     /// The full path of the executable of `process`.
