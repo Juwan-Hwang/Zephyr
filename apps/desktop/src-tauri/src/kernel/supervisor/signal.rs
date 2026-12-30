@@ -1,30 +1,17 @@
 //! The process holds the pending pair across timeouts, cancellation and late
 //! callbacks. Only a fresh proof for this exact delivery can thaw the writer.
-use super::{linux, lock, ManagedChild, Process, ProcessOwner, ProcessRole};
-use crate::kernel::control::ready::{initial, Start};
+use super::{delivery::eligible, linux, lock, ManagedChild, Process, ProcessOwner, ProcessRole};
+use crate::kernel::control::ready::Start;
 use rand::RngExt as _;
-use std::{io, os::fd::AsRawFd as _, sync::Arc, time::Duration};
-use tokio::time::{sleep_until, timeout_at, Instant};
+use std::{io, os::fd::AsRawFd as _, sync::Arc};
+use tokio::time::Instant;
 use zephyr_kernel::{
     control::RuntimeFacts,
     managed::{AuditedConfig, PendingSignal},
 };
 use zephyr_kernel_install::{SignalWrite, StagedSignal};
 
-#[derive(Default)]
-pub(super) struct Delivery {
-    pub(super) confirmed: Option<Arc<AuditedConfig>>,
-    pub(super) refresh: Option<super::idle::RefreshState>,
-    pending: Option<Arc<Attempt>>,
-}
-
-impl Delivery {
-    pub(super) const fn frozen(&self) -> bool {
-        self.pending.is_some()
-    }
-}
-
-struct Attempt {
+pub(super) struct Attempt {
     target: ProcessOwner,
     pair: Arc<PendingSignal>,
     sent: bool,
@@ -65,25 +52,7 @@ fn stale() -> io::Error {
     io::Error::other("kernel delivery no longer applicable")
 }
 
-fn eligible(config: &AuditedConfig) -> bool {
-    // A controller handshake alone cannot verify the device or routes.
-    config.loopback_bindings().is_some()
-}
-
 impl Process {
-    fn owns(&mut self, owner: ProcessOwner) -> bool {
-        owner.role == ProcessRole::Primary
-            && !self.requested
-            && self.identity.is_some()
-            && self.checked.is_some()
-            && self.registration.as_ref().is_some_and(|r| r.owner == owner)
-            && matches!(self.try_wait(), Ok(None))
-    }
-
-    fn accepts(&mut self, source: ProcessOwner) -> bool {
-        self.delivery.pending.is_none() && self.owns(source)
-    }
-
     fn waiting(&mut self, target: ProcessOwner) -> Option<&Arc<Attempt>> {
         let owner = self.registration.as_ref()?.owner;
         if owner.operation != target.operation || !self.owns(owner) {
@@ -97,131 +66,6 @@ impl Process {
 }
 
 impl ManagedChild {
-    pub(crate) fn managed_current(&self, owner: ProcessOwner, config: &Arc<AuditedConfig>) -> bool {
-        let Ok(mut process) = self.0.lock() else {
-            return false;
-        };
-        if !process.accepts(owner)
-            || !process
-                .delivery
-                .confirmed
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, config))
-        {
-            return false;
-        }
-        if config.fake_ip_database().is_none() {
-            return true;
-        }
-        let receipt = process.checked.clone();
-        drop(process);
-        receipt.is_some_and(|checked| checked.verify_runtime_cache().is_ok())
-    }
-
-    // The monitor briefly locks the same child to open its pidfd. Wait for
-    // contention only, and never hold the guard over a suspension point.
-    async fn with_process<T>(
-        &self,
-        deadline: Instant,
-        read: impl FnOnce(&mut Process) -> Option<T>,
-    ) -> Option<T> {
-        while Instant::now() < deadline {
-            match self.0.try_lock() {
-                Ok(mut process) => return read(&mut process),
-                Err(std::sync::TryLockError::Poisoned(_)) => return None,
-                Err(std::sync::TryLockError::WouldBlock) => (),
-            }
-            sleep_until(deadline.min(Instant::now() + Duration::from_millis(5))).await;
-        }
-        None
-    }
-
-    /// Bind the first successful observation to the exact bytes that were
-    /// launched. No disk reads or control requests under the process lock.
-    pub async fn confirm_managed(
-        &self,
-        owner: ProcessOwner,
-        config: Arc<AuditedConfig>,
-        deadline: Instant,
-    ) -> Option<RuntimeFacts> {
-        let receipt = self
-            .with_process(deadline, |process| {
-                if !eligible(&config)
-                    || !process.accepts(owner)
-                    || process.delivery.confirmed.is_some()
-                {
-                    return None;
-                }
-                process.checked.clone()
-            })
-            .await?;
-        let (verified, checked_receipt) = timeout_at(
-            deadline,
-            tokio::task::spawn_blocking(move || {
-                receipt
-                    .checked_managed(&config)
-                    .then_some((config, receipt))
-            }),
-        )
-        .await
-        .ok()?
-        .ok()??;
-        let facts = self.sample(&verified, Start::Spawn, deadline).await?;
-        // A new cache is empty until the child initializes its database.
-        // Require live writer evidence after readiness, before publication.
-        if verified.fake_ip_database().is_some() {
-            timeout_at(
-                deadline,
-                tokio::task::spawn_blocking(move || checked_receipt.verify_runtime_cache()),
-            )
-            .await
-            .ok()?
-            .ok()?
-            .ok()?;
-        }
-        self.with_process(deadline, |process| {
-            if !process.accepts(owner) || process.delivery.confirmed.is_some() {
-                return None;
-            }
-            process.delivery.confirmed = Some(verified);
-            Some(facts)
-        })
-        .await
-    }
-
-    pub(super) async fn sample(
-        &self,
-        next: &AuditedConfig,
-        start: Start<'_>,
-        deadline: Instant,
-    ) -> Option<RuntimeFacts> {
-        while Instant::now() < deadline {
-            if let Some(facts) = initial(self, next, start, deadline).await {
-                let required = next.loopback_bindings()?;
-                let identity = self
-                    .with_process(deadline, |process| process.identity)
-                    .await?;
-                let owned = timeout_at(
-                    deadline,
-                    tokio::task::spawn_blocking(move || super::owns_listeners(identity, &required)),
-                )
-                .await
-                .ok()?
-                .ok()?;
-                if owned {
-                    return Some(facts);
-                }
-            }
-            if let Ok(mut process) = self.0.try_lock() {
-                if process.requested || !matches!(process.try_wait(), Ok(None)) {
-                    return None;
-                }
-            }
-            sleep_until(deadline.min(Instant::now() + Duration::from_millis(50))).await;
-        }
-        None
-    }
-
     /// No external check here. The pinned kernel validates before its second
     /// read. A different process, build or dependency set needs a fresh start.
     pub fn prepare_signal(

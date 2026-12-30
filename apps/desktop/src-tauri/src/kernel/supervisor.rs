@@ -117,6 +117,8 @@ pub mod bundled;
 pub(crate) mod comparison;
 #[cfg(any(test, target_os = "macos"))]
 mod darwin;
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+mod delivery;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod extension_tests;
 #[cfg(target_os = "linux")]
@@ -263,8 +265,8 @@ struct Process {
     // Only the rollback launcher may replace the fixed final -f operand.
     // Keep that exact argument for later ownership checks after cleanup.
     recovery_file: Option<std::ffi::OsString>,
-    #[cfg(target_os = "linux")]
-    delivery: signal::Delivery,
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    delivery: delivery::Delivery,
     #[cfg(target_os = "linux")]
     bridge: Option<federation::LiveBridge>,
     requested: bool,
@@ -414,8 +416,8 @@ impl From<Child> for ManagedChild {
             writer: None,
             pool: None,
             recovery_file: None,
-            #[cfg(target_os = "linux")]
-            delivery: signal::Delivery::default(),
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            delivery: delivery::Delivery::default(),
             #[cfg(target_os = "linux")]
             bridge: None,
             requested: false,
@@ -471,6 +473,7 @@ impl ManagedChild {
             identity: Some(identity),
             ordinary: None,
             recovery_file: None,
+            delivery: delivery::Delivery::default(),
             registration: None,
             checked: None,
             writer: None,
@@ -620,7 +623,6 @@ impl PrimaryPeer {
         }
         self.process.upgrade().is_some_and(|handle| {
             handle.try_lock().is_ok_and(|mut process| {
-                #[cfg(target_os = "linux")]
                 if process.delivery.frozen() {
                     return false;
                 }
@@ -661,7 +663,7 @@ impl ManagedChild {
     /// removes the registration on exit. Only a session read may authorize I/O.
     pub(crate) fn primary_registered(&self, run: RunRef) -> Option<bool> {
         let process = self.0.try_lock().ok()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if process.delivery.frozen() {
             return Some(false);
         }
