@@ -1602,7 +1602,23 @@ mod bundled_cases {
             )
             .await?;
         } else {
+            // Hold admission so both readers see the failed trial before
+            // the observer can claim it and publish the restored source.
+            let guard = crate::core_manager::core::CORE_START_LOCK.lock().await;
             crate::kernel::supervisor::extension_tests::crash_foreground(&state.0, run, false)?;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while crate::core_manager::core::core_process::get_core_uptime(host.clone())
+                    .await?
+                    .is_some()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok::<(), String>(())
+            })
+            .await??;
+            assert!(crate::speed_test::held_port(host).is_none());
+            assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+            drop(guard);
         }
         verify_restored(host, receivers, run, kind, &home).await?;
         stop_extension(host, &home)

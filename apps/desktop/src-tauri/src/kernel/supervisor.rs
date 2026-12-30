@@ -1069,6 +1069,17 @@ impl ManagedChild {
     pub fn try_wait(&self) -> std::io::Result<Option<ExitStatus>> {
         lock(&self.0).try_wait()
     }
+
+    /// The foreground mutex may be held here. Never wait for a concurrent
+    /// service stop, and never interpret contention as proof of an exit.
+    pub(crate) fn poll_exit(&self) -> std::io::Result<bool> {
+        let mut process = self.0.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => std::io::ErrorKind::WouldBlock,
+            std::sync::TryLockError::Poisoned(_) => std::io::ErrorKind::Interrupted,
+        })?;
+        Ok(process.try_wait()?.is_some())
+    }
+
     #[cfg(any(windows, test))]
     pub(crate) fn stop_request(&self) -> ChildStop {
         ChildStop(Arc::clone(&self.0))
@@ -1524,6 +1535,19 @@ mod tests {
         let mut child = command.spawn().unwrap();
         let input = child.stdin.take().unwrap();
         (child.into(), input)
+    }
+
+    #[test]
+    fn foreground_poll_cannot_reap_a_busy_child() {
+        let (child, _input) = waiting_child();
+        let busy = child.0.lock().unwrap();
+        assert_eq!(
+            child.poll_exit().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(busy);
+        assert!(!child.poll_exit().unwrap());
+        child.terminate().unwrap();
     }
 
     #[cfg(target_os = "linux")]

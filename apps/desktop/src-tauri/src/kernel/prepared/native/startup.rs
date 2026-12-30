@@ -234,8 +234,13 @@ pub(crate) async fn wait_for_ordinary(app: &AppHandle) -> Result<(), String> {
     }
 }
 
+pub(crate) fn is_ordinary(app: &AppHandle) -> bool {
+    app.try_state::<Startup>()
+        .is_some_and(|gate| *gate.0.borrow() == Status::Ordinary)
+}
+
 pub(crate) fn require_ordinary(app: &AppHandle) -> Result<(), String> {
-    (*app.state::<Startup>().0.borrow() == Status::Ordinary)
+    is_ordinary(app)
         .then_some(())
         .ok_or_else(|| BLOCKED.to_owned())
 }

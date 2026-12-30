@@ -1002,18 +1002,11 @@ fn recorded_listener(app: &tauri::AppHandle) -> Option<Listener> {
     use tauri::Manager as _;
     let state = app.state::<crate::core_manager::CoreState>();
     let mut core = state.0.lock().ok()?;
-    if let Some(child) = core.process() {
-        match child.try_wait() {
-            Ok(None) => {}
-            Ok(Some(_)) => {
-                crate::core_manager::core::core_process::clear_stopped_core_state(&mut core);
-                drop(core);
-                speed_test_cancel(None);
-                lookup_exit_ip_cancel();
-                return None;
-            }
-            Err(_) => return None,
-        }
+    if crate::core_manager::core::core_process::read_exit(app, &mut core).ok()? {
+        drop(core);
+        speed_test_cancel(None);
+        lookup_exit_ip_cancel();
+        return None;
     }
     core.last_port()?;
     let listener = core.speed_test_listener().cloned();

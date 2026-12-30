@@ -2556,6 +2556,7 @@ pub async fn start_core_with(
     if !wait_for_running_stops().await {
         return Err(CORE_STILL_STOPPING.to_owned());
     }
+    startup::require_ordinary(&app)?;
     if superseded_since(&state, expect_started_at) {
         return Err(CORE_START_SUPERSEDED.to_owned());
     }
@@ -2600,12 +2601,10 @@ fn superseded_since(
     if core.extension_session().is_some() {
         return true;
     }
-    if matches!(
-        core.process().map(ManagedChild::try_wait),
-        Some(Ok(Some(_)))
-    ) {
-        clear_stopped_core_state(&mut core);
-        return false;
+    match poll_foreground_exit(&mut core, true) {
+        Ok(true) => return false,
+        Err(_) => return true,
+        Ok(false) => {}
     }
     core.started_at().is_some() && core.started_at() != expected
 }
@@ -2644,10 +2643,11 @@ async fn is_prism_confirmed_and_rule_files_unchanged(
 /// Ordinary starts and the binary updater cannot transfer a service device.
 /// Check the handle even when the controller has not reported its facts yet.
 #[cfg(any(windows, test))]
-fn replacement_allowed(core: &CoreData) -> Result<(), String> {
+fn replacement_allowed(core: &mut CoreData) -> Result<(), String> {
     if core.extension_session().is_some() {
         return Err("Extension kernel requires a prepared handoff".to_owned());
     }
+    poll_foreground_exit(core, true).map_err(|_| CORE_START_SUPERSEDED)?;
     let local = match core.process() {
         None => true,
         Some(child) => child.is_local().ok_or(CORE_START_SUPERSEDED)?,
@@ -2667,8 +2667,8 @@ pub(crate) fn require_local_replacement(app: &AppHandle, state: &CoreState) -> R
     zephyr_kernel_install::check_native_privileges().map_err(|_| {
         "Start Zephyr without administrator rights and authorize TUN separately.".to_owned()
     })?;
-    let core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
-    replacement_allowed(&core)
+    let mut core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
+    replacement_allowed(&mut core)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2683,7 +2683,14 @@ struct StartBasis {
 
 impl StartBasis {
     fn capture(state: &CoreState) -> Result<Self, String> {
-        let core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
+        let mut core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
+        // Both direct and forced starts enter with the ordinary start guard.
+        // An exited service must not make the new basis look like a live TUN.
+        poll_foreground_exit(&mut core, true).map_err(|_| CORE_START_SUPERSEDED)?;
+        Self::snapshot(&core)
+    }
+
+    fn snapshot(core: &CoreData) -> Result<Self, String> {
         Ok(Self {
             network: crate::kernel::supervisor::network::awake_revision()
                 .ok_or(CORE_START_SUPERSEDED)?,
@@ -2696,7 +2703,12 @@ impl StartBasis {
     }
 
     fn confirm(self, state: &CoreState) -> Result<(), String> {
-        if Self::capture(state)? != self {
+        let core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
+        if Self::snapshot(&core)? != self
+            || core
+                .process()
+                .is_some_and(|child| !matches!(child.poll_exit(), Ok(false)))
+        {
             return Err(CORE_START_SUPERSEDED.to_owned());
         }
         Ok(())
@@ -3086,7 +3098,7 @@ async fn start_core_locked(
             && runs_requested_config(core.last_config_path(), &requested_name, requested_missing)
             && core
                 .process()
-                .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+                .is_some_and(|child| matches!(child.poll_exit(), Ok(false)));
         let snapshot = reusable.then(|| {
             (
                 core.last_config_path().map(str::to_owned),
@@ -4470,6 +4482,7 @@ async fn start_core_recorded(
     admission: StartAdmission<'_>,
 ) -> Result<CoreStartResult, String> {
     catch_start_panic(async move {
+        startup::require_ordinary(&app)?;
         if superseded_since(&state, expect_started_at) {
             return Err(CORE_START_SUPERSEDED.to_owned());
         }
@@ -4543,9 +4556,24 @@ fn restart_profile_and_args(
     )
 }
 
+/// A trial's exact handle and accepted text are the rollback owner's proof,
+/// even after an exit. Readers may report the exit but cannot consume it.
+fn poll_foreground_exit(core: &mut CoreData, ordinary: bool) -> std::io::Result<bool> {
+    let Some(child) = core.process() else {
+        return Ok(false);
+    };
+    let exited = child.poll_exit()?;
+    if exited && ordinary {
+        clear_stopped_core_state(core);
+    }
+    Ok(exited)
+}
+
+pub(crate) fn read_exit(app: &AppHandle, core: &mut CoreData) -> std::io::Result<bool> {
+    poll_foreground_exit(core, startup::is_ordinary(app))
+}
+
 /// Clear all state fields that become stale when the core process stops.
-/// Called from both `stop_core_inner` and the exited-process branch of
-/// `get_core_uptime` to keep the reset logic in one place.
 pub(crate) fn clear_stopped_core_state(lock: &mut CoreData) {
     if lock.extension_session().is_some() {
         return;
@@ -4827,25 +4855,16 @@ pub async fn get_core_uptime(app: AppHandle) -> Result<Option<u64>, String> {
     // If we have a Child handle, verify liveness via try_wait().
     // Distinguish "process exited" from "try_wait error" — only clear
     // started_at when the process actually exited.
-    if let Some(child) = lock.process() {
-        match child.try_wait() {
-            Ok(None) => { /* alive — proceed */ }
-            Ok(Some(_)) => {
-                // Process exited — clear started_at, process handle, and stale ports.
-                // Without clearing ports, other commands (e.g. update_config) may
-                // attempt requests to a stale/reused localhost port.
-                clear_stopped_core_state(&mut lock);
-                return Ok(None);
-            }
-            Err(e) => {
-                // Could not determine process state — log and trust started_at.
-                emit_warn!(
-                    Core,
-                    CORE_HEALTH_CHECK_FAILED,
-                    "Failed to check core process status: {}",
-                    e
-                );
-            }
+    match read_exit(&app, &mut lock) {
+        Ok(true) => return Ok(None),
+        Ok(false) => {}
+        Err(e) => {
+            emit_warn!(
+                Core,
+                CORE_HEALTH_CHECK_FAILED,
+                "Failed to check core process status: {}",
+                e
+            );
         }
     }
     // If there's no Child (e.g. macOS TUN mode where mihomo is started as root),
@@ -5086,7 +5105,7 @@ mod tests {
     fn force_or_profile_replacement_preserves_the_service_run() {
         use zephyr_kernel::control::{Fact, RuntimeFacts};
         let mut core = CoreData::new();
-        assert!(replacement_allowed(&core).is_ok());
+        assert!(replacement_allowed(&mut core).is_ok());
         core.set_started_at(Some(std::time::Instant::now()));
         core.set_last_port(Some(9090));
         core.set_last_config_path(Some("live.yaml".to_owned()));
@@ -5098,7 +5117,7 @@ mod tests {
         });
         for (force, profile) in [(true, "live.yaml"), (false, "new.yaml")] {
             assert!(force || !runs_requested_config(core.last_config_path(), profile, false));
-            assert!(replacement_allowed(&core)
+            assert!(replacement_allowed(&mut core)
                 .unwrap_err()
                 .starts_with("TUN_SERVICE_ACTIVE:"));
             assert_eq!(core.run_ref(), Some(live));
@@ -5106,7 +5125,7 @@ mod tests {
             assert_eq!(core.runtime_facts().tun_enabled, Fact::Observed(true));
         }
         clear_stopped_core_state(&mut core);
-        assert!(replacement_allowed(&core).is_ok());
+        assert!(replacement_allowed(&mut core).is_ok());
     }
 
     #[cfg(unix)]
@@ -5137,14 +5156,14 @@ mod tests {
             .is_err());
         assert_eq!(core.run_ref(), Some(run));
         assert!(core.process().unwrap().try_wait().unwrap().is_none());
-        assert!(replacement_allowed(&core).is_err());
+        assert!(replacement_allowed(&mut core).is_err());
 
         let stopped = BundledStop::capture(&core).unwrap().execute().unwrap();
         assert!(core.process().unwrap().try_wait().unwrap().is_some());
         stopped.finish(&mut core).unwrap();
         assert!(core.process().is_none());
         assert!(core.run_ref().is_none());
-        assert!(replacement_allowed(&core).is_ok());
+        assert!(replacement_allowed(&mut core).is_ok());
     }
 
     #[cfg(unix)]
@@ -5160,17 +5179,70 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        clear_stopped_core_state(&mut core);
+        assert!(poll_foreground_exit(&mut core, true).unwrap());
         let idle = core.instance_revision();
         stop.execute().unwrap().finish(&mut core).unwrap();
         assert_eq!(core.instance_revision(), idle);
-        assert!(replacement_allowed(&core).is_ok());
+        assert!(replacement_allowed(&mut core).is_ok());
         let _input = running_device(&mut core);
         let run = core.run_ref().unwrap();
         assert!(late.execute().unwrap().finish(&mut core).is_err());
         assert_eq!(core.run_ref(), Some(run));
         assert_eq!(core.runtime_facts().tun_enabled.confirmed(), Some(true));
         assert!(core.process().unwrap().try_wait().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_and_update_reap_the_exited_device_without_an_uptime_read() {
+        for update in [false, true] {
+            let mut core = CoreData::new();
+            let input = running_device(&mut core);
+            let revision = core.instance_revision();
+            assert!(replacement_allowed(&mut core).is_err());
+            drop(input);
+            let state = CoreState(std::sync::Mutex::new(core));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                // Forced and same-profile starts both capture before deciding reuse.
+                let idle = if update {
+                    replacement_allowed(&mut state.0.lock().unwrap()).is_ok()
+                } else {
+                    !StartBasis::capture(&state).unwrap().live
+                };
+                if idle {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let mut core = state.0.lock().unwrap();
+            assert_eq!(core.instance_revision(), revision + 1);
+            assert!(core.process().is_none() && core.run_ref().is_none());
+            assert!(core.runtime_facts().tun_enabled.confirmed().is_none());
+            assert!(replacement_allowed(&mut core).is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trial_exit_can_be_read_repeatedly_before_rollback_retires_the_handle() {
+        let mut core = CoreData::new();
+        let input = running_device(&mut core);
+        let run = core.run_ref().unwrap();
+        let owner = BundledStop::capture(&core).unwrap();
+        drop(input);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !poll_foreground_exit(&mut core, false).unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(poll_foreground_exit(&mut core, false).unwrap());
+        assert_eq!(core.run_ref(), Some(run));
+        assert!(core.process().is_some());
+        assert_eq!(core.runtime_facts().tun_enabled.confirmed(), Some(true));
+        owner.execute().unwrap().finish(&mut core).unwrap();
+        assert!(core.process().is_none());
     }
 
     #[cfg(unix)]
