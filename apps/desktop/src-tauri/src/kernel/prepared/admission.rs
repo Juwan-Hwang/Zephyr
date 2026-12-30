@@ -85,7 +85,7 @@ impl Foreground {
         }
     }
 
-    const fn permits_profile(self, target: KernelKind, elevated: bool) -> bool {
+    const fn permits_crossing(self, target: KernelKind, elevated: bool) -> bool {
         matches!(
             (self, target, elevated),
             (Self::Bundled, KernelKind::SingBox, true) | (Self::Hosted, KernelKind::Mihomo, false)
@@ -113,20 +113,42 @@ pub(super) fn eligible(app: &AppHandle, elevated: bool) -> Result<(), Issue> {
         .ok_or(Issue::Unconfirmed)
 }
 
-/// Only a checked profile activation or its exact reversal can cross the
-/// service boundary. Return whether the outgoing process owns the device.
-pub(super) fn profile(
+/// Return whether the outgoing process owns the device. A switch only
+/// authorizes preparation; Origin still has to prove the exact predecessor.
+fn transition(
     app: &AppHandle,
     target: KernelKind,
     elevated: bool,
-    edit: Option<&providers::recovery::ProfileEdit>,
+    crossing: bool,
 ) -> Result<bool, Issue> {
     let slot = foreground(app, elevated)?;
-    if slot.permits(elevated) || (edit.is_some() && slot.permits_profile(target, elevated)) {
+    if slot.permits(elevated) || (crossing && slot.permits_crossing(target, elevated)) {
         Ok(matches!(slot, Foreground::Hosted))
     } else {
         Err(Issue::Unconfirmed)
     }
+}
+
+pub(super) fn request(app: &AppHandle, plan: &managed::Request) -> Result<bool, Issue> {
+    let crossing = plan.device_switch()
+        || (plan.intent == managed::Intent::Activate
+            && plan.build.is_none()
+            && plan.selection_revision.is_none()
+            && matches!(plan.input.selections, providers::Selections::Profile(_))
+            && (plan.activation.is_some() || plan.target == KernelKind::Mihomo));
+    transition(app, plan.target, plan.input.launch.elevated, crossing)
+}
+
+pub(super) fn return_to_bundled(
+    app: &AppHandle,
+    reversal: Option<&providers::recovery::Binding>,
+) -> Result<bool, Issue> {
+    let crossing = reversal.is_some_and(|saved| {
+        saved.elevated
+            && saved.build.kind == KernelKind::SingBox
+            && (saved.activation.is_some() || saved.selection_revision.is_some())
+    });
+    transition(app, KernelKind::Mihomo, false, crossing)
 }
 
 /// Drop the mode guard before the start guard. No entry point from a Prism
@@ -252,7 +274,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn managed_tun_crossing_is_limited_to_bundled_profile_changes() {
+    fn managed_tun_crossing_is_limited_to_bundled_and_hosted_processes() {
         for (slot, ordinary, hosted) in [
             (Foreground::Idle, true, true),
             (Foreground::Ordinary, true, false),
@@ -262,11 +284,11 @@ mod tests {
             assert_eq!(slot.permits(false), ordinary);
             assert_eq!(slot.permits(true), hosted);
         }
-        assert!(Foreground::Bundled.permits_profile(KernelKind::SingBox, true));
-        assert!(Foreground::Hosted.permits_profile(KernelKind::Mihomo, false));
-        assert!(!Foreground::Ordinary.permits_profile(KernelKind::SingBox, true));
-        assert!(!Foreground::Bundled.permits_profile(KernelKind::Xray, true));
-        assert!(!Foreground::Hosted.permits_profile(KernelKind::SingBox, false));
+        assert!(Foreground::Bundled.permits_crossing(KernelKind::SingBox, true));
+        assert!(Foreground::Hosted.permits_crossing(KernelKind::Mihomo, false));
+        assert!(!Foreground::Ordinary.permits_crossing(KernelKind::SingBox, true));
+        assert!(!Foreground::Bundled.permits_crossing(KernelKind::Xray, true));
+        assert!(!Foreground::Hosted.permits_crossing(KernelKind::SingBox, false));
         let mut core = super::super::CoreData::new();
         assert!(Foreground::read(&core).unwrap().permits(true));
         // A positive TUN fact without an authenticated delivery isn't a grant.

@@ -52,12 +52,7 @@ fn return_policy(
     reversal: Option<&Binding>,
 ) -> Result<bool, Issue> {
     if matches!(destination, RecoveryAccess::Bundled(_)) {
-        return super::admission::profile(
-            app,
-            KernelKind::Mihomo,
-            false,
-            reversal.and_then(|binding| binding.activation.as_ref()),
-        );
+        return super::admission::return_to_bundled(app, reversal);
     }
     super::admission::eligible(app, destination.elevated())?;
     Ok(destination.elevated())
@@ -98,7 +93,11 @@ impl Undo {
         };
         let reversal = match &sources.current.access {
             RecoveryAccess::Managed { binding, .. }
-                if binding.preference.is_some() || binding.activation.is_some() =>
+                if binding.preference.is_some()
+                    || binding.activation.is_some()
+                    || (binding.elevated
+                        && binding.selection_revision.is_some()
+                        && matches!(fallback.access, RecoveryAccess::Bundled(_))) =>
             {
                 let reversible = match &fallback.access {
                     RecoveryAccess::Bundled(_) => true,
@@ -135,7 +134,10 @@ impl Undo {
             .is_some_and(|binding| binding.activation.is_some())
         {
             "The previously active profile will also be restored."
-        } else if reversal.is_some() {
+        } else if reversal
+            .as_ref()
+            .is_some_and(|binding| binding.preference.is_some())
+        {
             "The kernel preference saved by this switch will also be restored."
         } else {
             "Kernel preferences will stay unchanged."

@@ -2954,9 +2954,9 @@ async fn bundled_handoff(mode: zephyr_kernel::control::Mode) -> TestResult {
         assert!(verified.observe(Mode::Rule, deadline()).await.is_none());
     }
     let observation = verified.observe(mode, deadline()).await.ok_or("readback")?;
-    let choices = observation.selections().ok_or("selection proof")?;
+    let choices = observation.selections(false).ok_or("selection proof")?;
     let revision = choices.revision();
-    assert_ne!(previous.selections().unwrap().revision(), revision);
+    assert_ne!(previous.selections(false).unwrap().revision(), revision);
     let kind = KernelKind::SingBox;
     let plan = pinned_plan(kind)?;
     let filename = plan.url.path().rsplit('/').next().ok_or("archive")?;

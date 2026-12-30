@@ -434,7 +434,7 @@ fn prepare(
         authorized(&settings, &profile, family)?
     };
     let launch = cold::launch(&settings, target).ok_or(Issue::Privilege)?;
-    super::admission::profile(app, target, launch.elevated, activation.as_ref())?;
+    super::admission::desktop(app)?;
     let selections = if refresh.is_some() {
         super::previous::Origin::refresh_selections(app, base)?
     } else {
@@ -490,6 +490,7 @@ fn prepare(
         },
     };
     base.require(Base::read(app)?)?;
+    super::admission::request(app, &request)?;
     confirm(app, &request)?;
     Ok((request, Arc::new(text)))
 }
@@ -771,7 +772,7 @@ impl BundledPlan {
         // the projected preference to the committed host only after persistence.
         let pending = std::cell::Cell::new(true);
         let allowed = |binding: &bundled::Binding| {
-            super::admission::profile(app, request.target, false, request.activation.as_ref())
+            super::admission::request(app, &request)
                 .map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
             if Some(binding.host) != request.host_revision {
                 return Err(std::io::ErrorKind::InvalidData.into());
@@ -847,12 +848,7 @@ impl BundledPlan {
             .map_err(managed::Error::from)
             .and_then(|()| {
                 lifecycle_guard.with_config(|| {
-                    super::admission::profile(
-                        app,
-                        request.target,
-                        false,
-                        request.activation.as_ref(),
-                    )?;
+                    super::admission::request(app, &request)?;
                     self.profile_file
                         .revalidate(&self.profiles_dir, &|| !stopping())
                         .map_err(|_error| Issue::Stale)?;
@@ -971,7 +967,7 @@ impl BundledPlan {
     }
 }
 
-fn route_notice(target: KernelKind, hosted: bool, elevated: bool) -> Option<String> {
+pub(super) fn route_notice(target: KernelKind, hosted: bool, elevated: bool) -> Option<String> {
     let name = target.id();
     if elevated {
         let fallback = if hosted {
@@ -979,7 +975,7 @@ fn route_notice(target: KernelKind, hosted: bool, elevated: bool) -> Option<Stri
         } else {
             "If there is an ordinary previous profile, recovery will attempt to restore it without TUN."
         };
-        Some(format!("Allow the Windows service to run the pinned {name} build with administrator privileges?\n\nThis profile will manage device-wide IPv4, IPv6 and DNS routes, including after refresh or recovery. Switching interrupts existing connections. Traffic may bypass the tunnel while it is disconnected. {fallback}"))
+        Some(format!("Allow the Windows service to run the pinned {name} build with administrator privileges?\n\nThis profile will manage device-wide IPv4, IPv6 and DNS routes, including after refresh or recovery. The new process will not provide local proxy ports or a speed-test listener. Switching interrupts existing connections. Traffic may bypass the tunnel while it is disconnected. {fallback}"))
     } else if hosted {
         Some(format!("Stop device-wide TUN and start {name} without administrator privileges?\n\nThis interrupts connections. IPv4, IPv6 and DNS traffic may go directly to the network. The saved TUN preference stays on. If this switch fails, the Windows service may restart the previous privileged tunnel."))
     } else {
@@ -1013,8 +1009,7 @@ fn verify(
     plain_profile(app, &current.profile)?;
     confirm(app, &current)?;
     let elevated = current.input.launch.elevated;
-    let hosted =
-        super::admission::profile(app, current.target, elevated, current.activation.as_ref())?;
+    let hosted = super::admission::request(app, &current)?;
     if let Some(message) = route_notice(current.target, hosted, elevated)
         .filter(|_| current.intent == managed::Intent::Activate)
     {

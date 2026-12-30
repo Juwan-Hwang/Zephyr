@@ -68,16 +68,11 @@ pub(super) fn switch_to(
     override_kind: Option<KernelKind>,
     target: KernelKind,
 ) -> Option<Revision> {
-    // A bundled handoff reuses the ordinary primary's injected listeners.
-    // It cannot confer authority for a service-managed device or vice versa.
-    if !super::supports_unprivileged_policy(settings) {
-        return None;
-    }
     if target == KernelKind::Mihomo {
         let source = settings.kernel.for_profile(override_kind).kind;
         if settings.dns_rewrite_enabled == Some(true)
             || !settings.custom_args.is_empty()
-            || !pinned(settings, target)
+            || launch(settings, target)?.elevated
         {
             return None;
         }
@@ -95,7 +90,9 @@ pub(super) fn switch_to(
 }
 
 fn switch_stamp(settings: &Settings, baseline: Revision, target: KernelKind) -> Option<Revision> {
-    if !matches!(target, KernelKind::SingBox | KernelKind::Xray) || !pinned(settings, target) {
+    if !matches!(target, KernelKind::SingBox | KernelKind::Xray)
+        || launch(settings, target).is_none()
+    {
         return None;
     }
     Some(
@@ -338,6 +335,11 @@ pub(super) fn confirm_switch(app: &AppHandle, request: &Request) -> Result<(), I
     })?;
     let stamp =
         switch_to(&settings, &request.profile, choice, request.target).ok_or(Issue::Stale)?;
+    if launch(&settings, request.target).as_ref() != Some(&request.input.launch)
+        || (request.input.launch.elevated && !request.device_switch())
+    {
+        return Err(Issue::Privilege);
+    }
     if !preference::valid(&settings, request, choice) {
         return Err(Issue::Stale);
     }
@@ -661,13 +663,7 @@ fn reopen_for(
     active: &dyn Fn() -> bool,
     undo: Option<&Binding>,
 ) -> io::Result<(bundled::Standby, OrdinaryHost)> {
-    super::admission::profile(
-        app,
-        KernelKind::Mihomo,
-        false,
-        undo.and_then(|binding| binding.activation.as_ref()),
-    )
-    .map_err(|_guard| denied())?;
+    super::admission::return_to_bundled(app, undo).map_err(|_guard| denied())?;
     let (host, original) = OrdinaryHost::read_for(app, active, undo).map_err(|_host| denied())?;
     let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
     let exe = get_core_exe_path(app).map_err(|_paths| denied())?;
@@ -754,21 +750,31 @@ pub(super) fn switch_choices(
     capture: bundled::Capture,
     target: KernelKind,
     active: &dyn Fn() -> bool,
-) -> Result<(zephyr_kernel::managed::BundledSelections, Revision), Issue> {
+) -> Result<
+    (
+        zephyr_kernel::managed::BundledSelections,
+        Revision,
+        super::providers::Launch,
+    ),
+    Issue,
+> {
     let (host, observation) = observe_ordinary(app, base, capture, active)?;
-    let choices = observation.selections().ok_or(Issue::Selection)?;
     // Never attach a newer settings revision to an earlier observation.
     let choice = family(&host.paths, &host.profile).map_err(|_invalid| Issue::Stale)?;
     let settings = host.settings.lock().map_err(|_lock| Issue::Unavailable)?;
+    let launch = launch(&settings, target).ok_or(Issue::Privilege)?;
     let stamp = switch_stamp(&settings, host.host, target).ok_or(Issue::Unconfirmed)?;
     if switch_to(&settings, &host.profile, choice, target) != Some(stamp) {
         return Err(Issue::Stale);
     }
     drop(settings);
+    let choices = observation
+        .selections(launch.elevated)
+        .ok_or(Issue::Selection)?;
     host.file
         .confirm(&host.paths.profiles_dir)
         .map_err(|_changed| Issue::RebuildProfile)?;
-    Ok((choices, stamp))
+    Ok((choices, stamp, launch))
 }
 
 pub(super) fn ordinary(
@@ -843,13 +849,16 @@ mod tests {
         assert_ne!(fingerprint(&settings, profile, None), Some(recovery));
         assert_eq!(switch_revision(&settings, profile, managed), None);
         settings.tun_enabled = Some(true);
-        assert_eq!(switch_revision(&settings, profile, bundled), None);
+        let suppressed = cfg!(windows) && settings.to_global_prefs().tun_enabled == Some(false);
+        let device = switch_revision(&settings, profile, bundled);
+        assert_eq!(device.is_some(), suppressed);
+        assert_ne!(device, Some(switch));
         let hosted = fingerprint(&settings, profile, managed);
         assert_eq!(hosted.is_some(), cfg!(windows));
         assert_ne!(hosted, Some(recovery));
         assert_eq!(
-            switch_to(&settings, profile, managed, KernelKind::Mihomo),
-            None
+            switch_to(&settings, profile, managed, KernelKind::Mihomo).is_some(),
+            suppressed
         );
     }
 

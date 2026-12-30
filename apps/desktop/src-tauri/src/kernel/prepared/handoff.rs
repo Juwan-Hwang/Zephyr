@@ -159,12 +159,7 @@ impl ManagedPlan {
                 intent_revision: request.sequence,
             },
         };
-        admission::profile(
-            app,
-            request.target,
-            binding.elevated,
-            request.activation.as_ref(),
-        )?;
+        admission::request(app, &request)?;
         binding.host_revision = super::cold::revision(app, &request);
         binding.preference = request.preference;
         binding.activation.clone_from(&request.activation);
@@ -340,14 +335,22 @@ impl ManagedPlan {
         let state = app.state::<CoreState>();
         let stopping = || user_stopped_since(base.stop_epoch);
         let proposed = self.binding.clone();
+        let request = match &self.source {
+            Source::Bundled { request, .. } | Source::Profile { request, .. } => {
+                Some(Arc::clone(request))
+            }
+            #[cfg(target_os = "linux")]
+            Source::Routed(_) => None,
+        };
         let authorize = Arc::clone(&access.policy.authorize);
         let allowed = |binding: &Binding| {
-            admission::profile(
-                app,
-                binding.build.kind,
-                binding.elevated,
-                binding.activation.as_ref(),
-            )
+            if binding != &proposed {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            match &request {
+                Some(plan) => admission::request(app, plan).map(|_| ()),
+                None => admission::eligible(app, false),
+            }
             .map_err(|_guard| io::ErrorKind::PermissionDenied)?;
             authorize(binding)
         };

@@ -231,13 +231,14 @@ impl Snapshot {
     }
 
     fn request(self, home: PathBuf) -> Result<managed::Request, Issue> {
-        self.build(home, None)
+        self.build(home, None, providers::Launch::default())
     }
 
     fn build(
         self,
         home: PathBuf,
         live: Option<zephyr_kernel::managed::BundledSelections>,
+        launch: providers::Launch,
     ) -> Result<managed::Request, Issue> {
         // Work on the exact accepted input after releasing the state lock.
         // A rendered projection may already have discarded target variants.
@@ -245,11 +246,15 @@ impl Snapshot {
             || Arc::<str>::from(self.text.effective()),
             zephyr_kernel::managed::BundledSelections::target_source,
         );
-        let yaml = serde_yaml::from_str(&source).map_err(|_error| Issue::Read)?;
-        let speed =
+        let speed = if launch.elevated {
+            // The projection already verified and removed the host listener.
+            None
+        } else {
+            let yaml = serde_yaml::from_str(&source).map_err(|_error| Issue::Read)?;
             self.text.speed.as_deref().cloned().or_else(|| {
                 crate::speed_test::managed_speed_test(&yaml).map(providers::Speed::from)
-            });
+            })
+        };
         let (intent, selection_revision, source_revision, selections) = if let Some(choices) = live
         {
             let profile = self
@@ -287,7 +292,7 @@ impl Snapshot {
                 controller_port: self.port,
                 secret: self.secret,
                 speed,
-                launch: providers::Launch::default(),
+                launch,
                 approved_native_revision: None,
                 selections,
             }),
@@ -366,10 +371,10 @@ pub(super) fn switch_request(
     if target == KernelKind::Mihomo || !SELECTABLE.contains(&target) {
         return Err(Issue::Selection);
     }
-    let (choices, stamp) = super::cold::switch_choices(app, base, capture, target, active)?;
+    let (choices, stamp, launch) = super::cold::switch_choices(app, base, capture, target, active)?;
     let paths = crate::core_manager::resolve_app_paths(app).map_err(|_error| Issue::Unavailable)?;
     let text = Arc::clone(&snapshot.text);
-    let mut request = snapshot.build(paths.core_dir, Some(choices))?;
+    let mut request = snapshot.build(paths.core_dir, Some(choices), launch)?;
     request.target = target;
     request.preference = preference;
     request.host_revision = Some(stamp);
@@ -510,6 +515,56 @@ async fn prepare(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn managed_tun_switch_requires_live_choices_and_explicit_activation() {
+        use crate::kernel::state::{AcceptedText, ProfileSource};
+        use zephyr_kernel::{control::Mode, managed::BundledSelections, mihomo::Choices};
+        let doc =
+            "mixed-port: 7890\ntun: {enable: false, strict-route: true}\nrules: ['MATCH,DIRECT']\n";
+        let body = br#"{"proxies":{
+            "GLOBAL":{"name":"GLOBAL","type":"Selector","provider-name":"","dialer-proxy":"","all":["DIRECT"],"now":"DIRECT"},
+            "DIRECT":{"name":"DIRECT","type":"Direct","provider-name":"","dialer-proxy":""}}}"#;
+        let choices = Choices::read(doc, body, br#"{"providers":{}}"#).unwrap();
+        let live = BundledSelections::bind("a.yaml", doc, Mode::Rule, choices.into()).unwrap();
+        let ordinary = live.revision();
+        let device = live.into_private_tun(None).unwrap();
+        let mut text = AcceptedText::new(Arc::from(doc));
+        text.profile = Some(Arc::new(ProfileSource {
+            name: "a.yaml".into(),
+            original: doc.into(),
+        }));
+        let snapshot = Snapshot {
+            profile: "a.yaml".into(),
+            text: Arc::new(text),
+            port: 19090,
+            secret: "test".into(),
+            revision: 17,
+        };
+        let launch = providers::Launch {
+            elevated: true,
+            ..providers::Launch::default()
+        };
+        let mut plan = snapshot
+            .build(PathBuf::new(), Some(device), launch)
+            .unwrap();
+        assert!(plan.device_switch());
+        assert!(plan.input.speed.is_none());
+        let delivered: serde_yaml::Value = serde_yaml::from_str(&plan.input.source).unwrap();
+        assert_eq!(delivered["mixed-port"].as_u64(), Some(0));
+        assert_eq!(delivered["tun"]["enable"].as_bool(), Some(true));
+        for intent in [
+            managed::Intent::Restart,
+            managed::Intent::Check,
+            managed::Intent::Reapply,
+        ] {
+            plan.intent = intent;
+            assert!(!plan.device_switch());
+        }
+        plan.intent = managed::Intent::Activate;
+        plan.selection_revision = Some(ordinary);
+        assert!(!plan.device_switch());
+    }
 
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[test]

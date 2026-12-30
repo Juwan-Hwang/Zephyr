@@ -128,7 +128,8 @@ impl Origin {
         match (&self.evidence, &request.input.selections) {
             (Some(Evidence::Ordinary(live, _)), Selections::Bundled(expected)) => {
                 if request.selection_revision != Some(expected.revision())
-                    || live.selections().as_ref() != Some(expected.as_ref())
+                    || live.selections(request.input.launch.elevated).as_ref()
+                        != Some(expected.as_ref())
                 {
                     return Err(Issue::Stale);
                 }

@@ -1,7 +1,7 @@
 //! Only the backend can supply the accepted source, exact selection evidence
 //! and permission to use previously checked offline dependencies.
 use super::{
-    admission::{HandoffError, HandoffResult},
+    admission::{self, HandoffError, HandoffResult},
     check, cold,
     handoff::ManagedPlan,
     managed::{Error, Intent},
@@ -24,6 +24,7 @@ fn consent(
     stale: &[Duration],
     version: &str,
     edit: Option<PreferenceEdit>,
+    route_notice: Option<&str>,
     check: impl Fn() -> Result<(), Issue>,
     ask: impl Fn(String) -> bool,
 ) -> Result<bool, Issue> {
@@ -44,9 +45,10 @@ fn consent(
         Some(PreferenceEdit::Override { after: None, .. }) => "After verification, this profile will follow the global default again.",
         Some(PreferenceEdit::Override { after: Some(_), .. }) => "After verification, only this profile will use this kernel. The global default stays unchanged.",
     };
+    let routing = route_notice.unwrap_or("No elevation, TUN or automatic system proxy changes.");
     if !ask(format!("Switch the active profile to managed {name} {version}?
 
-This will stop the current process and interrupt its connections. Zephyr will keep an encrypted recovery copy and try to restore the previous process if startup fails. {scope} No elevation, TUN or automatic system proxy changes.")) {
+This will stop the current process and interrupt its connections. Zephyr will keep an encrypted recovery copy and try to restore the previous process if startup fails. {scope}\n\n{routing}")) {
         return Err(Issue::Cancelled);
     }
     check()?;
@@ -65,7 +67,7 @@ impl Switch {
     }
 
     fn prepare(app: &AppHandle, id: Uuid, ask: impl Fn(String) -> bool) -> Result<Self, Error> {
-        eligible(app)?;
+        admission::desktop(app)?;
         let previews = app.state::<Previews>();
         let claim = previews
             .plans
@@ -74,6 +76,7 @@ impl Switch {
         let change = claim.candidate();
         #[cfg(target_os = "linux")]
         if let Delivery::Reselect(plan) = &change.delivery {
+            eligible(app)?;
             let base = change.base;
             change.require(Base::read(app)?, None)?;
             let dialog = Arc::clone(&previews.picker)
@@ -100,6 +103,8 @@ impl Switch {
             let current = Arc::clone(request);
             let base = change.base;
             super::profile::confirm(app, &current)?;
+            let hosted = admission::request(app, &current)?;
+            let routing = super::profile::route_notice(current.target, hosted, false);
             let dialog = Arc::clone(&previews.picker)
                 .try_lock_owned()
                 .map_err(|_busy| Issue::Busy)?;
@@ -108,6 +113,7 @@ impl Switch {
                 &[],
                 &checked.launch().identity().version.raw,
                 current.preference.map(|c| c.edit),
+                routing.as_deref(),
                 || {
                     claim.check().map_err(Issue::from)?;
                     base.require(Base::read(app)?)
@@ -144,6 +150,7 @@ impl Switch {
         let active = || claim.check().is_ok();
         let (current, text) = match request.intent {
             Intent::Restart if stale.is_empty() => {
+                eligible(app)?;
                 let text = super::profile::version_text(app, base, request, &active)?;
                 (Arc::clone(request), text)
             }
@@ -163,6 +170,9 @@ impl Switch {
             }
         };
         change.require(Base::read(app)?, Some(&current))?;
+        let hosted = admission::request(app, &current)?;
+        let routing =
+            super::profile::route_notice(current.target, hosted, current.input.launch.elevated);
         let dialog = Arc::clone(&previews.picker)
             .try_lock_owned()
             .map_err(|_busy| Issue::Busy)?;
@@ -171,6 +181,7 @@ impl Switch {
             &stale,
             version,
             request.preference.map(|commit| commit.edit),
+            routing.as_deref(),
             || {
                 claim.check().map_err(Issue::from)?;
                 base.require(Base::read(app)?)
@@ -214,6 +225,7 @@ mod tests {
                 &stale,
                 "1.0",
                 None,
+                None,
                 || {
                     if shown.get() == expire_at {
                         Err(Issue::Expired)
@@ -239,11 +251,42 @@ mod tests {
                 &[],
                 "1.0",
                 None,
+                None,
                 || Ok(()),
                 |message| message.contains("recovery")
             ),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn managed_tun_switch_discloses_routing_before_acceptance() {
+        for (target, elevated, warning) in [
+            (NATIVE, true, "local proxy ports"),
+            (
+                zephyr_kernel::KernelKind::Mihomo,
+                false,
+                "directly to the network",
+            ),
+        ] {
+            let routing = super::super::profile::route_notice(target, !elevated, elevated);
+            let result = consent(
+                target,
+                &[],
+                "1.0",
+                None,
+                routing.as_deref(),
+                || Ok(()),
+                |message| {
+                    assert!(message.contains("IPv4, IPv6 and DNS"));
+                    assert!(message.contains("Windows service"));
+                    assert!(message.contains(warning));
+                    assert!(!message.contains("No elevation"));
+                    false
+                },
+            );
+            assert_eq!(result, Err(Issue::Cancelled));
+        }
     }
 }
 

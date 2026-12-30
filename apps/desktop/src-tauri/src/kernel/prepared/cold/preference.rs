@@ -222,6 +222,15 @@ pub(super) fn projected_host(
     if binding.profile != profile {
         return None;
     }
+    if binding.preference.is_none() {
+        // A temporary switch has no setting to reverse. Authenticate both
+        // host stamps against the same unchanged profile and preferences.
+        binding.selection_revision?;
+        if switch_to(settings, profile, family, binding.build.kind)? != binding.host_revision? {
+            return None;
+        }
+        return host_revision(settings, profile, family, KernelKind::Mihomo);
+    }
     let mut previous = settings.clone();
     let mut prior = family;
     match reversal(
@@ -312,6 +321,51 @@ mod tests {
     use super::*;
     use KernelKind::Mihomo;
     const TARGET: KernelSelection = release(NATIVE);
+
+    #[test]
+    fn managed_tun_temporary_undo_requires_both_original_host_stamps() {
+        use zephyr_kernel::{BuildIdentity, KernelVersion, Platform};
+        let name = "current.yaml";
+        let mut settings = Settings {
+            last_config: Some(name.into()),
+            ..Settings::default()
+        };
+        if cfg!(windows) && settings.to_global_prefs().tun_enabled == Some(false) {
+            settings.tun_enabled = Some(true);
+        }
+        let mut saved = Binding {
+            elevated: settings.tun_enabled == Some(true),
+            profile: name.into(),
+            build: Box::new(BuildIdentity {
+                kind: NATIVE,
+                version: KernelVersion::parse_token("1.0.0").unwrap(),
+                platform: Platform::current(),
+                executable_sha256: "a".repeat(64),
+                archive_sha256: "b".repeat(64),
+            }),
+            host_revision: switch_revision(&settings, name, None),
+            activation: None,
+            preference: None,
+            scope: [1; 32],
+            source_revision: [2; 32],
+            selection_revision: Some([3; 32]),
+            intent_revision: 17,
+        };
+        let prior = host_revision(&settings, name, None, Mihomo).unwrap();
+        assert_eq!(
+            projected_host(&settings, name, None, Some(&saved)),
+            Some(prior)
+        );
+        assert_eq!(
+            projected_host(&settings, name, Some(Mihomo), Some(&saved)),
+            None
+        );
+        saved.selection_revision = None;
+        assert_eq!(projected_host(&settings, name, None, Some(&saved)), None);
+        saved.selection_revision = Some([3; 32]);
+        settings.webrtc_leak_protection = !settings.webrtc_leak_protection;
+        assert_eq!(projected_host(&settings, name, None, Some(&saved)), None);
+    }
 
     #[test]
     fn profile_kernel_clearing_an_override_binds_the_real_build_and_its_reversal() {

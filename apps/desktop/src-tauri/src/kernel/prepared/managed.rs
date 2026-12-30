@@ -46,6 +46,19 @@ pub struct Request {
 }
 
 impl Request {
+    /// Only a fresh, pinned switch can use the bundled process's live choices
+    /// to cross into the service. Restarts can also carry a selection stamp.
+    pub(super) fn device_switch(&self) -> bool {
+        self.intent == Intent::Activate
+            && self.target == NATIVE
+            && self.activation.is_none()
+            && self.build.is_none()
+            && self.input.launch.elevated
+            && self.input.speed.is_none()
+            && matches!(&self.input.selections, providers::Selections::Bundled(live)
+                if self.selection_revision == Some(live.revision()))
+    }
+
     pub(super) fn require(&self, current: &Self) -> Result<(), Issue> {
         if self.intent == Intent::Check {
             return Err(Issue::CheckOnly);
