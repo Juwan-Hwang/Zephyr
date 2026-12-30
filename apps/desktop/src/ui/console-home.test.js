@@ -1133,6 +1133,75 @@ describe('Console follows the core\'s background results', () => {
             expect(document.getElementById('dz-node-alts')?.hidden).toBe(true);
         });
     });
+    it('fits the lower-latency tiles to a wide card: caption first, then trailing tiles, then the block', async () => {
+        const nodes = (/** @type {Record<string, number>} */ delays) => Object.fromEntries(Object.entries(delays).map(([name, delay]) => [name, { name, type: 'Vmess', history: [{ delay }] }]));
+        const data = () => ({ proxies: { ...nodes({ 'A 01': 40, 'B 01': 90, 'C 01': 120, 'D 01': 165, 'E 01': 170, 'JP 01': 200 }), Main: { type: 'Selector', now: 'JP 01', all: ['A 01', 'B 01', 'C 01', 'D 01', 'E 01', 'JP 01'] } } });
+        const shown = () => Array.from(document.querySelectorAll('#dz-node-alts-list .dz-alt')).filter((el) => !(/** @type {HTMLElement} */ (el)).hidden).map((el) => /** @type {HTMLElement} */ (el).dataset.node);
+        const innerWidth = window.innerWidth;
+        try {
+            await withLiveConsole({
+                initial: data(),
+                groupsFor: (/** @type {any} */ c) => ({
+                    uiGroupName: 'Main', mainGroup: 'Main', current: c.data.proxies.Main.now, proxies: c.data.proxies.Main.all, data: c.data,
+                }),
+            }, async (ctx) => {
+                await vi.advanceTimersByTimeAsync(0);
+                expect(ctx.leaf()).toBe('JP 01');
+                // At most four, fastest first, each tile's figure banded like the card's badge.
+                expect(shown()).toEqual(['A 01', 'B 01', 'C 01', 'D 01']);
+                expect(Array.from(document.querySelectorAll('#dz-node-alts-list .home-alt-ms')).map((el) => /** @type {HTMLElement} */ (el).dataset.q))
+                    .toEqual(['fast', 'medium', 'medium', 'slow']);
+                // A wide card of fixed height: a caption line and two tiles across.
+                const wrap = /** @type {HTMLElement} */ (document.getElementById('dz-node-alts'));
+                const card = /** @type {HTMLElement} */ (wrap.closest('.glass-card'));
+                let room = 100;
+                Object.defineProperty(card, 'clientHeight', { configurable: true, get: () => room });
+                Object.defineProperty(card, 'scrollHeight', {
+                    configurable: true,
+                    get: () => {
+                        if (wrap.hidden) return Math.min(room, 40);
+                        const lines = Math.ceil(shown().length / 2);
+                        return Math.max(room, 40 + (wrap.classList.contains('is-tight') ? 0 : 20) + lines * 30);
+                    },
+                });
+                Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+                const refit = () => window.dispatchEvent(new Event('resize'));
+                refit();
+                expect(document.documentElement.classList.contains('dz-wide')).toBe(true);
+                // Without the caption all four fit.
+                expect(wrap.classList.contains('is-tight')).toBe(true);
+                expect(shown()).toEqual(['A 01', 'B 01', 'C 01', 'D 01']);
+                // Shorter: a whole line of tiles goes, never half of one. A focused
+                // tile that goes hands its focus on, though hiding it drops focus
+                // (as the browser does).
+                const last = /** @type {HTMLElement} */ (document.querySelector('#dz-node-alts-list .dz-alt[data-node="D 01"]'));
+                last.focus();
+                Object.defineProperty(last, 'hidden', {
+                    configurable: true,
+                    get() { return this.hasAttribute('hidden'); },
+                    set(v) { this.toggleAttribute('hidden', !!v); if (v) this.blur(); },
+                });
+                room = 80;
+                refit();
+                expect(shown()).toEqual(['A 01', 'B 01']);
+                expect(/** @type {HTMLElement} */ (document.activeElement).dataset.node).toBe('B 01');
+                expect(wrap.hidden).toBe(false);
+                // No room for any: the block hides.
+                room = 30;
+                refit();
+                expect(shown()).toEqual([]);
+                expect(wrap.hidden).toBe(true);
+                // Room again: everything comes back with its caption.
+                room = 200;
+                refit();
+                expect(shown()).toEqual(['A 01', 'B 01', 'C 01', 'D 01']);
+                expect(wrap.classList.contains('is-tight')).toBe(false);
+                expect(wrap.hidden).toBe(false);
+            });
+        } finally {
+            Object.defineProperty(window, 'innerWidth', { configurable: true, value: innerWidth });
+        }
+    });
     it('paints nothing from a background read a switch made elsewhere may predate', async () => {
         const api = await import('../api.js');
         // The real comparison: a switch counts only when it lands after the mark the refresh took.
