@@ -65,20 +65,38 @@ pub(super) use crate::private::identity as directory_id;
 #[cfg(windows)]
 pub(super) use crate::windows::directory_identity as directory_id;
 
+pub(super) fn encrypt(key: &[u8; 32], name: &str, mut bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    let nonce = Nonce::try_generate().map_err(|_rng| invalid())?;
+    bytes.reserve(16 + NONCE);
+    Aes256Gcm::new(key.into())
+        .encrypt_in_place(&nonce, name.as_bytes(), &mut bytes)
+        .map_err(|_seal| invalid())?;
+    bytes.extend_from_slice(&nonce);
+    Ok(bytes)
+}
+
+pub(super) fn decrypt(key: &[u8; 32], name: &str, mut bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    let end = bytes.len().checked_sub(NONCE).ok_or_else(invalid)?;
+    let nonce: Nonce<_> = bytes
+        .get(end..)
+        .ok_or_else(invalid)?
+        .try_into()
+        .map_err(|_size| invalid())?;
+    bytes.truncate(end);
+    Aes256Gcm::new(key.into())
+        .decrypt_in_place(&nonce, name.as_bytes(), &mut bytes)
+        .map_err(|_authentication| invalid())?;
+    Ok(bytes)
+}
+
 impl SealedSnapshot {
-    pub fn seal(key: &[u8; 32], id: [u8; 16], mut bytes: Vec<u8>) -> io::Result<Self> {
+    pub fn seal(key: &[u8; 32], id: [u8; 16], bytes: Vec<u8>) -> io::Result<Self> {
         if bytes.is_empty() || bytes.len() as u64 > MAX_BYTES {
             return Err(invalid());
         }
-        let nonce = Nonce::try_generate().map_err(|_rng| invalid())?;
-        bytes.reserve(16 + NONCE);
-        Aes256Gcm::new(key.into())
-            .encrypt_in_place(&nonce, filename(id).as_bytes(), &mut bytes)
-            .map_err(|_seal| invalid())?;
-        bytes.extend_from_slice(&nonce);
         Ok(Self {
             id,
-            bytes,
+            bytes: encrypt(key, &filename(id), bytes)?,
             builds: Vec::new(),
         })
     }
@@ -274,17 +292,7 @@ impl Store {
         if bytes.len() as u64 != len {
             return Err(invalid());
         }
-        let end = bytes.len() - NONCE;
-        let nonce: Nonce<_> = bytes
-            .get(end..)
-            .ok_or_else(invalid)?
-            .try_into()
-            .map_err(|_size| invalid())?;
-        bytes.truncate(end);
-        Aes256Gcm::new(key.into())
-            .decrypt_in_place(&nonce, name.as_bytes(), &mut bytes)
-            .map_err(|_authentication| invalid())?;
-        Ok(bytes)
+        decrypt(key, &name, bytes)
     }
 
     /// Only canonical names in our own namespace may be collected. Always

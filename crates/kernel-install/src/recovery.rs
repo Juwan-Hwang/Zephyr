@@ -17,6 +17,7 @@ mod primary;
 pub(crate) use primary::helper_input;
 pub(crate) use primary::primary_input;
 mod retry;
+mod scheduled;
 mod snapshot;
 use crate::{
     invalid,
@@ -24,6 +25,7 @@ use crate::{
     write_new_private_file,
 };
 pub use retry::{Limit, Retry, RetryRole};
+pub use scheduled::ScheduledSource;
 use sha2::{Digest as _, Sha256};
 pub use snapshot::SealedSnapshot;
 use std::{
@@ -44,6 +46,13 @@ const LIMIT: u64 = 16 * 1024;
 // The protected archive references are part of the same atomic rename as
 // their snapshots. No profile data, execution authority or path is recorded.
 type References = Vec<([u8; 16], Vec<[u8; 32]>)>;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Record(
+    Journal,
+    References,
+    #[serde(default)] Option<scheduled::Sealed>,
+);
 
 pub struct Store {
     owner: File,
@@ -188,14 +197,14 @@ impl Store {
     /// Only a missing record is empty. A torn record, unrecognized field,
     /// stale copy from another slot or permission failure must block startup.
     pub fn read(&self) -> io::Result<Journal> {
-        self.record().map(|(journal, _pins)| journal)
+        self.record().map(|record| record.0)
     }
 
-    fn record(&self) -> io::Result<(Journal, References)> {
+    fn record(&self) -> io::Result<Record> {
         let Some(bytes) = self.read_slot(RECORD)? else {
-            return Ok((Journal::default(), Vec::new()));
+            return Ok(Record(Journal::default(), Vec::new(), None));
         };
-        let (journal, references): (Journal, References) =
+        let Record(journal, references, scheduled) =
             serde_json::from_slice(&bytes).map_err(|_malformed| invalid())?;
         let mut ids = journal.snapshot_ids();
         if references.len() != ids.len()
@@ -205,7 +214,7 @@ impl Store {
         {
             return Err(invalid());
         }
-        Ok((journal, references))
+        Ok(Record(journal, references, scheduled))
     }
 
     /// Called with the exclusive archive lease. A missing record is empty,
@@ -216,7 +225,7 @@ impl Store {
     ) -> io::Result<()> {
         let mut archive = [0; 32];
         hex::decode_to_slice(digest.as_str(), &mut archive).map_err(|_hex| invalid())?;
-        let (_, references) = self.record()?;
+        let Record(_, references, _) = self.record()?;
         if references.iter().any(|(_, pins)| pins.contains(&archive)) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -267,7 +276,7 @@ impl Store {
     ) -> io::Result<Journal> {
         // Keep the exclusive lease. Reopen and verify the writer identity
         // and the protected record. Never guess the outcome of a rename.
-        let (current, references) = self.record()?;
+        let Record(current, references, scheduled) = self.record()?;
         if current == *expected {
             self.uncertain = false;
             // An unusable pending slot must not prevent cancellation.
@@ -279,7 +288,8 @@ impl Store {
         }
         // The rename won but durability was not confirmed. Republish the
         // same revision with a fresh sync before returning launch authority.
-        let data = serde_json::to_vec(&(&applying, references)).map_err(|_encoding| invalid())?;
+        let data = serde_json::to_vec(&(&applying, references, scheduled))
+            .map_err(|_encoding| invalid())?;
         self.uncertain = false;
         if let Err(issue) = self.replace_at(RECORD, &data, RECONCILE) {
             self.uncertain = true;
@@ -306,7 +316,7 @@ impl Store {
         temporary: &str,
         advance: impl FnOnce(&Journal) -> Result<Journal, Error>,
     ) -> io::Result<Journal> {
-        let (current, mut references) = self.record()?;
+        let Record(current, mut references, prior) = self.record()?;
         if self.uncertain || current != *expected {
             return Err(io::Error::other(Error::Stale));
         }
@@ -319,7 +329,9 @@ impl Store {
         for item in fresh {
             references.push(item.references(self.root.parent().ok_or_else(invalid)?)?);
         }
-        let data = serde_json::to_vec(&(&next, references)).map_err(|_encoding| invalid())?;
+        let scheduled = prior.filter(|pending| pending.retained(&next));
+        let data =
+            serde_json::to_vec(&(&next, references, scheduled)).map_err(|_encoding| invalid())?;
         if !fresh.is_empty() {
             self.reap_retired()?;
             self.require_capacity(expected, fresh)?;
@@ -416,6 +428,77 @@ mod tests {
 
     fn material() -> io::Result<SealedSnapshot> {
         SealedSnapshot::seal(&[8; 32], TARGET.target.id, vec![1])
+    }
+
+    fn promote(store: &mut Store, change: Change) -> io::Result<Journal> {
+        let now = std::time::Instant::now();
+        let mut window = Observation::new(change, now);
+        window
+            .sample(change, now + std::time::Duration::from_secs(10), true)
+            .map_err(io::Error::other)?;
+        store.update(&store.read()?, |j| j.promote(&window))
+    }
+
+    #[test]
+    fn scheduled_save_follows_only_the_authorized_snapshot_and_latest_rename() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let mut store = Store::acquire(home)?;
+        let reserved = store.reserve(&store.read()?, TARGET, None, &[material()?])?;
+        let applying = store.apply_reserved(&reserved, TARGET, None)?;
+        store.update(&applying, |j| j.verified(TARGET))?;
+        let run = TARGET.target.run;
+        let key = &[8; 32];
+        let binding = [9; 32];
+        let [a, b, c] = [[1; 32], [2; 32], [3; 32]];
+        assert!(store.schedule_source(key, run, binding, a, a, b).is_err());
+        let stable = promote(&mut store, TARGET)?;
+        store.schedule_source(key, run, binding, a, a, b)?;
+        drop(store);
+        let (mut store, journal) = Store::startup(home)?.ok_or_else(invalid)?;
+        assert_eq!(stable, journal);
+        let partial = store
+            .scheduled_source(key, TARGET.target.id)?
+            .ok_or_else(invalid)?;
+        assert!(partial.permits(binding, a) && partial.permits(binding, b));
+        assert!(!partial.permits(binding, c) && !partial.permits(a, b));
+        assert!(store.scheduled_source(&a, TARGET.target.id).is_err());
+        assert!(store.scheduled_source(key, [0; 16])?.is_none());
+        assert!(store.schedule_source(key, run, binding, a, c, b).is_err());
+        store.schedule_source(key, run, binding, a, b, b)?;
+        store.schedule_source(key, run, binding, a, b, c)?;
+        store.schedule_source(key, run, binding, a, c, c)?;
+        let next = Change {
+            operation: 13,
+            target: Snapshot {
+                id: [5; 16],
+                run: Run {
+                    instance: 12,
+                    ..run
+                },
+            },
+        };
+        let image = SealedSnapshot::seal(key, next.target.id, vec![2])?;
+        let ready = store.reserve(&stable, next, Some(TARGET.target), &[image])?;
+        store.apply_reserved(&ready, next, Some(TARGET.target))?;
+        drop(store);
+        let (mut store, applying) = Store::startup(home)?.ok_or_else(invalid)?;
+        assert_eq!(applying.resume(), Resume::RollBack);
+        let current = store
+            .scheduled_source(key, TARGET.target.id)?
+            .ok_or_else(invalid)?;
+        assert!(current.permits(binding, c));
+        assert!(!current.permits(binding, b));
+        store.update(&applying, |j| j.verified(next))?;
+        let promoted = promote(&mut store, next)?;
+        assert!(store.record()?.2.is_none());
+        assert!(store.schedule_source(key, run, binding, a, a, b).is_err());
+        store.schedule_source(key, next.target.run, binding, c, c, a)?;
+        Store::request_stop(home)?;
+        assert!(store.scheduled_source(key, next.target.id).is_err());
+        store.update(&promoted, Journal::stop)?;
+        assert!(store.record()?.2.is_none());
+        Ok(())
     }
 
     #[test]
