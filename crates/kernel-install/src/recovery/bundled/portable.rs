@@ -48,10 +48,16 @@ fn reader(bytes: &[u8]) -> io::Result<File> {
         return Err(invalid());
     }
     // The namespace may contain only an empty file, even on abrupt exit.
-    let mut writer = temp.into_file();
+    let (mut writer, path) = temp.into_parts();
+    path.close()?;
     let meta = writer.metadata()?;
-    if meta.nlink() != 0 || meta.mode() & 0o7777 != 0o600 || !meta.is_file() {
+    if meta.mode() & 0o7777 != 0o600 || !meta.is_file() || meta.len() != 0 {
         return Err(invalid());
+    }
+    // Some filesystems retain a link for open, unlinked files. Do not
+    // populate a file unless its anonymity is observable on the handle.
+    if meta.nlink() != 0 {
+        return Err(io::ErrorKind::Unsupported.into());
     }
     writer.write_all(bytes)?;
     Ok(input)
@@ -121,11 +127,28 @@ mod tests {
     use super::*;
     use std::io::Read as _;
 
+    #[cfg(target_os = "linux")]
+    fn retains_link() -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt as _;
+        let empty = tempfile::NamedTempFile::new()?;
+        let reader = File::open(empty.path())?;
+        let (writer, path) = empty.into_parts();
+        path.close()?;
+        let retained = writer.metadata()?.nlink() != 0;
+        drop(reader);
+        Ok(retained)
+    }
+
     #[test]
     fn input_is_read_only_and_has_an_independent_cursor() -> io::Result<()> {
         let bytes = b"mixed-port: 0\nsecret: synthetic\n";
         assert!(Startup::new(&[]).is_err());
         let config = Startup::new(bytes)?;
+        #[cfg(target_os = "linux")]
+        if retains_link()? {
+            assert!(matches!(reader(&config.0), Err(e) if e.kind() == io::ErrorKind::Unsupported));
+            return Ok(());
+        }
         for _ in 0..2 {
             let mut input = reader(&config.0)?;
             assert!(input.write_all(b"log").is_err());
@@ -160,7 +183,15 @@ mod tests {
             .arg("child_reads_only_config_and_keeps_lease_until_exit")
             .arg("--nocapture");
         assert_eq!(Startup::PATH, "-");
-        config.attach(&mut command, lease.into())?;
+        let attached = config.attach(&mut command, lease.into());
+        #[cfg(target_os = "linux")]
+        if retains_link()? {
+            assert!(matches!(attached, Err(e) if e.kind() == io::ErrorKind::Unsupported));
+            // A refused launch must release the lease without a spawn.
+            drop(crate::recovery::primary_input(home.path())?);
+            return Ok(());
+        }
+        attached?;
         let mut child = command.spawn()?;
         drop(command);
         assert!(child.wait()?.success());
