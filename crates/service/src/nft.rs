@@ -61,6 +61,8 @@ fn readback() -> io::Result<Option<String>> {
 }
 
 fn rules(exists: bool, index: Option<u32>) -> String {
+    // T1 renewals use the server's unicast address. Port 68 alone is not
+    // proof of privilege; keep broadcast rebinding for non-root clients.
     let delete = if exists {
         format!("delete table inet {TABLE}\n")
     } else {
@@ -76,6 +78,7 @@ fn rules(exists: bool, index: Option<u32>) -> String {
   oifname \"lo\" accept
   {tun}ip6 hoplimit 255 icmpv6 type {{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert }} accept
   ip daddr 255.255.255.255 udp sport 68 udp dport 67 accept
+  meta nfproto ipv4 meta skuid 0 udp sport 68 udp dport 67 accept
   ip6 daddr ff02::1:2 udp sport 546 udp dport 547 accept
  }}
 }}\n")
@@ -441,9 +444,17 @@ mod tests {
             active.starts_with("delete table inet zephyr_disconnect\ntable inet zephyr_disconnect")
         );
         assert!(active.contains("policy drop;") && active.contains("meta oif 42 accept"));
-        assert!(active.contains("socket cgroupv2") && !active.contains("skuid"));
+        assert!(active.contains("socket cgroupv2"));
         assert!(!active.contains("established") && !active.contains("flush"));
         let closed = rules(false, None);
+        for policy in [&active, &closed] {
+            assert!(policy.contains("ip daddr 255.255.255.255 udp sport 68 udp dport 67 accept"));
+            assert!(
+                policy.contains("meta nfproto ipv4 meta skuid 0 udp sport 68 udp dport 67 accept")
+            );
+            assert_eq!(policy.matches("skuid").count(), 1);
+            assert_eq!(policy.matches("udp sport 68").count(), 2);
+        }
         assert!(
             !closed.contains("meta oif")
                 && !closed.contains("delete")

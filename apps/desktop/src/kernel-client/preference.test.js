@@ -494,6 +494,26 @@ it.each([true, false])('only reports a rollback when the same original profile i
     expect(client.currentKernelSession().activeConfig).toBe(next.activeConfig);
 });
 
+it('checks matching inheritance against the same run and reads back the cleared field', async () => {
+    const { client, invoke } = await setup();
+    const clear = () => client.clearMatchingOverride('work.yaml', 'mihomo');
+    await expect(client.clearMatchingOverride('home.yaml', 'mihomo')).rejects.toThrow('STALE');
+    expect(invoke).not.toHaveBeenCalled();
+    invoke.mockResolvedValueOnce(handoff);
+    await expect(clear()).rejects.toThrow('UNKNOWN');
+    invoke.mockResolvedValueOnce(saved).mockResolvedValueOnce(live());
+    await expect(clear()).rejects.toThrow('STALE');
+    const next = live();
+    next.info.profileOverride = null;
+    invoke.mockClear().mockResolvedValueOnce(saved).mockResolvedValueOnce(next);
+    await expect(clear()).resolves.toEqual(saved);
+    expect(invoke.mock.calls).toEqual([
+        ['set_kernel_preference', { change: { action: 'clear_matching', profile: 'work.yaml', kind: 'mihomo' }, run }],
+        ['get_kernel_session', undefined],
+    ]);
+    await expect(clear()).rejects.toThrow('STALE');
+});
+
 it('submits an inactive edit with the previous value and refuses any handoff or stale run', async () => {
     const { client, invoke } = await setup();
     const pick = () => client.editInactiveKernel('home.yaml', null, 'sing-box', run);

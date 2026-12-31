@@ -1162,6 +1162,24 @@ fn lock<T>(state: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+// The monitor briefly owns the child while polling. A panic hook, however,
+// might be running on the very thread that holds this lock.
+fn exit_lock<T>(
+    state: &Mutex<T>,
+    deadline: std::time::Instant,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    loop {
+        match state.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => return Some(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+                std::thread::sleep(remaining.min(Duration::from_millis(2)));
+            }
+        }
+    }
+}
+
 struct TrackedChild {
     process: Weak<Mutex<Process>>,
     #[cfg(windows)]
@@ -1456,7 +1474,7 @@ impl Supervisor {
         });
     }
 
-    /// Panic/quit cleanup never blocks on a lock held by the panicking thread.
+    /// Share a bounded lock wait across the entire panic/quit cleanup.
     pub(crate) fn terminate_owned() {
         if let Some(supervisor) = SUPERVISOR.get() {
             supervisor.terminate_registered();
@@ -1464,7 +1482,8 @@ impl Supervisor {
     }
 
     fn terminate_registered(&self) {
-        let Ok(children) = self.children.try_lock() else {
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        let Some(children) = exit_lock(&self.children, deadline) else {
             return;
         };
         let live = children
@@ -1473,7 +1492,7 @@ impl Supervisor {
             .collect::<Vec<_>>();
         drop(children);
         for child in live {
-            if let Ok(mut process) = child.try_lock() {
+            if let Some(mut process) = exit_lock(&child, deadline) {
                 let _ = process.stop(false);
             }
         }
@@ -1813,6 +1832,22 @@ mod tests {
             assert!(!output.contains("output"));
             assert!(!output.contains("started_at"));
         }
+    }
+
+    #[test]
+    fn quit_retries_a_busy_monitor_but_respects_the_lock_deadline() {
+        let (supervisor, _rx) = Supervisor::channel();
+        let (owned, _input) = waiting_child();
+        supervisor.track(&owned);
+        std::thread::scope(|scope| {
+            let busy = lock(&owned.0);
+            assert!(exit_lock(&owned.0, std::time::Instant::now()).is_none());
+            let quit = scope.spawn(|| supervisor.terminate_registered());
+            std::thread::sleep(Duration::from_millis(15));
+            drop(busy);
+            quit.join().unwrap();
+        });
+        assert!(owned.try_wait().unwrap().is_some());
     }
 
     #[test]

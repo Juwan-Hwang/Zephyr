@@ -4,7 +4,7 @@ import { initKernelPreferences, previewRequestedKernel } from './preferences.js'
 
 const client = vi.hoisted(() => ({
     cancelKernelPreflight: vi.fn(), currentKernelSession: vi.fn(), preflightKernelPreference: vi.fn(),
-    setDefaultKernel: vi.fn(), preflightKernelSwitch: vi.fn(), switchKernel: vi.fn(), undoKernelSwitch: vi.fn(),
+    clearMatchingOverride: vi.fn(), setDefaultKernel: vi.fn(), preflightKernelSwitch: vi.fn(), switchKernel: vi.fn(), undoKernelSwitch: vi.fn(),
 }));
 const notify = vi.hoisted(() => vi.fn());
 vi.mock('../../kernel-client.js', () => client);
@@ -179,6 +179,38 @@ it('surfaces a blocked rule from a direct preflight error without exposing the h
     submit.click();
     await vi.waitFor(() => expect(submit.disabled).toBe(false));
     expect(notify.mock.calls).toEqual([['kernelExtUnsafeRule', 'error']]);
+    expect(client.switchKernel).not.toHaveBeenCalled();
+});
+
+it('keeps the stored override only in the temporary switch list', () => {
+    const { family, select } = mount({ profileOverride: 'next' });
+    expect([...family.options].map(item => item.value)).toEqual(['other']);
+    select('switch');
+    expect([...family.options].map(item => item.value)).toEqual(['next', 'other']);
+});
+
+it('omits the profile scope when its only candidate would be a no-op', () => {
+    const { scope, family } = mount({ profileOverride: 'next', handoffTargets: ['next'] });
+    expect([...scope.options].map(item => item.value)).toEqual(['switch', 'default']);
+    expect(family.value).toBe('next');
+});
+
+it.each([true, false])('saves matching inheritance without a handoff (other targets: %s)', async others => {
+    const { family, submit } = mount({ profileOverride: 'first', handoffTargets: others ? ['next'] : [] });
+    expect(family.selectedOptions[0].text).toBe('kernelInherited');
+    if (others) {
+        family.value = 'next';
+        family.dispatchEvent(new Event('change'));
+        expect(submit.textContent).toBe('ruleLibraryPreview');
+        family.value = '';
+        family.dispatchEvent(new Event('change'));
+    }
+    expect(submit.textContent).toBe('save');
+    client.clearMatchingOverride.mockResolvedValue({ status: 'saved' });
+    submit.click();
+    await vi.waitFor(() => expect(submit.disabled).toBe(false));
+    expect(client.clearMatchingOverride.mock.calls).toEqual([['private.yaml', 'first']]);
+    expect(client.preflightKernelPreference).not.toHaveBeenCalled();
     expect(client.switchKernel).not.toHaveBeenCalled();
 });
 

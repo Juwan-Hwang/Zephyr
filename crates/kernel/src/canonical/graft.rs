@@ -69,8 +69,38 @@ pub struct Graft {
 }
 
 fn parse(text: &str, issue: Issue) -> Result<Config, Issue> {
-    let (config, report) =
-        submorph::parse(text, &submorph::ParseOptions::default()).map_err(|_error| issue)?;
+    let opts = submorph::ParseOptions::default();
+    let (mut config, mut report) = submorph::parse(text, &opts).map_err(|_error| issue)?;
+    // submorph 0.1.3 drops PASS-RULE references. Replay Clash validation with
+    // that name reserved only for fix_references, never in the source or merge.
+    if config.source.family() == SourceFormat::ClashYaml
+        && report.iter().any(|item| {
+            matches!(
+                item.kind,
+                submorph::Kind::Invalid | submorph::Kind::FieldDropped
+            )
+        })
+    {
+        let source = config.source;
+        let input = text.trim_start_matches('\u{feff}');
+        let document = if source == SourceFormat::ClashJson {
+            Field::from_json(&serde_json::from_str(input).map_err(|_error| issue)?)
+        } else {
+            submorph::yaml::parse(input, opts.yaml_limits)
+                .map_err(|_error| issue)?
+                .0
+        };
+        report = submorph::Diagnostics::default();
+        config = submorph::input::clash::from_value(document, source, &mut report);
+        let skipped = submorph::input::validate_proxies(&mut config, &mut report);
+        let policy = Field::from_json(&serde_json::json!({
+            "proxy-groups": [{"name": "PASS-RULE", "type": "select", "proxies": ["REJECT"]}]
+        }));
+        let mut placeholder = submorph::input::clash::from_value(policy, source, &mut report);
+        config.groups.push(placeholder.groups.pop().ok_or(issue)?);
+        submorph::input::fix_references(&mut config, &skipped, &mut report);
+        config.groups.pop();
+    }
     if report.has_errors()
         || report.iter().any(|item| {
             matches!(
@@ -100,10 +130,8 @@ fn checked(text: &str) -> Result<(Value, Config), Issue> {
         .collect();
     if config.rules.iter().any(|rule| {
         !names.contains(rule.target.as_str())
-            && !matches!(
-                rule.target.as_str(),
-                "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE" | "GLOBAL"
-            )
+            && rule.target != "GLOBAL"
+            && !super::dependencies::BUILTINS.contains(&rule.target.as_str())
     }) {
         return Err(Issue::Primary);
     }

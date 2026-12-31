@@ -1,5 +1,5 @@
 // @ts-check
-import { cancelKernelPreflight, currentKernelSession, preflightKernelPreference, preflightKernelSwitch, refreshKernelSession, setDefaultKernel, undoKernelSwitch } from '../../kernel-client.js';
+import { cancelKernelPreflight, clearMatchingOverride, currentKernelSession, preflightKernelPreference, preflightKernelSwitch, refreshKernelSession, setDefaultKernel, undoKernelSwitch } from '../../kernel-client.js';
 import { confirmedStopped, validRun } from '../../kernel-client/session.js';
 import { t } from '../../i18n.js';
 import { appStore } from '../state.js';
@@ -136,9 +136,12 @@ export function initKernelPreferences() {
         /** @type {Family[]} */
         const families = info.families.filter((/** @type {Family} */ f) => typeof f?.kind === 'string' && f.kind && f.displayName);
         const targets = stopped ? [] : families.filter(f => info.handoffTargets.includes(f.kind) && f.kind !== info.kind);
+        const profileTargets = targets.filter(f => f.kind !== info.profileOverride);
+        const matching = !stopped && info.profileOverride === info.kind && info.default?.kind === info.kind;
+        const inherit = matching || (info.profileOverride != null && targets.some(f => f.kind === info.default?.kind));
         const independent = stopped || info.profileOverride !== null;
         const defaults = (independent ? families.filter(f => f.independentDefault) : targets).filter(f => f.kind !== info.default?.kind);
-        if (!targets.length && !defaults.length) return;
+        if (!targets.length && !defaults.length && !inherit) return;
         const details = document.createElement('details');
         const title = document.createElement('summary');
         title.className = 'text-sm font-semibold cursor-pointer';
@@ -150,10 +153,8 @@ export function initKernelPreferences() {
         scope.setAttribute('aria-label', t('advanced'));
         family.setAttribute('aria-label', t('kernelHeading'));
         for (const select of [scope, family]) select.className = 'min-w-0 max-w-full rounded-lg bg-[var(--zephyr-bg-muted)] px-3 py-2 text-sm';
-        if (targets.length) {
-            add(scope, 'profile', t('kernelProfile'));
-            add(scope, 'switch', t('kernelSessionOnly'));
-        }
+        if (profileTargets.length || inherit) add(scope, 'profile', t('kernelProfile'));
+        if (targets.length) add(scope, 'switch', t('kernelSessionOnly'));
         if (defaults.length) add(scope, 'default', t('kernelGlobal'));
         const submit = document.createElement('button');
         submit.type = 'button';
@@ -162,17 +163,21 @@ export function initKernelPreferences() {
         hint.className = 'mt-2 text-xs text-[var(--text-secondary)]';
         const review = document.createElement('div');
         review.className = 'mt-2';
+        const clearing = () => matching && scope.value === 'profile' && family.value === '';
+        const update = () => {
+            const save = independent && scope.value === 'default';
+            submit.textContent = t(save || clearing() ? 'save' : 'ruleLibraryPreview');
+            hint.textContent = clearing() ? '' : stopped ? t('kernelStopped') : save ? t('kernelDefaultOnly') : t('kernelPreviewHint');
+        };
         const choose = () => {
             family.replaceChildren();
-            if (scope.value === 'profile' && independent && targets.some(f => f.kind === info.default?.kind)) {
-                add(family, '', t('kernelInherited'));
-            }
-            const save = independent && scope.value === 'default';
-            for (const item of scope.value === 'default' ? defaults : targets) add(family, item.kind, item.displayName);
-            submit.textContent = t(save ? 'save' : 'ruleLibraryPreview');
-            hint.textContent = stopped ? t('kernelStopped') : save ? t('kernelDefaultOnly') : t('kernelPreviewHint');
+            if (scope.value === 'profile' && inherit) add(family, '', t('kernelInherited'));
+            const choices = scope.value === 'default' ? defaults : scope.value === 'profile' ? profileTargets : targets;
+            for (const item of choices) add(family, item.kind, item.displayName);
+            update();
         };
         scope.addEventListener('change', choose);
+        family.addEventListener('change', update);
         choose();
         const disable = (/** @type {boolean} */ busy) => { submit.disabled = family.disabled = scope.disabled = busy; };
         submit.addEventListener('click', () => {
@@ -180,9 +185,11 @@ export function initKernelPreferences() {
             const kind = family.value;
             const action = scope.value;
             disable(true);
-            if (action === 'default' && independent) {
-                void setDefaultKernel(kind).then(result => {
-                    if (result?.status !== 'saved') throw new Error('Default no longer independent');
+            const save = clearing() && activeConfig ? clearMatchingOverride(activeConfig, info.kind)
+                : action === 'default' && independent ? setDefaultKernel(kind) : null;
+            if (save) {
+                void save.then(result => {
+                    if (result?.status !== 'saved') throw new Error('Preference no longer independent');
                 }).catch(() => {
                     if (current()) showNotification(t('kernelExtOperationError'), 'error');
                 }).finally(() => { if (current()) disable(false); });

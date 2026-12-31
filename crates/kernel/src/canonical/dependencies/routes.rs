@@ -154,12 +154,7 @@ pub(super) fn check(
         if dropped.contains(target) {
             return Err(problem(source, ImpactCode::RuleTargetLost, target));
         }
-        if !retained.contains(target)
-            && !matches!(
-                target,
-                "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
-            )
-        {
+        if !retained.contains(target) && !super::BUILTINS.contains(&target) {
             return Err(problem(source, ImpactCode::PathUnknown, "rule target"));
         }
     }
@@ -216,6 +211,8 @@ mod tests {
         }
         let value = fixture("rules: ['DOMAIN,lost,REJECT', 'MATCH,DIRECT']")?;
         assert!(analyze_dependencies(&value, &["naive"], &[]).is_ok());
+        let pass = fixture("rules: ['MATCH,PASS-RULE']")?;
+        assert!(analyze_dependencies(&pass, &["naive"], &[]).is_ok());
         Ok(())
     }
 

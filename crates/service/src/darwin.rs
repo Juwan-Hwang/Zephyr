@@ -7,6 +7,10 @@ use crate::{
     session::{Process, Session},
     timeouts::{request_timeout, Deadline, REQUEST_TIMEOUT},
 };
+use rustix::{
+    event::{poll, PollFd, PollFlags, Timespec},
+    net::{recv, RecvFlags},
+};
 use std::{
     fs::File,
     io::{self, BufReader, Read, Write},
@@ -54,12 +58,31 @@ impl Socket {
             })
             .transpose()
     }
+
+    // The peer may already have shut down its write half. Wait for data
+    // or EOF without changing socket options on a closing Darwin socket.
+    fn wait_readable(&self) -> io::Result<()> {
+        let timeout = self
+            .remaining()?
+            .map(Timespec::try_from)
+            .transpose()
+            .map_err(|_range| io::ErrorKind::InvalidInput)?;
+        let mut wait = [PollFd::new(&self.stream, PollFlags::IN)];
+        if poll(&mut wait, timeout.as_ref())? == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
 }
 
 impl Read for Socket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(self.remaining()?)?;
-        self.stream.read(buf)
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.wait_readable()?;
+        let (count, _) = recv(&self.stream, buf, RecvFlags::DONTWAIT)?;
+        Ok(count)
     }
 }
 

@@ -574,20 +574,22 @@ pub(crate) async fn check_kernel_update(
 }
 
 #[tauri::command]
-pub(crate) fn install_kernel(
+pub(crate) async fn install_kernel(
     app: AppHandle,
     kind: KernelKind,
     latest_tag: Option<String>,
 ) -> Result<String, &'static str> {
-    subscribe(app, kind, latest_tag).map(|(ticket, _completion)| ticket.to_string())
+    subscribe(app, kind, latest_tag)
+        .await
+        .map(|(ticket, _completion)| ticket.to_string())
 }
 
-fn subscribe(
+async fn subscribe(
     app: AppHandle,
     kind: KernelKind,
     latest_tag: Option<String>,
 ) -> Result<(uuid::Uuid, watch::Receiver<bool>), &'static str> {
-    super::prepared::native::startup::require_network(&app)?;
+    super::prepared::native::startup::require_network_async(&app).await?;
     let plan = pinned_plan(kind).map_err(|_error| "KERNEL_NO_EXTENSION")?;
     if renderer_supports(kind, &plan.version) != Compatibility::Supported {
         return Err("KERNEL_RENDERER_UNSUPPORTED");
@@ -666,8 +668,9 @@ pub(super) async fn for_activation(
     if !active() {
         return Err(Failure::Cancelled);
     }
-    let (ticket, mut completion) =
-        subscribe(app.clone(), kind, None).map_err(|_store| Failure::Store)?;
+    let (ticket, mut completion) = subscribe(app.clone(), kind, None)
+        .await
+        .map_err(|_store| Failure::Store)?;
     let _consumer = Consumer(
         app.state::<Installations>().inner().clone(),
         kind,
