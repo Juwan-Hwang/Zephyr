@@ -198,7 +198,7 @@ impl Targets {
 
     async fn check_datagrams(&self) -> Result {
         if let Some(audit) = &self.audit {
-            timeout(Duration::from_secs(3), audit.check(self)).await??;
+            timeout(Duration::from_secs(3), Box::pin(audit.check(self))).await??;
         }
         Ok(())
     }

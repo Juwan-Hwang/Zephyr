@@ -498,7 +498,7 @@ jobs:
           cp -- "${matches[0]}" portable/Zephyr.AppImage
           # Restore bundled resources (were removed before Lite build)
           python scripts/kernel_manifest.py bundle "$PLATFORM" "$ARCH"
-          cp apps/desktop/src-tauri/bundled/* portable/core/
+          cp apps/desktop/src-tauri/bundled/{zephyr-mihomo,geoip.dat,geosite.dat,Country.mmdb} portable/core/
           cp apps/desktop/src-tauri/THIRD-PARTY-LICENSES.txt portable/
           touch portable/.portable
           ARCH_SUFFIX="$ARCH"

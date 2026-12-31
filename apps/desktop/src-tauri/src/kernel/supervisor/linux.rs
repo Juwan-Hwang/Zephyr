@@ -7,6 +7,30 @@ use zephyr_service::protocol::{LinuxCheck, LinuxProof};
 
 pub(crate) mod tun;
 
+/// An earlier TUN grant may still be on the file. Suppress it for this exec
+/// only, so an ordinary child remains inspectable without a privileged host.
+pub(crate) fn unprivileged(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    fn restrict() -> std::io::Result<()> {
+        // SAFETY: PR_SET_NO_NEW_PRIVS takes a flag and three unused zero arguments.
+        if unsafe {
+            libc::prctl(
+                libc::PR_SET_NO_NEW_PRIVS,
+                1_usize,
+                0_usize,
+                0_usize,
+                0_usize,
+            )
+        } == -1
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    // SAFETY: the child only makes a prctl syscall and reads errno before exec.
+    unsafe { command.pre_exec(restrict) };
+}
+
 // PR_SET_PDEATHSIG refers to the creating *thread*. A runtime worker can
 // retire long before the application exits. Keep one process-wide creator
 // asleep on a channel, and send only the final spawn and handle registration
@@ -230,6 +254,18 @@ pub(super) fn owns_launch(owner: OwnedPid, launch: &zephyr_kernel::LaunchSpec) -
         && identity(owner.pid) == Some(owner)
 }
 
+// File capabilities can clear the parent-death signal and make /proc links
+// unreadable. The original absolute argv[0] may veto reuse, never prove ownership.
+const MANAGED_ARGS: &[u8] = b"\0-d\0.\0-f\0";
+
+fn managed_command(argv: &[u8], exe: &Path, image: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    [exe, image].iter().any(|path| {
+        argv.strip_prefix(path.as_os_str().as_bytes())
+            .is_some_and(|args| args.starts_with(MANAGED_ARGS))
+    })
+}
+
 /// The owning app may have crashed while a kernel was still using its home.
 /// Do not write a new run config or remove its cache on the strength of a
 /// path match. A PID found this way cannot be stopped by the supervisor.
@@ -240,6 +276,8 @@ pub(crate) fn occupied(
 ) -> std::io::Result<bool> {
     let image = exe.canonicalize()?;
     let cwd = home.canonicalize()?;
+    let mut prefix =
+        vec![0; exe.as_os_str().len().max(image.as_os_str().len()) + MANAGED_ARGS.len()];
     for candidate in std::fs::read_dir("/proc")?.flatten() {
         let Some(pid) = candidate
             .file_name()
@@ -248,14 +286,26 @@ pub(crate) fn occupied(
         else {
             continue;
         };
-        if std::fs::read_link(candidate.path().join("exe"))
-            .as_ref()
-            .ok()
-            != Some(&image)
-        {
+        let path = candidate.path();
+        let Some(id) = identity(pid).filter(|id| Some(*id) != tracked) else {
             continue;
-        }
-        if identity(pid).is_some_and(|id| Some(id) != tracked && matches_record(id, &image, &cwd)) {
+        };
+        let link_match = match std::fs::read_link(path.join("exe")) {
+            Ok(actual) if actual != image => continue,
+            Ok(_) => std::fs::read_link(path.join("cwd")).map(|actual| actual == cwd),
+            Err(error) => Err(error),
+        };
+        let occupied = link_match.unwrap_or_else(|_link| {
+            use std::io::Read as _;
+            std::fs::File::open(path.join("cmdline"))
+                .and_then(|mut file| file.read(&mut prefix))
+                .is_ok_and(|n| {
+                    prefix
+                        .get(..n)
+                        .is_some_and(|argv| managed_command(argv, exe, &image))
+                })
+        });
+        if occupied && identity(pid) == Some(id) {
             return Ok(true);
         }
     }
@@ -366,6 +416,31 @@ pub(super) fn owns_listeners(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordinary_exec_cannot_acquire_file_capabilities() -> std::io::Result<()> {
+        let mut command = std::process::Command::new("/bin/cat");
+        command.arg("/proc/self/status");
+        unprivileged(&mut command);
+        let status = command.output()?;
+        assert!(status.status.success());
+        assert!(String::from_utf8_lossy(&status.stdout)
+            .lines()
+            .any(|line| line == "NoNewPrivs:\t1"));
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_links_only_veto_the_managed_launch() {
+        let exe = Path::new("/home/user/core/mihomo");
+        let image = Path::new("/data/core/mihomo");
+        let veto = |argv: &[u8]| managed_command(argv, exe, image);
+        assert!(veto(
+            b"/home/user/core/mihomo\0-d\0.\0-f\0run_config.yaml\0"
+        ));
+        assert!(veto(b"/data/core/mihomo\0-d\0.\0-f\0recovery.yaml\0"));
+        assert!(!veto(b"/other/mihomo\0-d\0.\0-f\0run_config.yaml\0"));
+        assert!(!veto(b"/data/core/mihomo\0-d\0.\0-t\0-f\0check.yaml\0"));
+    }
     #[test]
     fn only_the_accepted_socket_of_the_recorded_process_counts(
     ) -> Result<(), Box<dyn std::error::Error>> {

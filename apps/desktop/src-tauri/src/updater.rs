@@ -30,6 +30,7 @@ fn strip_version_prefix(tag: &str) -> &str {
 pub struct UpdateInfo {
     pub current_version: String,
     pub update_available: bool,
+    pub install_allowed: bool,
     pub version: String,
     pub download_url: String,
 }
@@ -1038,10 +1039,17 @@ pub async fn get_latest_version(app: tauri::AppHandle) -> Result<UpdateInfo, Str
     let version = release.tag_name.clone();
 
     let (current_version, update_available) = compare_installed_core(&app, &version).await?;
+    let download_url = build_asset_download_url(&version, &asset.name);
+    // Discovery is advisory. The installer still checks the resolved plan
+    // before downloading and again under the startup lock before stopping.
+    let pinned = Mihomo::plan_install(Channel::Pinned).is_ok_and(|plan| {
+        plan.url.as_str() == download_url && plan.files.contains_key(plan.install_name)
+    });
     Ok(UpdateInfo {
         current_version,
         update_available,
-        download_url: build_asset_download_url(&version, &asset.name),
+        install_allowed: update_available && core_update_allowed(&app, pinned)?,
+        download_url,
         version,
     })
 }
@@ -1209,24 +1217,33 @@ fn check_update_policy(
 }
 
 fn require_compatible_core(app: &tauri::AppHandle, pinned: bool) -> Result<(), String> {
+    if core_update_allowed(app, pinned)? {
+        Ok(())
+    } else {
+        Err(PIN_REQUIRED.to_owned())
+    }
+}
+
+fn core_update_allowed(app: &tauri::AppHandle, pinned: bool) -> Result<bool, String> {
+    const BUSY: &str = "Core update policy is busy. Try again.";
     let (guard, tun) = {
         let state = app.state::<crate::SettingsState>();
-        let settings = state.0.try_lock().map_err(|_lock| PIN_REQUIRED)?;
+        let settings = state.0.try_lock().map_err(|_lock| BUSY)?;
         (settings.requires_system_guard(), settings.tun_enabled)
     };
     let runtime = app
         .state::<CoreState>()
         .0
         .try_lock()
-        .map_err(|_lock| PIN_REQUIRED)?
+        .map_err(|_lock| BUSY)?
         .runtime_facts();
-    check_update_policy(
+    Ok(check_update_policy(
         pinned,
         guard || crate::kernel::guard::pending(),
         tun,
         runtime.tun_enabled.confirmed(),
     )
-    .map_err(str::to_owned)
+    .is_ok())
 }
 
 async fn update_core_inner(

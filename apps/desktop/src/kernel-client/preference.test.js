@@ -64,7 +64,10 @@ async function defaultsButton(platform, reset) {
     return { button, notify, confirm };
 }
 
-it.each(['managed', 'native', 'xray'])('blocks full reset before confirmation for %s even without TUN', async kind => {
+it.each([
+    ['Win32', 'managed'], ['MacIntel', 'native'], ['MacIntel', 'xray'],
+    ['Linux x86_64', 'managed'], ['Linux x86_64', 'native'], ['Linux x86_64', 'xray'],
+])('blocks full reset before confirmation on %s for %s even without TUN', async (platform, kind) => {
     const { invoke, appStore } = await setup();
     appStore.set('currentLang', 'en');
     const extension = live();
@@ -76,12 +79,73 @@ it.each(['managed', 'native', 'xray'])('blocks full reset before confirmation fo
     if (kind !== 'managed') extension.controller = null;
     invoke.mockResolvedValueOnce(extension);
     const reset = vi.fn();
-    const { button, notify, confirm } = await defaultsButton(kind === 'managed' ? 'Win32' : 'MacIntel', reset);
+    const { button, notify, confirm } = await defaultsButton(platform, reset);
     button.click();
     await vi.waitFor(() => expect(notify).toHaveBeenCalledWith(expect.stringContaining('mihomo'), 'warning'));
     expect(confirm).not.toHaveBeenCalled();
     expect(reset).not.toHaveBeenCalled();
     expect(invoke.mock.calls).toEqual([['get_kernel_session', undefined]]);
+});
+
+it.each(['active', 'reloaded', 'stopped', 'replaced', 'unknown'])('rechecks Linux reset ownership before writes (%s)', async state => {
+    const stopped = { info: { ...live().info, run: null, evidence: { level: 'stopped' } }, controller: null, facts: {} };
+    const { client, invoke, appStore } = await setup();
+    appStore.set('currentLang', 'en');
+    if (state === 'unknown') {
+        invoke.mockResolvedValueOnce({ ...stopped, info: { ...stopped.info, runtimeUnconfirmed: true, evidence: { level: 'unconfirmed' } } });
+    } else if (state === 'stopped' || state === 'replaced') {
+        invoke.mockResolvedValueOnce(stopped).mockResolvedValueOnce(4)
+            .mockResolvedValueOnce(stopped).mockResolvedValueOnce(state === 'stopped' ? 4 : 5);
+    } else {
+        invoke.mockResolvedValueOnce(live()).mockResolvedValueOnce(state === 'active' ? live() : live({ ...run, apply: 4 }));
+    }
+    const rechecked = vi.fn();
+    const { button, notify, confirm } = await defaultsButton('Linux x86_64', async (target, _t, hosted) => {
+        expect(hosted).toBe(false);
+        rechecked(await client.recheckResetTarget(target));
+    });
+    await button.onclick();
+    if (state === 'unknown') {
+        expect(confirm).not.toHaveBeenCalled();
+        expect(rechecked).not.toHaveBeenCalled();
+        expect(notify).toHaveBeenCalledWith(expect.any(String), 'error');
+    } else {
+        expect(confirm).toHaveBeenCalledOnce();
+        expect(rechecked).toHaveBeenCalledWith(state === 'active' || state === 'stopped');
+    }
+    expect(invoke.mock.calls.every(([command]) => ['get_kernel_session', 'get_core_instance_revision'].includes(command))).toBe(true);
+});
+
+it.each(['off', 'on', 'missing', 'stale', 'stopped', 'extension'])('clears Linux TUN only with checked ownership and device evidence (%s)', async state => {
+    const { invoke, client } = await setup();
+    const fetch = vi.fn(async () => new Response(JSON.stringify(state === 'missing' ? {} : { tun: { enable: state === 'on' } })));
+    vi.stubGlobal('fetch', fetch);
+    if (state === 'stopped') {
+        invoke.mockResolvedValueOnce({ info: { ...live().info, run: null, evidence: { level: 'stopped' } }, controller: null, facts: {} })
+            .mockResolvedValueOnce(4);
+    } else if (state === 'extension') {
+        const extension = live();
+        extension.info.kind = 'sing-box';
+        extension.info.caps = { kind: 'sing-box', control: 'ClashSingBox' };
+        extension.info.evidence.level = 'managed_ready';
+        invoke.mockResolvedValueOnce(extension);
+    } else {
+        invoke.mockResolvedValueOnce(live());
+    }
+    if (state === 'stale') invoke.mockRejectedValueOnce(new Error('TUN_RECORD_RETIRED'));
+    const result = client.clearInlineTunIfOff();
+    if (state === 'missing' || state === 'extension' || state === 'stale') {
+        await expect(result).rejects.toThrow('TUN_');
+    } else {
+        await expect(result).resolves.toBe(state !== 'on');
+    }
+    if (state === 'extension' || state === 'stopped') expect(fetch).not.toHaveBeenCalled();
+    if (state === 'on' || state === 'missing' || state === 'extension') {
+        expect(invoke.mock.calls).toEqual([['get_kernel_session', undefined]]);
+    } else {
+        expect(invoke).toHaveBeenLastCalledWith('reset_hosted_tun', state === 'stopped'
+            ? { run: null, expectedInstance: 4 } : { run, expectedInstance: 2 });
+    }
 });
 
 it('does not mistake unconfirmed ownership for a stopped core before reset', async () => {
@@ -492,6 +556,26 @@ it.each([true, false])('only reports a rollback when the same original profile i
     await expect(client.activateExtensionProfile('home.yaml')).rejects.toThrow(matching
         ? 'KERNEL_PROFILE_ROLLED_BACK' : 'KERNEL_PROFILE_ACTIVATION_FAILED');
     expect(client.currentKernelSession().activeConfig).toBe(next.activeConfig);
+});
+
+it('checks matching inheritance against the same run and reads back the cleared field', async () => {
+    const { client, invoke } = await setup();
+    const clear = () => client.clearMatchingOverride('work.yaml', 'mihomo');
+    await expect(client.clearMatchingOverride('home.yaml', 'mihomo')).rejects.toThrow('STALE');
+    expect(invoke).not.toHaveBeenCalled();
+    invoke.mockResolvedValueOnce(handoff);
+    await expect(clear()).rejects.toThrow('UNKNOWN');
+    invoke.mockResolvedValueOnce(saved).mockResolvedValueOnce(live());
+    await expect(clear()).rejects.toThrow('STALE');
+    const next = live();
+    next.info.profileOverride = null;
+    invoke.mockClear().mockResolvedValueOnce(saved).mockResolvedValueOnce(next);
+    await expect(clear()).resolves.toEqual(saved);
+    expect(invoke.mock.calls).toEqual([
+        ['set_kernel_preference', { change: { action: 'clear_matching', profile: 'work.yaml', kind: 'mihomo' }, run }],
+        ['get_kernel_session', undefined],
+    ]);
+    await expect(clear()).rejects.toThrow('STALE');
 });
 
 it('submits an inactive edit with the previous value and refuses any handoff or stale run', async () => {

@@ -95,6 +95,42 @@ describe('scheduled subscription update', () => {
         vi.mocked(invoke).mockClear();
     });
 
+    it('only offers the last selected profile for independent edits while confirmed stopped', async () => {
+        configs = staleConfigs = [{ ...profile(5), kernel: 'sing-box' }, { ...profile(7), name: 'b.yaml' }];
+        const live = {
+            run: { session: 'local', instance: 1, apply: 0 }, evidence: { level: 'applied' },
+            default: { kind: 'mihomo', flavor: 'release' }, runtimeUnconfirmed: false, profileOverrideKnown: true,
+            families: ['mihomo', 'sing-box'].map(kind => ({ kind, displayName: kind, independentDefault: true })),
+        };
+        const stopped = { ...live, run: null, evidence: { level: 'stopped' } };
+        appStore.set('kernelInfo', live);
+        const { list, ctl } = mount();
+        const editor = (name = 'a.yaml') => list.querySelector(`[data-config-name="${name}"] select`);
+        try {
+            await ctl.renderConfigs(true);
+            expect(editor()).toBeNull();
+            appStore.set('kernelInfo', stopped);
+            await vi.waitFor(() => expect(editor()?.value).toBe('sing-box'));
+            expect(list.querySelector('[data-card-action="delete"]').disabled).toBe(true);
+            appStore.set('kernelInfo', { ...stopped, runtimeUnconfirmed: true, evidence: { level: 'unconfirmed' } });
+            await vi.waitFor(() => expect(editor()).toBeNull());
+            expect(editor('b.yaml')).toBeNull();
+            appStore.set('kernelInfo', live);
+            await vi.waitFor(() => expect(editor('b.yaml')).not.toBeNull());
+            const other = editor('b.yaml');
+            appStore.set('kernelInfo', { ...live, run: { ...live.run } });
+            await settle();
+            expect(editor('b.yaml')).toBe(other);
+            appStore.set('kernelInfo', stopped);
+            await vi.waitFor(() => expect(editor()?.value).toBe('sing-box'));
+            appStore.set('kernelInfo', live);
+            await vi.waitFor(() => expect(editor()).toBeNull());
+        } finally {
+            ctl.destroy();
+            appStore.set('kernelInfo', null);
+        }
+    });
+
     it.each([false, true])('refreshes inherited evidence after a same-run default change (hidden: %s)', async hidden => {
         const publish = (kind, flavor = 'release') => appStore.set('kernelInfo', {
             run: { session: 'local', instance: 1, apply: 0 }, kind: 'mihomo', default: { kind, flavor },

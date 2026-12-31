@@ -5,7 +5,7 @@ import { appStore } from '../state.js';
 import { showConfirmModal, showNotification } from '../notifications.js';
 
 /** @param {HTMLElement} button
- * @param {(target: import('../../kernel-client.js').HostedReset|null, t: any) => Promise<void>} reset */
+ * @param {(target: import('../../kernel-client.js').HostedReset, t: any, hosted: boolean) => Promise<void>} reset */
 export function bindRestoreDefaults(button, reset) {
     // A second reset must not take switch clicks held by the first one.
     let running = false;
@@ -14,18 +14,16 @@ export function bindRestoreDefaults(button, reset) {
         running = true;
         try {
             const t = /** @type {any} */ (translations)[appStore.get('currentLang')];
-            let target = null;
-            if (/^(win|mac)/i.test(navigator.platform) || /windows/i.test(navigator.userAgent)) {
-                try {
-                    target = await hostedResetTarget();
-                } catch {
-                    showNotification(t.kernelRecoveryWarning, 'error');
-                    return;
-                }
-                if (!target) {
-                    showNotification(t.restoreDefaultsRequiresBundled, 'warning');
-                    return;
-                }
+            let target;
+            try {
+                target = await hostedResetTarget();
+            } catch {
+                showNotification(t.kernelRecoveryWarning, 'error');
+                return;
+            }
+            if (!target) {
+                showNotification(t.restoreDefaultsRequiresBundled, 'warning');
+                return;
             }
             const confirmed = await showConfirmModal(
                 t.restoreDefaultsConfirmTitle || 'Restore default settings?',
@@ -39,7 +37,9 @@ export function bindRestoreDefaults(button, reset) {
                     ],
                 }
             );
-            if (confirmed) await reset(target, t);
+            if (!confirmed) return;
+            const hosted = /^(win|mac)/i.test(navigator.platform) || /windows/i.test(navigator.userAgent);
+            await reset(target, t, hosted);
         } finally {
             running = false;
         }

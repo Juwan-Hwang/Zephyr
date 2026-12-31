@@ -65,8 +65,13 @@ impl Process for Core {
     fn guard(
         action: zephyr_service::protocol::GuardAction,
         active: Option<&Self>,
+        sid: Option<&str>,
     ) -> Result<bool, ErrorCode> {
-        super::wfp::control(action, active.map(|core| &core.guard))
+        super::wfp::control(
+            action,
+            active.map(|core| &core.guard),
+            sid.ok_or(ErrorCode::NotAuthorized)?,
+        )
     }
     fn pid(&self) -> u32 {
         self.pid
@@ -125,7 +130,8 @@ pub fn start(
         return Err("stopping".to_owned());
     }
     let spec = snapshot.launch();
-    let guard = super::wfp::Launch::prepare(&spec.program).map_err(ErrorCode::as_str)?;
+    let sid = super::token::user_sid(raw(primary_token))?;
+    let guard = super::wfp::Launch::prepare(&spec.program, sid).map_err(ErrorCode::as_str)?;
     let application = wide(&spec.program);
     let mut line = std::ffi::OsString::from("\"");
     line.push(&spec.program);

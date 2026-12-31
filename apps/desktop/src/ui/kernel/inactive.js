@@ -5,17 +5,29 @@ import { t } from '../../i18n.js';
 import { appStore } from '../state.js';
 import { showNotification } from '../notifications.js';
 
+/** Null is a confirmed stop; undefined means no independent edits are available.
+ * @param {any} info @returns {import('../../kernel-client/session.js').RunRef|null|undefined}
+ */
+export function inactiveKernelRun(info) {
+    if (info?.runtimeUnconfirmed !== false || info.native || info.profileOverrideKnown !== true
+        || !Array.isArray(info.families)) return undefined;
+    if (confirmedStopped(info)) return null;
+    return validRun(info.run) ? info.run : undefined;
+}
+
 /** Only show independently writable choices available from this desktop.
  * Opening the disclosure performs no I/O. Saving never launches a process.
  * @param {string} name @param {string|null} before @param {() => void} refresh
  */
 export function inactiveKernelEditor(name, before, refresh) {
     const info = appStore.get('kernelInfo');
-    if (!info || info.runtimeUnconfirmed !== false || info.native || info.profileOverrideKnown !== true
-        || (!validRun(info.run) && !confirmedStopped(info)) || !Array.isArray(info.families)) return null;
+    const run = inactiveKernelRun(info);
+    if (run === undefined) return null;
     const choices = new Map();
+    let savedName;
     for (const family of info.families) {
-        if (typeof family?.kind !== 'string' || !family.kind || typeof family.displayName !== 'string') continue;
+        if (typeof family?.kind !== 'string' || !family.kind || typeof family.displayName !== 'string' || !family.displayName) continue;
+        if (family.kind === before) savedName = family.displayName;
         if (family.independentDefault === true) {
             choices.set(family.kind, family.displayName);
         }
@@ -26,7 +38,7 @@ export function inactiveKernelEditor(name, before, refresh) {
     root.addEventListener('click', event => event.stopPropagation());
     const summary = document.createElement('summary');
     const inherited = t('kernelInherited');
-    const saved = before ? choices.get(before) ?? t('kernelUnconfirmed') : inherited;
+    const saved = before ? savedName ?? t('kernelUnconfirmed') : inherited;
     summary.textContent = [t('advanced'), t('kernelProfile'), saved].join(' · ');
     const select = document.createElement('select');
     select.setAttribute('aria-label', t('kernelProfile'));
@@ -58,7 +70,7 @@ export function inactiveKernelEditor(name, before, refresh) {
         }
         save.disabled = select.disabled = true;
         try {
-            await editInactiveKernel(name, before, after, info.run);
+            await editInactiveKernel(name, before, after, run);
             showNotification(t('settingApplied'), 'success');
         } catch {
             showNotification(t('kernelExtOperationError'), 'error');

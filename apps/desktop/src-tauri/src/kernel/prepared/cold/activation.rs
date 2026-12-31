@@ -45,7 +45,13 @@ pub(in crate::kernel::prepared) fn project(
     {
         return None;
     }
-    let old = host_revision(settings, &edit.previous, previous_choice, previous)?;
+    let old = super::committed_revision(
+        settings,
+        &edit.previous,
+        previous_choice,
+        previous,
+        Some(edit.previous_host),
+    )?;
     if old != edit.previous_host {
         return None;
     }

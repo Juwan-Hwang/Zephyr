@@ -146,6 +146,7 @@ pub(super) fn confirm(app: &AppHandle, request: &managed::Request) -> Result<(),
             family,
             request.target,
             request.selection_revision,
+            request.host_revision,
         )
         .ok_or(Issue::Stale)?;
         (request.target, stamp)
@@ -222,7 +223,8 @@ impl Previous {
         old: Option<KernelKind>,
     ) -> Result<providers::recovery::ProfileEdit, Issue> {
         let previous_host =
-            cold::host_revision(settings, &self.name, old, self.kind).ok_or(Issue::Stale)?;
+            cold::committed_revision(settings, &self.name, old, self.kind, self.committed)
+                .ok_or(Issue::Stale)?;
         if self.committed.is_some_and(|stamp| stamp != previous_host) {
             return Err(Issue::Stale);
         }
@@ -411,13 +413,20 @@ fn prepare(
             family,
             target,
             binding.selection_revision,
+            binding.committed_host(),
         )
         .filter(|stamp| Some(*stamp) == binding.committed_host())
         .ok_or(Issue::Stale)?;
         (target, stamp)
     } else if let Some((previous, _)) = &predecessor {
-        let committed = cold::host_revision(&settings, &profile, family, previous.kind)
-            .or_else(|| cold::switch_to(&settings, &profile, family, previous.kind));
+        let committed = cold::committed_revision(
+            &settings,
+            &profile,
+            family,
+            previous.kind,
+            previous.committed,
+        )
+        .or_else(|| cold::switch_to(&settings, &profile, family, previous.kind));
         if committed.is_none() || previous.committed != committed {
             return Err(Issue::Stale);
         }

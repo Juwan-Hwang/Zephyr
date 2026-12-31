@@ -123,7 +123,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
         job,
         accounts: users
             .iter()
-            .map(|sid| (sid.clone(), Arc::default()))
+            .map(|sid| (sid.clone(), Arc::new(Account::for_sid(sid.clone()))))
             .collect(),
         stop: (Mutex::new(false), Condvar::new()),
     });

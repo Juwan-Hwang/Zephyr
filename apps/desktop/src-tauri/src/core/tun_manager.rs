@@ -105,6 +105,13 @@ fn reset_preference(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn stopped_for_tun_reset(core: &super::CoreData) -> bool {
+    use crate::kernel::commands::SessionHint;
+    core.extension_session().is_none()
+        && core.last_port().is_none()
+        && SessionHint::sample(core) == Some(SessionHint::Stopped)
+}
+
 /// A restore-defaults action may only forget an already disabled device.
 /// Neither an earlier controller read nor the receipt alone proves this.
 #[tauri::command]
@@ -116,7 +123,7 @@ pub(crate) async fn reset_hosted_tun(
 ) -> Result<(), String> {
     use super::core_process::{user_stop_count, user_stopped_since};
     use crate::kernel::{commands, prepared::native::startup};
-    if !cfg!(any(windows, target_os = "macos"))
+    if !cfg!(any(windows, target_os = "macos", target_os = "linux"))
         || !commands::main_document(window.label(), &window.url().map_err(|_url| TUN_RETIRED)?)
     {
         return Err(TUN_RETIRED.to_owned());
@@ -152,15 +159,18 @@ pub(crate) async fn reset_hosted_tun(
         let _start = start;
         let _mode = mode;
         let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(3))?;
-        if is_tun_mode() || is_tun_toggling() || !startup::stopped_reset_allowed(&app) {
+        // On Linux the mode flag can come from the last config on disk,
+        // not a privileged process surviving the desktop's child slot.
+        if (cfg!(any(windows, target_os = "macos")) && is_tun_mode())
+            || is_tun_toggling()
+            || !startup::stopped_reset_allowed(&app)
+        {
             return Err(TUN_RETIRED.to_owned());
         }
         let state = app.state::<super::CoreState>();
         let core = state.0.lock().map_err(|_lock| TUN_RETIRED)?;
         if core.instance_revision() != expected_instance
-            || core.extension_session().is_some()
-            || core.last_port().is_some()
-            || commands::SessionHint::sample(&core) != Some(commands::SessionHint::Stopped)
+            || !stopped_for_tun_reset(&core)
             || user_stopped_since(stop)
         {
             return Err(TUN_RETIRED.to_owned());
@@ -1241,6 +1251,20 @@ mod tests {
     }
 
     #[test]
+    fn tun_reset_requires_a_confirmed_empty_slot() {
+        let mut core = super::super::CoreData::new();
+        assert!(stopped_for_tun_reset(&core));
+        core.set_last_port(Some(9090));
+        assert!(!stopped_for_tun_reset(&core));
+        core.set_last_port(None);
+        core.set_started_at(Some(std::time::Instant::now()));
+        assert!(!stopped_for_tun_reset(&core));
+        core.set_started_at(None);
+        core.mark_runtime_reload_unconfirmed();
+        assert!(!stopped_for_tun_reset(&core));
+    }
+
+    #[test]
     fn tun_evidence_requires_the_exact_boolean_in_a_complete_response() {
         let enabled = br#"{"tun":{"enable":true}}"#;
         assert_eq!(reported_tun_value(enabled), Some(true));
@@ -1399,7 +1423,14 @@ mod tests {
                 );
                 assert_eq!(Capture::read(&core).is_some(), !enable);
                 drop(core);
-                assert_eq!(interfaces(), 1 + usize::from(enable));
+                // The controller can acknowledge shutdown before Linux
+                // unregisters the interface. Never send a second PATCH.
+                let expected = 1 + usize::from(enable);
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while interfaces() != expected && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(interfaces(), expected);
                 assert!(current());
             }
         })
@@ -2306,6 +2337,9 @@ pub fn set_tun_enabled_internal(app: &AppHandle, enable: bool) -> Result<(), Str
         let state = app.state::<super::CoreState>();
         let core = crate::backend_event::lock_best_effort(&state.0);
         require_confirmed_tun_runtime(&core)?;
+        if core.extension_session().is_some() {
+            return Err(TUN_RETIRED.to_owned());
+        }
     }
     if crate::prism::pipeline::core_start_in_progress() {
         return Err(

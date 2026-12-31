@@ -26,7 +26,7 @@ import {
     coreReplacements,
     speedTestReadyGeneration,
 } from '../api.js';
-import { restartCore, getConfig, resetHostedTun } from '../kernel-client.js';
+import { restartCore, getConfig, resetHostedTun, clearInlineTunIfOff, recheckResetTarget } from '../kernel-client.js';
 import { bindRestoreDefaults } from './settings/restore-defaults.js';
 import { translations, setLanguage, t as translate } from '../i18n.js';
 import { findReservedCoreArg, parseCustomArgs } from './core-args.js';
@@ -2430,7 +2430,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
 
     // ---- Restore defaults ----
     if (restoreDefaultsBtn) {
-        bindRestoreDefaults(restoreDefaultsBtn, async (target, t) => {
+        bindRestoreDefaults(restoreDefaultsBtn, async (target, t, hosted) => {
             // A startup click after confirming comes after the reset: it
             // decides autostart, and the reset leaves it alone.
             const autostartAtConfirm = autostartChanges;
@@ -2496,7 +2496,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             try {
                 // The original host revision must still match the device
                 // snapshot. Do this before changing ports, mode or DNS.
-                if (target) {
+                if (hosted) {
                     const controller = new AbortController();
                     const abort = () => controller.abort();
                     window.addEventListener('pagehide', abort, { once: true });
@@ -2516,6 +2516,9 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                         showNotification(t.tunToggleFailed, 'error');
                         return;
                     }
+                } else if (!await recheckResetTarget(target)) {
+                    showNotification(t.kernelRecoveryWarning, 'error');
+                    return;
                 }
                 if (closeTrayToggle) {
                     closeTrayToggle.checked = true;
@@ -2971,38 +2974,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                 // Runs after the snapshot above is saved: a TUN-off restart
                 // rebuilds run_config.yaml from settings.json, so it must see
                 // the reset ports/IPv6/LAN preferences, not the old ones.
-                // `save_settings` keeps the backend's `tun_enabled`, so saving
-                // first does not affect this item.
-                //
-                // Same for TUN: the backend keeps the authoritative value (the TUN
-                // commands apply changes to the running core first), so a stale
-                // snapshot cannot revert a concurrent toggle. Resetting it is an
-                // explicit partial update.
-                if (!target) await trackResult('tun_enabled', async () => {
-                    // Live core first, then the stored preference — the same
-                    // order the mode reset above uses, and for the same reason:
-                    // clearing only the preference would leave the core routing
-                    // through TUN while `settings.json` says the default, and
-                    // macOS startup reads that flag to pick the TUN path.
-                    //
-                    // TUN is the case where I would rather not touch the live
-                    // core: disabling it means a root restart, which on macOS
-                    // raises the administrator dialog as a side effect of
-                    // "Restore Defaults". Doing nothing is worse — it reports a
-                    // reset that did not happen — so the core is disabled when it
-                    // is actually on, and a failure is reported rather than
-                    // swallowed.
-                    // Read from the live core: `appStore` is a cache that
-                    // `syncCoreConfig()` refreshes only when the core reports a
-                    // `tun` block, so it can be stale.
-                    //
-                    // No fallback to the cache when the read fails: a stale
-                    // `false` would clear the preference while the core keeps
-                    // TUN on. A failed read only counts as "TUN off" when the
-                    // backend confirms no core is running (uptime `null`);
-                    // then there is no live TUN to disable and the stored
-                    // preference must still be cleared, or the next start
-                    // turns TUN back on. Any other failure fails this item.
+                if (!hosted) await trackResult('tun_enabled', async () => {
                     // Serialize with the TUN toggle and Geo update for the
                     // whole item, the live read included: both restart the
                     // core under this lock, and a toggle that lands between
@@ -3013,37 +2985,14 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     }
                     appStore.set('isNetworkUpdating', true);
                     try {
-                        /** @type {any} */
-                        let liveConfig = null;
-                        try {
-                            liveConfig = await getConfig();
-                        } catch (err) {
-                            // A failed uptime lookup must not mask the config error.
-                            const uptime = await invoke(COMMANDS.GET_CORE_UPTIME).catch(() => undefined);
-                            if (uptime !== null) throw err;
-                        }
-                        const tunOn = Boolean(liveConfig?.tun?.enable);
-                        if (tunOn) {
+                        if (!await clearInlineTunIfOff()) {
                             await invoke(COMMANDS.DISABLE_CMD);
-                            // `disable_tun_cmd` stops the root core on macOS and only
-                            // rewrites `run_config.yaml` elsewhere — neither leaves
-                            // the core running without TUN. Without this the reset
-                            // would report success with no core at all (macOS) or
-                            // with TUN still active (Windows/Linux). This mirrors the
-                            // TUN toggle in tun.js: disable, then bring the core
-                            // back up on the updated config.
-                            //
-                            // TUN is off from here on, so the store is updated
-                            // before the restart: a failed restart is then reported
-                            // as itself instead of leaving the toggle showing TUN on.
-                            //
+                            // Linux disable rewrites the config, not the live device.
                             // The preference is cleared only *after* the restart:
                             // `DISABLE_CMD` recorded `false`, and clearing it first
                             // would let a profile with `tun.enable: true` bring TUN
                             // straight back on this restart. Cleared afterwards, the
                             // next start follows the profile, which is the default.
-                            appStore.set('isTunEnabled', false);
-                            let clearErr = null;
                             try {
                                 const afterDisable = await invoke(COMMANDS.GET_SETTINGS);
                                 const configName = currentProfile(afterDisable, 'config.yaml');
@@ -3062,26 +3011,14 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                                 await keepFallbackProfile(coreResult, configName);
                                 const recovery = await postRestartRecovery(restartedProfile(coreResult, configName));
                                 if (recovery?.failed) recoveryFailed = true;
+                                if (!await clearInlineTunIfOff()) throw new Error('TUN_UPDATE_UNCONFIRMED');
                             } finally {
-                                // A failed preference write must not replace a
-                                // restart error: that is the failure to report.
-                                // After a successful restart it is reported below:
-                                // `DISABLE_CMD` left `tun_enabled: false` stored,
-                                // which is not the default.
-                                await invoke(COMMANDS.PATCH_SETTINGS, { patch: { tun_enabled: null } })
-                                    .catch((err) => {
-                                        clearErr = err;
-                                        settingsLogger.warn('[RestoreDefaults] could not clear tun_enabled', err);
-                                    });
                                 Bus.emit(Events.CONFIG_UPDATED);
                             }
-                            if (clearErr) throw clearErr;
-                            return;
                         }
                         // The live core has no TUN (or no core is running); the
                         // cached store may still say otherwise.
                         appStore.set('isTunEnabled', false);
-                        await invoke(COMMANDS.PATCH_SETTINGS, { patch: { tun_enabled: null } });
                     } finally {
                         appStore.set('isNetworkUpdating', false);
                     }

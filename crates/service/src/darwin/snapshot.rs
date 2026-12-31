@@ -125,6 +125,7 @@ impl Process for Hosted {
     fn guard(
         action: crate::protocol::GuardAction,
         active: Option<&Self>,
+        _sid: Option<&str>,
     ) -> Result<bool, ErrorCode> {
         super::pf::control(action, active.and_then(|core| core.guard.as_ref()))
     }

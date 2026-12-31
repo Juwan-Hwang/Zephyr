@@ -15,6 +15,8 @@ const PROFILE: &str = r#"(version 1)
 (allow process-exec (literal (param "EXE")))
 (allow sysctl-read)
 (allow file-read-metadata)
+; dyld opens the root directory at startup. Never grant its descendants.
+(allow file-read* (literal "/"))
 (allow file-read* file-map-executable
     (literal (param "EXE")) (subpath "/usr/lib") (subpath "/System/Library"))
 (allow file-read* (subpath (param "WORK"))
@@ -187,6 +189,8 @@ mod tests {
             "/private/work\") (allow network*)/.check-abc",
         ]));
         assert!(PROFILE.contains("(deny default"));
+        assert!(PROFILE.contains(r#"(allow file-read* (literal "/"))"#));
+        assert!(!PROFILE.contains(r#"(subpath "/")"#));
         for forbidden in ["network", "mach-lookup", "file-write", "process-fork"] {
             assert!(!PROFILE.contains(forbidden));
         }

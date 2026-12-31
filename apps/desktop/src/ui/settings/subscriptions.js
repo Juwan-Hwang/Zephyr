@@ -9,9 +9,10 @@
  */
 
 import { invoke, abortLatencyTests } from '../../api.js';
-import { inactiveKernelEditor } from '../kernel/inactive.js';
+import { inactiveKernelEditor, inactiveKernelRun } from '../kernel/inactive.js';
 import { profileEvidence } from '../kernel/profile-evidence.js';
 import { getConfig, restartCore } from '../../kernel-client.js';
+import { covers } from '../../kernel-client/session.js';
 import { switchToConfig, postRestartRecovery, restartedProfile, persistActiveConfig } from '../lifecycle.js';
 import { beginProfileRename, currentProfile, followProfileName, isMinimalConfigRunning, noteProfileRenamed, profileRenamesSettled } from '../active-profile.js';
 import { noteKnownSelection, renameKnownSelection } from '../known-selection.js';
@@ -2582,6 +2583,8 @@ export function initSubscriptionSettings({
         }
 
         const currentConfig = currentProfile(cfgSettings, 'config.yaml');
+        // The last selection stays marked even when no profile is running.
+        const stopped = inactiveKernelRun(appStore.get('kernelInfo')) === null;
         const customArgs = cfgSettings.custom_args || [];
         // A move still being saved wins over the order on disk.
         const configOrder = _pendingOrder || (_orderSaves === orderSavesAtStart ? null : _lastSavedOrder) || cfgSettings.config_order || [];
@@ -3131,7 +3134,7 @@ export function initSubscriptionSettings({
             }
 
             if (!configInfo.metadata_unavailable) {
-                const editor = isCurrent ? null : inactiveKernelEditor(name, configInfo.kernel ?? null, () => {
+                const editor = isCurrent && !stopped ? null : inactiveKernelEditor(name, configInfo.kernel ?? null, () => {
                     invalidateConfigsCache();
                     void renderConfigs(true);
                 });
@@ -3311,10 +3314,15 @@ export function initSubscriptionSettings({
 
     // An override can keep the current run unchanged across a default edit.
     let lastDefault = appStore.get('kernelInfo')?.default;
-    const stopWatchingDefault = appStore.watchEach('kernelInfo', info => {
+    let lastRun = inactiveKernelRun(appStore.get('kernelInfo'));
+    const stopWatchingKernel = appStore.watchEach('kernelInfo', info => {
         const next = info?.default;
-        if (!next?.kind || (next.kind === lastDefault?.kind && next.flavor === lastDefault?.flavor)) return;
-        lastDefault = next;
+        const run = inactiveKernelRun(info);
+        const sameRun = run === lastRun || (run && lastRun && covers(run, lastRun) && covers(lastRun, run));
+        const defaultChanged = next?.kind && (next.kind !== lastDefault?.kind || next.flavor !== lastDefault?.flavor);
+        if (!defaultChanged && sameRun) return;
+        lastRun = run;
+        if (next?.kind) lastDefault = next;
         evidence.reset();
         configsList?.querySelectorAll('[data-kernel-evidence]').forEach(row => row.remove());
         invalidateSettingsCache();
@@ -3337,7 +3345,7 @@ export function initSubscriptionSettings({
             cleanupMountedMenu();
             _configUpdatedUnsub();
             _subscriptionUpdatedUnsub();
-            stopWatchingDefault();
+            stopWatchingKernel();
             clearInterval(_ageTimer);
             document.removeEventListener('visibilitychange', _onVisible);
             _pageShownObserver?.disconnect();

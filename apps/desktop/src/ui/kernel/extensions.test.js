@@ -151,6 +151,24 @@ it.each([true, false])('reviews the exact alternative build, never the active on
     }
 });
 
+it('labels install-only extensions before download and keeps removal available', async () => {
+    const root = mount();
+    api.list.mockResolvedValue([
+        { kind: 'one', installed: false, activationSupported: false, pinnedDownloadBytes: 1000 },
+        { kind: 'two', installed: true, activationSupported: false, balancerAccess: 'no_private_transport' },
+        { kind: 'three', installed: false, activationSupported: true },
+    ]);
+    const dispose = initKernelExtensions();
+    await vi.waitFor(() => expect(root.children).toHaveLength(3));
+    const [available, installed, supported] = root.children;
+    expect(available.textContent).toContain('kernelExtInstallOnly');
+    expect(available.querySelector('[data-action="install"]').disabled).toBe(false);
+    expect(installed.textContent).toContain('kernelExtInstallOnly');
+    expect(installed.querySelector('[data-action="uninstall"]').disabled).toBe(false);
+    expect(supported.textContent).not.toContain('kernelExtInstallOnly');
+    dispose();
+});
+
 it('explains unavailable balancer controls independently of installation status', async () => {
     const root = mount();
     api.list.mockResolvedValue([

@@ -11,7 +11,7 @@ use crate::{
     },
     kernel::supervisor::{
         network,
-        retry::{Restart, RetryRequest},
+        retry::{publish_replacement, Restart, RetryRequest},
         ExitReport,
     },
 };
@@ -189,9 +189,9 @@ impl Admission<'_> {
                     .lifecycle
                     .admit_retry(|| plan.admit(store, supervisor, &mut host))?;
                 let live = admission.launch(&mut host)?;
-                self.check_stop(store)?;
-                host.publish_retry(live, (), fallback)
-                    .map_err(|_evidence| Failure::Frozen)
+                publish_replacement(store, live.snapshot, &stopping, || {
+                    host.publish_retry(live, (), fallback)
+                })
             }
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Restart::Managed(plan, access) => {
@@ -224,25 +224,16 @@ impl Admission<'_> {
                     .lifecycle
                     .admit_retry(|| plan.admit(store, supervisor, &mut host))?;
                 let live = admission.launch_managed(&mut host)?;
-                self.check_stop(store)?;
                 let resumed = pending.and_then(|item| item.restore(&live).map(|r| (live.owner, r)));
-                host.publish_retry(live, access.clone(), fallback)
-                    .map_err(|_evidence| Failure::Frozen)?;
+                publish_replacement(store, live.snapshot, &stopping, || {
+                    host.publish_retry(live, access.clone(), fallback)
+                })?;
                 if let Some((owner, (operation, decision))) = resumed {
                     refresh::restarted(self.app, owner, operation, decision);
                 }
                 Ok(())
             }
         }
-    }
-
-    pub(super) fn check_stop(&self, store: &Store) -> Result<(), Failure> {
-        if store.stop_requested().map_err(|_io| Failure::Frozen)?
-            || user_stopped_since(self.stop_epoch)
-        {
-            return Err(Failure::Stopped);
-        }
-        Ok(())
     }
 }
 

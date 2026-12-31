@@ -13,6 +13,22 @@ afterEach(() => {
     vi.resetAllMocks();
 });
 
+it.each([['xray', 'Xray'], ['unknown', 'kernelUnconfirmed']])('labels saved %s without allowing independent selection', (before, label) => {
+    appStore.set('kernelInfo', {
+        run: null, evidence: { level: 'stopped' }, runtimeUnconfirmed: false, profileOverrideKnown: true,
+        families: [
+            { kind: 'mihomo', displayName: 'Mihomo', independentDefault: true },
+            { kind: 'xray', displayName: 'Xray', independentDefault: false },
+        ],
+    });
+    const editor = inactiveKernelEditor('home.yaml', before, vi.fn());
+    expect(editor.querySelector('summary').textContent).toContain(label);
+    const select = editor.querySelector('select');
+    expect(select.value).toBe(before);
+    expect(select.options[select.selectedIndex]).toMatchObject({ textContent: label, disabled: true });
+    expect([...select.options].filter(option => !option.disabled).map(option => option.value)).toEqual(['', 'mihomo']);
+});
+
 it.each([[null, 'next', run], ['next', null, run], [null, 'next', null], ['next', null, null]])('isolates the editor from activation when changing %s to %s on %o', async (before, after, captured) => {
     appStore.set('kernelInfo', {
         run: captured, evidence: { level: captured ? 'managed_ready' : 'stopped' }, kind: 'here', runtimeUnconfirmed: false, profileOverrideKnown: true,

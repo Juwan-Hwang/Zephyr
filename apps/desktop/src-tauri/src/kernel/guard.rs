@@ -35,7 +35,21 @@ fn wanted(app: &AppHandle, enabling: bool) -> Result<bool, &'static str> {
     let state = app.state::<crate::SettingsState>();
     // Handoff and reload can own the run-config lock here.
     let settings = state.0.try_lock().map_err(|_lock| UNAVAILABLE)?;
-    Ok(settings.requires_system_guard()
+    start_policy(&settings, enabling, pending())
+}
+
+fn start_policy(
+    settings: &crate::Settings,
+    enabling: bool,
+    outstanding: bool,
+) -> Result<bool, &'static str> {
+    // An opt-out is persisted before releasing the host and removing the
+    // marker. Only release/reconciliation may finish that interrupted work.
+    if outstanding && settings.protect_during_disconnect == Some(false) {
+        return Err(UNAVAILABLE);
+    }
+    Ok(outstanding
+        || settings.requires_system_guard()
         || (enabling && settings.protect_during_disconnect.is_none()))
 }
 
@@ -53,40 +67,100 @@ pub(crate) fn reconcile(app: &AppHandle, retry: Option<u64>) -> Result<(), &'sta
         Ok::<_, &'static str>((current.protect_during_disconnect, current.tun_enabled))
     };
     let expected = policy()?;
+    let current = || {
+        !retry.is_some_and(crate::core_manager::core::core_process::user_stopped_since)
+            && policy() == Ok(expected)
+    };
     if !pending() && !wanted(app, false)? {
         #[cfg(target_os = "linux")]
-        if let Some(stop) = retry {
+        if retry.is_some() {
             let path = crate::core_manager::core::core_process::get_core_exe_path(app)
                 .map_err(|_path| UNAVAILABLE)?;
             if needs_inspector(&path) {
-                checked_host(
-                    true,
-                    || {
-                        !crate::core_manager::core::core_process::user_stopped_since(stop)
-                            && policy() == Ok(expected)
-                    },
-                    platform::ready,
-                )?;
+                checked_host(true, current, platform::ready)?;
             }
         }
         return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if retry.is_some() && expected.0 != Some(false) && expected.1 == Some(true) {
+        use crate::core_manager::core::core_process;
+        // Restore a durable block even if the user declines offline recovery.
+        if marker(app)?.try_exists().map_err(|_io| UNAVAILABLE)? && !(armed() && verify().is_ok()) {
+            checked_host(true, current, platform::ready)?;
+            arm_locked(app)?;
+        }
+        let root = super::install::root(app).map_err(|_io| UNAVAILABLE)?;
+        if !handoff_active(&root).map_err(|_io| UNAVAILABLE)?
+            && core_process::check_protected_core(app).is_err()
+        {
+            checked_host(true, current, platform::ready)?;
+            core_process::restore_protected_core(app, current).map_err(|_io| UNAVAILABLE)?;
+        }
     }
     if expected.0 != Some(false) && armed() && verify().is_ok() {
         return Ok(());
     }
     STATE.store(PENDING, Ordering::Release);
-    checked_host(
-        retry.is_some(),
-        || {
-            !retry.is_some_and(crate::core_manager::core::core_process::user_stopped_since)
-                && policy() == Ok(expected)
-        },
-        platform::ready,
-    )?;
+    checked_host(retry.is_some(), current, |interactive| {
+        platform::ready(interactive)?;
+        #[cfg(target_os = "linux")]
+        if expected.0 != Some(false) && expected.1 == Some(true) {
+            preflight_startup(
+                &marker(app).map_err(io::Error::other)?,
+                &super::install::root(app).map_err(io::Error::other)?,
+                || crate::core_manager::core::core_process::check_protected_core(app),
+            )?;
+        }
+        Ok(())
+    })?;
     if expected.0 == Some(false) {
         return release_locked(app, false);
     }
     arm_locked(app)
+}
+
+// PENDING also covers an unsuccessful unattended attempt. Only a durable
+// intent predating this launch must be restored regardless of the local pin.
+#[cfg(target_os = "linux")]
+fn preflight_startup(
+    intent: &std::path::Path,
+    home: &std::path::Path,
+    check: impl FnOnce() -> Result<(), &'static str>,
+) -> io::Result<()> {
+    if intent.try_exists()? {
+        return Ok(());
+    }
+    // An active handoff recovers its own verified snapshot, not the
+    // ordinary installation. Leave the journal untouched for startup.
+    if handoff_active(home)? {
+        return Ok(());
+    }
+    check().map_err(io::Error::other)
+}
+
+#[cfg(target_os = "linux")]
+fn handoff_active(home: &std::path::Path) -> io::Result<bool> {
+    match zephyr_kernel_install::recovery::Store::existing(home)? {
+        Some(store) => Ok(store.read()?.active().is_some()),
+        None => Ok(false),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn new_startup_block_requires_a_pin_but_previous_intent_survives() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let intent = home.path().join("disconnect.required");
+    for _ in 0..2 {
+        assert!(preflight_startup(&intent, home.path(), || Err(UNAVAILABLE)).is_err());
+        assert!(!intent.try_exists()?);
+    }
+    preflight_startup(&intent, home.path(), || Ok(()))?;
+    std::fs::write(&intent, "required\n")?;
+    preflight_startup(&intent, home.path(), || panic!("existing protection"))?;
+    assert!(intent.try_exists()?);
+    Ok(())
 }
 
 fn checked_host(
@@ -110,7 +184,7 @@ pub(crate) fn ensure_with(
     interactive: bool,
 ) -> Result<(), &'static str> {
     let _lock = SERIAL.lock().map_err(|_lock| UNAVAILABLE)?;
-    if !pending() && !wanted(app, enabling)? {
+    if !wanted(app, enabling)? {
         return Ok(());
     }
     // An ordinary update can predate the user's first protected TUN launch.
@@ -202,6 +276,22 @@ pub(crate) fn verify() -> Result<(), &'static str> {
         return Ok(());
     }
     Err(UNAVAILABLE)
+}
+
+#[cfg(test)]
+#[test]
+fn interrupted_release_never_rearms_during_an_ordinary_or_tun_start() {
+    let mut settings = crate::Settings {
+        protect_during_disconnect: Some(false),
+        ..crate::Settings::default()
+    };
+    for enabling in [true, false] {
+        assert_eq!(start_policy(&settings, enabling, true), Err(UNAVAILABLE));
+        assert_eq!(start_policy(&settings, enabling, false), Ok(false));
+    }
+    settings.protect_during_disconnect = None;
+    assert_eq!(start_policy(&settings, false, true), Ok(true));
+    assert_eq!(start_policy(&settings, true, false), Ok(true));
 }
 
 #[cfg(test)]

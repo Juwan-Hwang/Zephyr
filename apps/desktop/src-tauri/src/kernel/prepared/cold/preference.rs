@@ -200,8 +200,14 @@ pub(super) fn validate_return(
         Write::Override(old) => choice = old,
         Write::Conflict | Write::Unchanged => return Err(denied()),
     }
-    let host =
-        host_revision(&previous, &prior.profile, choice, prior.build.kind).ok_or_else(denied)?;
+    let host = super::committed_revision(
+        &previous,
+        &prior.profile,
+        choice,
+        prior.build.kind,
+        prior.committed_host(),
+    )
+    .ok_or_else(denied)?;
     (prior.committed_host() == Some(host))
         .then_some(())
         .ok_or_else(denied)
@@ -364,7 +370,9 @@ mod tests {
             };
             assert!(launch(&saved, NATIVE).unwrap().elevated);
             assert_eq!(authorized(&saved, name, family), Ok((NATIVE, commit.after)));
-            let refresh = |s: &Settings| running_revision(s, name, family, NATIVE, Some([3; 32]));
+            let refresh = |s: &Settings| {
+                running_revision(s, name, family, NATIVE, Some([3; 32]), Some(commit.after))
+            };
             assert_eq!(refresh(&saved), Some(commit.after));
             assert!(authorized(&saved, "other.yaml", family).is_err());
             saved.mixed_port = Some(7891);
