@@ -154,6 +154,11 @@ impl Policy {
             Key::Rule(k) => &k.url,
         };
         let approved_private_url = self.private.get(url).map(String::as_str);
+        if let Some(runtime) = &self.runtime {
+            super::prepared::native::startup::require_outbound(&runtime.app)
+                .await
+                .map_err(|_guard| Failure::Policy)?;
+        }
         self.current()?;
         let fallback = self.runtime.as_ref().filter(|runtime| {
             runtime.running() && key.implicit_route() && approved_private_url.is_none()

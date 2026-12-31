@@ -28,11 +28,28 @@ pub(super) fn identity(child: &std::process::Child) -> Option<super::OwnedPid> {
 /// checks it for exit afterwards. An established server row must name that
 /// process, not just a listener at the configured port.
 pub(super) fn owns_peer(owner: super::OwnedPid, server: u16, client: u16) -> bool {
+    owns_peers(owner, &[(server, client)])
+}
+
+pub(super) fn owns_peers(owner: super::OwnedPid, pairs: &[(u16, u16)]) -> bool {
     use windows_sys::Win32::{
         NetworkManagement::IpHelper::TCP_TABLE_OWNER_PID_CONNECTIONS, Networking::WinSock::AF_INET,
     };
-    table(AF_INET, Some(TCP_TABLE_OWNER_PID_CONNECTIONS))
-        .is_some_and(|words| matches_peer(&words, owner.pid, server, client))
+    !pairs.is_empty()
+        && table(AF_INET, Some(TCP_TABLE_OWNER_PID_CONNECTIONS)).is_some_and(|words| {
+            pairs
+                .iter()
+                .all(|&(server, client)| matches_peer(&words, owner.pid, server, client))
+        })
+}
+
+pub(super) fn idle(ports: &std::collections::BTreeSet<u16>) -> Option<bool> {
+    use windows_sys::Win32::{
+        NetworkManagement::IpHelper::{MIB_TCP_STATE_TIME_WAIT, TCP_TABLE_OWNER_PID_CONNECTIONS},
+        Networking::WinSock::AF_INET,
+    };
+    let rows = table(AF_INET, Some(TCP_TABLE_OWNER_PID_CONNECTIONS))?;
+    super::ip_helper::idle(&rows, ports, MIB_TCP_STATE_TIME_WAIT)
 }
 
 /// A service process may deny OpenProcess to its ordinary desktop. Match

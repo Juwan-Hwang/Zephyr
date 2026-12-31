@@ -33,6 +33,8 @@ Zephyr 没有账号，不收集使用统计，也没有自己的服务器。你�
 
 你添加的订阅链接、远程规则或脚本地址，以及订阅里的节点，Zephyr 会按你的设置去连接（例如下载、更新订阅）。这些服务由你选择，它们怎样处理数据，以各自的隐私政策为准。
 
+订阅的自动模式在生效内核为 sing-box 或开启按需联邦的 mihomo 时，首答有效后可能向同一订阅地址再发一次请求，使用包含 sing-box 版本的 SFM User-Agent（未安装时用清单版本）。按需联邦默认开启。选择仅主请求可禁用第二次请求。
+
 ### 代理内核
 
 Zephyr 使用 mihomo 作为代理内核。内核替你电脑上的程序连接它们要访问的网站：按你的配置经节点转发，或在直连（DIRECT）模式和直连规则下直接连接。除此之外，内核只连接配置里的地址（你的节点、DNS 服务器和规则集地址），以及上表里 Zephyr 交给内核发出的延迟测试、测速和 IP 查询地址。直接发送的 GitHub 更新请求遇到连接、DNS、TLS 或超时错误，返回 5xx 或与网络路径有关的状态码（403、407、408、429、451），或者响应内容在传输中途失败时，若应用管理的内核可用，更新器也会通过内核重试。测试直连（DIRECT）的延迟时，请求由内核直接发出；出口 IP 查询只针对可用的代理节点，不查询 DIRECT。下载测速也可能沿服务器返回的重定向连接其他 HTTP 或 HTTPS 主机；这些目的地同样会看到所选节点的出口地址。除此之外，Zephyr 不会额外让内核连接其他地方。
@@ -75,6 +77,8 @@ Below are the network requests the Zephyr app itself makes (checked against the 
 ### Addresses you add
 
 Subscription links, remote rule or script addresses and the nodes in your subscriptions are contacted because you set them up (for example to download or refresh a subscription). Those services are your choice, and their own privacy policies apply.
+
+Automatic mode may request the same subscription a second time after a valid first response when the effective kernel is sing-box or Mihomo with node federation (on by default). The SFM User-Agent includes the installed sing-box version or the manifest version if absent. Choose the primary request only to prevent a second request.
 
 ### The proxy core
 

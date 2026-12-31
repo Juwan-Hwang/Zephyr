@@ -48,11 +48,11 @@ impl Startup {
         current: &mut crate::Settings,
         persist: impl FnOnce(&crate::Settings) -> Result<(), String>,
     ) -> Result<(), super::Issue> {
-        if !self.protection_blocked() || !current.protect_during_disconnect {
+        if !self.protection_blocked() || !current.requires_system_guard() {
             return Err(super::Issue::Stale);
         }
         let mut next = current.clone();
-        next.protect_during_disconnect = false;
+        next.protect_during_disconnect = Some(false);
         persist(&next).map_err(|_io| super::Issue::Unavailable)?;
         self.0.send_replace(Status::Checking);
         *current = next;
@@ -209,9 +209,55 @@ pub(crate) fn require_network(app: &AppHandle) -> Result<(), &'static str> {
         .0
         .lock()
         .map_err(|_lock| "KERNEL_SETTINGS_UNAVAILABLE")?
-        .protect_during_disconnect;
+        .requires_system_guard();
     if strict {
         return Err(PROTECTION_UNAVAILABLE);
+    }
+    Ok(())
+}
+
+/// Recheck before initiating desktop traffic, not when admitting the local
+/// recovery work that can restore the tunnel. This is not a system firewall.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(clippy::unused_async))]
+pub(crate) async fn require_outbound(app: &AppHandle) -> Result<(), &'static str> {
+    require_network(app)?;
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        use crate::{core_manager::core::tun_manager, kernel::supervisor::network};
+        const DISCONNECTED: &str = "KERNEL_TUN_UNCONFIRMED";
+        let policy = || {
+            let settings = app.state::<crate::SettingsState>();
+            let guard = settings.0.lock().map_err(|_lock| DISCONNECTED)?;
+            Ok::<_, &'static str>((guard.check_tun_outbound(), guard.tun_enabled))
+        };
+        let (enabled, tun) = policy()?;
+        if !enabled {
+            return Ok(());
+        }
+        if tun_manager::is_tun_toggling() {
+            return Err(DISCONNECTED);
+        }
+        if tun == Some(true) {
+            let revision = network::awake_revision().ok_or(DISCONNECTED)?;
+            let state = app.state::<super::CoreState>();
+            let capture = || {
+                let core = state.0.try_lock().ok()?;
+                if core.runtime_reload_unconfirmed() {
+                    return None;
+                }
+                let run = core.run_ref()?;
+                Some((run, core.process()?.primary_peer(run)))
+            };
+            let (run, peer) = capture().ok_or(DISCONNECTED)?;
+            if !peer.tunnel_current().await
+                || !network::awake_at(revision)
+                || !capture().is_some_and(|(current, _)| current == run)
+                || tun_manager::is_tun_toggling()
+                || policy()? != (enabled, tun)
+            {
+                return Err(DISCONNECTED);
+            }
+        }
     }
     Ok(())
 }
@@ -231,7 +277,7 @@ fn accept_local_policy(
     settings: &mut crate::Settings,
     persist: impl FnOnce(&crate::Settings) -> Result<(), String>,
 ) -> Result<(), String> {
-    if settings.tun_enabled != Some(true) || settings.protect_during_disconnect {
+    if settings.tun_enabled != Some(true) || settings.requires_system_guard() {
         return Err(TUN_CHOICE.to_owned());
     }
     let mut next = settings.clone();
@@ -299,7 +345,7 @@ pub(crate) async fn accept_ordinary_start(
     let selected = {
         let state = app.state::<crate::SettingsState>();
         let current = state.0.lock().map_err(|_lock| TUN_CHOICE)?;
-        if require_local_policy(&current).is_ok() || current.protect_during_disconnect {
+        if require_local_policy(&current).is_ok() || current.requires_system_guard() {
             return Err(TUN_CHOICE.to_owned());
         }
         current.last_config.clone()
@@ -1152,10 +1198,10 @@ mod tests {
         );
         assert!(accept_local_policy(&mut settings, |_| Err("disk".to_owned())).is_err());
         assert_eq!(settings.tun_enabled, Some(true));
-        settings.protect_during_disconnect = true;
+        settings.protect_during_disconnect = Some(true);
         assert!(accept_local_policy(&mut settings, |_| panic!()).is_err());
         assert_eq!(settings.tun_enabled, Some(true));
-        settings.protect_during_disconnect = false;
+        settings.protect_during_disconnect = Some(false);
         accept_local_policy(&mut settings, |next| {
             assert_eq!(next.tun_enabled, Some(false));
             Ok(())
@@ -1216,7 +1262,7 @@ mod tests {
         assert!(!gate.can_enter());
         assert!(!settled(gate.0.subscribe(), false).await);
         let mut settings = crate::Settings {
-            protect_during_disconnect: true,
+            protect_during_disconnect: Some(true),
             ..Default::default()
         };
         let scheduler = settled(gate.0.subscribe(), true);
@@ -1225,18 +1271,18 @@ mod tests {
             .release_requirement(&mut settings, |_| Err("io".to_owned()))
             .is_err());
         assert!(gate.protection_blocked());
-        assert!(settings.protect_during_disconnect);
+        assert!(settings.requires_system_guard());
         tokio::select! {
             biased;
             _ = &mut scheduler => panic!("scheduler must wait for confirmed release"),
             () = std::future::ready(()) => (),
         }
         gate.release_requirement(&mut settings, |next| {
-            assert!(!next.protect_during_disconnect);
+            assert_eq!(next.protect_during_disconnect, Some(false));
             Ok(())
         })
         .unwrap();
-        assert!(!settings.protect_during_disconnect);
+        assert_eq!(settings.protect_during_disconnect, Some(false));
         assert!(!gate.can_enter());
         assert!(gate
             .release_requirement(&mut settings, |_| panic!("duplicate write"))

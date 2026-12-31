@@ -175,7 +175,9 @@ impl Family {
 /// Standalone writes cannot rely on a successful live handoff.
 pub(crate) fn independent_preference(kind: KernelKind) -> bool {
     // Inventory also includes builds without a managed cold-start path.
-    kind == KernelKind::Mihomo || (cfg!(target_os = "linux") && kind == KernelKind::SingBox)
+    kind == KernelKind::Mihomo
+        || (cfg!(any(target_os = "linux", windows, target_os = "macos"))
+            && kind == KernelKind::SingBox)
 }
 
 /// The installer can understand additional builds before the desktop can
@@ -189,6 +191,8 @@ pub(crate) const SELECTABLE: [KernelKind; 2] = [KernelKind::Mihomo, KernelKind::
 #[serde(rename_all = "snake_case")]
 enum DisconnectProtection {
     Unsupported,
+    AppRequests,
+    Disabled,
     RequiredUnavailable,
 }
 
@@ -216,10 +220,10 @@ pub(crate) struct KernelInfo {
     evidence: Evidence,
     native: bool,
     federated: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     node_assignments: Option<super::supervisor::federation::NodeAssignments>,
-    /// Opt-in for future starts, independent of the current delivery.
+    /// Effective setting for future starts, independent of the current delivery.
     #[serde(skip_serializing_if = "Option::is_none")]
     node_federation: Option<bool>,
     disconnect_protection: Option<DisconnectProtection>,
@@ -229,7 +233,7 @@ pub(crate) struct KernelInfo {
 
 impl KernelInfo {
     pub(super) fn snapshot(core: &CoreData, default: KernelSelection) -> Self {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let node_assignments = core
             .process()
             .and_then(super::supervisor::ManagedChild::node_assignments);
@@ -250,11 +254,11 @@ impl KernelInfo {
             native: false,
             node_federation: None,
             disconnect_protection: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             federated: node_assignments.is_some(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             node_assignments,
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             federated: false,
             runtime_unconfirmed: true,
             diagnostic_count: None,
@@ -311,14 +315,18 @@ impl KernelInfo {
             use tauri::Manager as _;
             let settings = app.state::<crate::SettingsState>();
             let guard = settings.0.try_lock().map_err(|_busy| "busy")?;
-            self.disconnect_protection = Some(if guard.protect_during_disconnect {
+            self.disconnect_protection = Some(if guard.requires_system_guard() {
                 DisconnectProtection::RequiredUnavailable
+            } else if guard.check_tun_outbound() {
+                DisconnectProtection::AppRequests
+            } else if guard.protect_during_disconnect == Some(false) {
+                DisconnectProtection::Disabled
             } else {
                 DisconnectProtection::Unsupported
             });
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             {
-                self.node_federation = Some(guard.node_federation == Some(true));
+                self.node_federation = Some(guard.federation_enabled());
             }
         }
         let Some(profile) = active_profile else {

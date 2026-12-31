@@ -4,6 +4,27 @@ use super::listeners::{Bindings, Evidence};
 use std::net::{IpAddr, SocketAddr};
 use zephyr_kernel::NativeTransport::{self, Tcp, Udp};
 
+// Helper inbounds bind IPv4 loopback only. Include queued and half-closed
+// connections, even when Windows no longer reports their owner PID.
+pub(super) fn idle(
+    table: &[u32],
+    ports: &std::collections::BTreeSet<u16>,
+    time_wait: i32,
+) -> Option<bool> {
+    let (&count, data) = table.split_first()?;
+    let rows = data.get(..(count as usize).checked_mul(6)?)?;
+    for &[state, address, raw, _, _, _] in rows.as_chunks::<6>().0 {
+        let port = u16::from_be(u16::try_from(raw & 0xffff).ok()?);
+        if address.to_ne_bytes() == [127, 0, 0, 1]
+            && ports.contains(&port)
+            && i32::try_from(state).ok()? != time_wait
+        {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 pub(super) fn verify(
     required: &Bindings,
     pid: u32,
@@ -55,6 +76,24 @@ pub(super) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_idle_requires_a_complete_connection_table() {
+        let ports = std::collections::BTreeSet::from([9090]);
+        let mut table = [
+            1,
+            5,
+            u32::from_ne_bytes([127, 0, 0, 1]),
+            u32::from(9090_u16.to_be()),
+            0,
+            0,
+            77,
+        ];
+        assert_eq!(idle(&table, &ports, 11), Some(false));
+        assert_eq!(idle(&table[..6], &ports, 11), None);
+        table[1] = 11;
+        assert_eq!(idle(&table, &ports, 11), Some(true));
+    }
 
     #[test]
     fn listener_tables_require_each_family_protocol_and_owner() {

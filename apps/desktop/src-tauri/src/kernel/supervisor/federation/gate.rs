@@ -1,6 +1,6 @@
 //! A dedicated, bounded TCP DNS listener for the primary's per-slot proxy
 //! lookups. It never sees a client destination or forwards application data.
-use super::super::{linux, ManagedChild, PrimaryPeer, Supervisor};
+use super::super::{ManagedChild, PrimaryPeer, Supervisor};
 use super::{HelperPermit, HelperQueue};
 use crate::kernel::state::AppliedConfig;
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
@@ -137,9 +137,10 @@ impl Gate {
         let process = self.primary.process.upgrade()?.lock().ok()?.identity?;
         let local = socket.peer_addr().ok()?.port();
         let remote = gate.port();
-        let owned = tokio::task::spawn_blocking(move || linux::owns_peer(process, local, remote))
-            .await
-            .ok()?;
+        let owned =
+            tokio::task::spawn_blocking(move || super::sockets::owns_peer(process, local, remote))
+                .await
+                .ok()?;
         if !owned || !self.primary.current() {
             return None;
         }

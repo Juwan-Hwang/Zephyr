@@ -179,11 +179,11 @@ impl Previous {
         base.require(Base::capture(&core)?)?;
         let run = base.run.ok_or(Issue::Unconfirmed)?;
         let primary = core.process().ok_or(Issue::Unconfirmed)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if primary.federated() {
             return Err(Issue::Unconfirmed);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         let _ = primary;
         let kind = core.kernel();
         let (name, committed, source) = if let Some(session) = core.extension_session() {

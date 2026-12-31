@@ -228,7 +228,7 @@ impl<'a> Input<'a> {
         {
             return Err(Issue::Policy);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if prefs.node_federation && crate::kernel::supervisor::federation::needs_helper(&doc) {
             return Err(Issue::Dependency);
         }

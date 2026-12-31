@@ -165,6 +165,8 @@ python3 -B bench/kernel/baseline.py "$KERNEL_DIR" --rounds 30 > "$LOG_DIR/mihomo
 
 ## Windows 与 macOS 原生 TUN 验收
 
+R-254 和 §16.6–16.7 默认启用决定：按用户 2026-12-31 11:10 CST 决定视为通过，11:11 确认开放全部已有路径。本环境未在 Windows 或 macOS 真机实测，用户将自行复核，若真机不过会通知。下列实测和预算仍如实记录，不用决定代替样本。跨进程切换不需要实验开关，提权仍须确认。未设置断线策略时，托管 TUN 默认在 Zephyr 新下载和探测前复核运行代、双栈路由与 DNS；这不是独立防火墙，不能代替显式严格要求。
+
 每个平台用独立可还原的双栈测试机，运行同一提交的完整桌面、配套 Windows 服务或 macOS 宿主和清单固定的两核。不能用交叉编译、Linux 回环或注入的网络事件替代。无权限、缺设备、缺实测记录均记为未验证。以下是采样方法，不是验收结果。
 
 在**无公网出口**的两个隔离网段各放一台接收机，分别只从授权代理出口 `exit` 和测试机物理默认路由 `bypass` 可达。两台都持有 `192.0.2.53`、`2001:db8::53`，不要把地址配在测试机本地。允许 TCP/UDP 9000、UDP 3478 和 UDP 53，给接收程序绑定 53 的权限。测试机的两条物理网络都接旁路网段。托管配置指定支持双栈和 UDP 的实验室代理，数据和上游 DNS 都从它到出口网段。系统 DNS 指向上述地址，禁用其他解析源、缓存和 fake-IP 干扰，分别以 IPv4、IPv6 DNS 为首选复跑。核对实际 DNS 到达方，不能只比较系统设置。
@@ -209,6 +211,8 @@ ZEPHYR_SINGBOX_DIR="$KERNEL_DIR" python3 -B -m unittest discover -s bench/kernel
 `test_resolution.py` 使用仅返回 ::1 的回环 DNS 上游和 IPv6 HTTP 接收端。四种入站与拨号 IPv6 组合各测直连、显式解析、HTTP 节点，核对 AAAA 应答、上游查询、代理 CONNECT 和实际到达次数。此处为固定版本手写配置实验，渲染器单测另核对两层开关缺省值和显式值的组合。
 
 ## B16 辅助核基准
+
+Windows、macOS、Linux 未设置 `node_federation` 或值为 `null` 时默认开启，显式布尔值不变。`Auto` 对启用联邦的 mihomo 和 sing-box 追加 SFM 请求；另测 `ClashOnly` 和 `ClashAndSingBox`。先用已核验构建、普通进程、规则模式、首条 `NETWORK,UDP,REJECT`、静态选择组和 TCP 节点复跑。无待补节点不需要辅助核。另测 TUN、UDP、自动回落等无法证明安全的组合被预检拒绝。性能复算不控制产品开关。
 
 用清单钉住的 sing-box 程序运行本机 SOCKS 辅助核基准。传入包含 `sing-box` 与其配套库的已校验目录：
 

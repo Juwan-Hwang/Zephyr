@@ -101,6 +101,7 @@ impl PreparedService {
             }),
             identity: Some(identity),
             ordinary: None,
+            bridge: None,
             registration: None,
             checked: None,
             routed: None,

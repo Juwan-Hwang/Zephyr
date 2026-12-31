@@ -74,7 +74,7 @@ pub(super) fn plan(
             .map_err(|_poison| "Cannot read subscription settings")?;
         (
             guard.kernel,
-            cfg!(target_os = "linux") && guard.node_federation == Some(true),
+            guard.federation_enabled(),
             guard.subscription_user_agent.clone(),
         )
     };
@@ -197,6 +197,28 @@ mod tests {
 
     const FIRST: &str =
         "# source\r\nproxies: [{name: a, type: http, server: a.test, port: 80}]\r\n";
+
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    #[test]
+    fn federation_auto_uses_the_same_default_as_runtime_before_install() {
+        for (stored, second) in [(None, true), (Some(true), true), (Some(false), false)] {
+            let settings = crate::Settings {
+                node_federation: stored,
+                ..Default::default()
+            };
+            let plan = FetchPlan::new(
+                None,
+                FetchAs::default(),
+                settings.kernel,
+                None,
+                settings.federation_enabled(),
+                || None,
+            );
+            assert_eq!(plan.second().is_some(), second);
+            assert_eq!(settings.to_global_prefs().node_federation, second);
+        }
+    }
+
     fn plan_for_tests() -> FetchPlan {
         FetchPlan::new(
             Some("profile".into()),

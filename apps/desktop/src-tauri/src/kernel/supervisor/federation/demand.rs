@@ -199,7 +199,7 @@ impl Scope {
         // If the caller times out, an unclaimed result owns and reaps any
         // late child. The exclusive descriptor prevents overlapping starts.
         let child = timeout_at(deadline, launch).await.ok()?.ok()??;
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         if generation == 1 {
             let _ = self.supervisor.first_helper_spawned.set(Instant::now());
             if let Some(started) = &self.supervisor.stall_first_helper {
@@ -428,7 +428,7 @@ impl Worker {
                 if ready.is_none() {
                     self.failed = Some((operation, Instant::now()));
                 }
-                #[cfg(test)]
+                #[cfg(all(test, target_os = "linux"))]
                 if ready.is_some() && generation == 1 {
                     let _ = self
                         .scope

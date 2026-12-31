@@ -46,14 +46,54 @@ fn snapshot(protocol: NativeTransport) -> Option<Vec<u8>> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn owns_peer(owner: super::OwnedPid, server: u16, client: u16) -> bool {
+    owns_peers(owner, &[(server, client)])
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn owns_peers(owner: super::OwnedPid, pairs: &[(u16, u16)]) -> bool {
     use super::macos_root::process_info;
     let Some((observed, uid)) = process_info(owner.pid) else {
         return false;
     };
     observed == owner
-        && snapshot(Tcp)
-            .is_some_and(|data| accepted(&data, server, client) == Some((owner.pid, uid)))
+        && !pairs.is_empty()
+        && snapshot(Tcp).is_some_and(|data| {
+            pairs
+                .iter()
+                .all(|&(server, client)| accepted(&data, server, client) == Some((owner.pid, uid)))
+        })
         && process_info(owner.pid) == Some((owner, uid))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn idle(ports: &std::collections::BTreeSet<u16>) -> Option<bool> {
+    tcp_idle(&snapshot(Tcp)?, ports)
+}
+
+fn tcp_idle(bytes: &[u8], ports: &std::collections::BTreeSet<u16>) -> Option<bool> {
+    const LISTEN: u32 = 1;
+    const TIME_WAIT: u32 = 10;
+    if word(bytes, 0)? != 24 {
+        return None;
+    }
+    let mut records = bytes.get(24..)?;
+    let mut listeners = std::collections::BTreeSet::new();
+    while records.len() > 24 {
+        let pcb = take(&mut records, 0x10)?;
+        for kind in [1, 2, 4, 8] {
+            take(&mut records, kind)?;
+        }
+        let state = word(take(&mut records, 0x20)?, 36)?;
+        let port = u16::from_be_bytes(pcb.get(18..20)?.try_into().ok()?);
+        if ports.contains(&port) && pcb.get(76..80)? == [127, 0, 0, 1] {
+            match state {
+                LISTEN if listeners.insert(port) => (),
+                TIME_WAIT => (),
+                _ => return Some(false),
+            }
+        }
+    }
+    (records.len() == 24 && word(records, 0)? == 24 && listeners == *ports).then_some(true)
 }
 
 #[cfg(target_os = "macos")]
@@ -232,6 +272,18 @@ mod tests {
         }
         bytes.extend_from_within(..24);
         bytes
+    }
+
+    #[test]
+    fn helper_idle_needs_the_listener_and_no_sessions() {
+        let ports = std::collections::BTreeSet::from([9090]);
+        let mut sample = record();
+        assert_eq!(tcp_idle(&sample, &ports), Some(false));
+        let state = sample.len() - 24 - 224 + 36;
+        sample[state..state + 4].copy_from_slice(&1_u32.to_ne_bytes());
+        assert_eq!(tcp_idle(&sample, &ports), Some(true));
+        sample.pop();
+        assert_eq!(tcp_idle(&sample, &ports), None);
     }
 
     fn udp_record(flags: u8, local: [u8; 16], port: u16) -> Vec<u8> {

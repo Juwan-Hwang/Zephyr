@@ -221,7 +221,7 @@ mod darwin_host;
 mod delivery;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod extension_tests;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub mod federation;
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) mod foreground;
@@ -373,7 +373,7 @@ struct Process {
     recovery_file: Option<std::ffi::OsString>,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     delivery: delivery::Delivery,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     bridge: Option<federation::LiveBridge>,
     requested: bool,
 }
@@ -430,9 +430,12 @@ impl Process {
         {
             self.routed = None;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         {
             self.bridge = None;
+        }
+        #[cfg(target_os = "linux")]
+        {
             // The pidfd monitor may still hold the process Arc after wait().
             // Retire the probe home and permit before publishing this exit.
             self.probe = None;
@@ -578,7 +581,7 @@ impl From<Child> for ManagedChild {
             recovery_file: None,
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             delivery: delivery::Delivery::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             bridge: None,
             requested: false,
         })))
@@ -702,6 +705,7 @@ impl ManagedChild {
             }),
             identity: Some(identity),
             ordinary: None,
+            bridge: None,
             recovery_file: None,
             delivery: delivery::Delivery::default(),
             registration: None,
@@ -1143,7 +1147,7 @@ impl ManagedChild {
                 && current.apply < run.apply
             {
                 reg.owner.run = run;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 {
                     process.bridge = None;
                 }

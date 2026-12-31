@@ -123,9 +123,8 @@ fn pinned(settings: &Settings, kind: KernelKind) -> bool {
 fn device_policy(settings: &Settings) -> bool {
     cfg!(any(windows, target_os = "macos"))
         && settings.tun_enabled == Some(true)
-        && !settings.protect_during_disconnect
+        && !settings.requires_system_guard()
         && settings.allow_lan != Some(true)
-        && settings.node_federation != Some(true)
         && settings.dns_rewrite_enabled != Some(true)
         && settings.custom_args.is_empty()
 }
@@ -934,11 +933,18 @@ mod tests {
             };
             assert_eq!(launch(&settings, kind).map(|host| host.elevated), expected);
         }
-        let conflicts: [fn(&mut Settings); 7] = [
+        // The preference is not a live bridge. Hosted starts are standalone.
+        for grant in [Some(true), Some(false)] {
+            settings.node_federation = grant;
+            assert_eq!(
+                launch(&settings, NATIVE).is_some(),
+                cfg!(any(windows, target_os = "macos"))
+            );
+        }
+        let conflicts: [fn(&mut Settings); 6] = [
             |s| s.allow_lan = Some(true),
-            |s| s.protect_during_disconnect = true,
+            |s| s.protect_during_disconnect = Some(true),
             |s| s.dns_rewrite_enabled = Some(true),
-            |s| s.node_federation = Some(true),
             |s| s.custom_args.push("--custom".into()),
             |s| {
                 s.kernel_args

@@ -302,7 +302,7 @@ mod tests {
         settings.mode = None;
         for (tun, protect) in [(true, false), (false, true)] {
             settings.tun_enabled = Some(tun);
-            settings.protect_during_disconnect = protect;
+            settings.protect_during_disconnect = Some(protect);
             let guarded = read(&settings);
             assert!(guarded["recommendation"].is_null());
             assert!(guarded["candidates"]
@@ -311,7 +311,7 @@ mod tests {
                 .iter()
                 .all(|item| item["status"] == "unknown" && item["detail"] == "policy"));
         }
-        settings.protect_during_disconnect = false;
+        settings.protect_during_disconnect = Some(false);
         assert_eq!(read(&settings)["candidates"], baseline["candidates"]);
         assert_eq!(
             std::fs::read_to_string(dir.path().join(name)).unwrap(),

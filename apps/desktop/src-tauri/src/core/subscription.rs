@@ -3594,6 +3594,7 @@ async fn download_answer(
     allow_private_network: bool,
     total_deadline: std::time::Instant,
 ) -> Result<(Vec<u8>, String, String, Option<String>), String> {
+    crate::kernel::prepared::native::startup::require_outbound(app).await?;
     let (host, port, user_entered_private) = validate_subscription_url_basic(url)?;
     // Set when the opt-in above let this host's direct DNS answer through with
     // a private address. The download then follows the same direct-only,

@@ -28,7 +28,7 @@ const UNSUPPORTED: &str = "KERNEL_PREFERENCE_UNSUPPORTED";
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Change {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     SetFederation {
         previous: bool,
         enabled: bool,
@@ -98,7 +98,7 @@ impl Change {
     fn choice(&self, paths: &AppPaths) -> Result<Option<Choice>, &'static str> {
         match self {
             Self::SetDefault { .. } => Ok(None),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Self::SetFederation { .. } => Err(STALE),
             Self::SetOverride { profile, .. }
             | Self::EditInactive { profile, .. }
@@ -114,7 +114,7 @@ impl Change {
             return Err(UNSUPPORTED);
         }
         Ok(match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Self::SetFederation { .. } => return Err(STALE),
             Self::SetDefault { kind } => Intent::SetDefault(KernelSelection {
                 kind: *kind,
@@ -352,7 +352,7 @@ pub(crate) fn publish(
     result
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn save_federation(
     settings: &mut crate::Settings,
     previous: bool,
@@ -360,7 +360,7 @@ fn save_federation(
     persist: impl FnOnce(&crate::Settings) -> Result<(), &'static str>,
     revoke: Option<impl FnOnce()>,
 ) -> Result<Outcome, &'static str> {
-    if previous == enabled || previous != (settings.node_federation == Some(true)) {
+    if previous == enabled || previous != settings.federation_enabled() {
         return Err(STALE);
     }
     let mut next = settings.clone();
@@ -412,7 +412,7 @@ pub(crate) async fn set_kernel_preference(
                 return Err(STALE);
             }
             let active = Active::capture(&core, sample(&core), run.as_ref())?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             if let Change::SetFederation { previous, enabled } = change {
                 let revoke = core
                     .process()
@@ -556,7 +556,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     #[test]
     fn profile_kernel_inventory_only_build_cannot_be_saved_but_can_be_cleared() {
         let (_dir, paths) = fixture();
@@ -604,7 +604,7 @@ mod tests {
         assert_eq!(family(&paths, "live.yaml"), Ok(None));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[test]
     fn profile_kernel_inactive_editor_cannot_replace_newer_metadata_or_handoff() {
         let (_dir, paths) = fixture();
@@ -700,7 +700,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[test]
     fn profile_kernel_field_is_atomic_and_an_active_edit_is_only_a_plan() {
         let (_dir, paths) = fixture();
@@ -799,7 +799,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[test]
     fn profile_kernel_default_write_is_scoped_and_persistence_failure_propagates() {
         let (_dir, paths) = fixture();
@@ -832,16 +832,39 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    fn federation_default_only_applies_to_missing_or_null_settings() {
+        let mut value = serde_json::to_value(crate::Settings::default()).unwrap();
+        let fields = value.as_object_mut().unwrap();
+        fields.remove("node_federation");
+        for stored in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(false.into()),
+            Some(true.into()),
+        ] {
+            let expected = stored.as_ref().and_then(serde_json::Value::as_bool);
+            if let Some(field) = stored {
+                fields.insert("node_federation".into(), field);
+            }
+            let settings: crate::Settings =
+                serde_json::from_value(serde_json::Value::Object(fields.clone())).unwrap();
+            assert_eq!(settings.node_federation, expected);
+            assert_eq!(
+                settings.to_global_prefs().node_federation,
+                expected.unwrap_or(true)
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     fn profile_kernel_federation_is_local_and_revoked_only_after_persistence() {
         let mut settings = crate::Settings::default();
+        assert!(settings.to_global_prefs().node_federation);
         let revoked = std::cell::Cell::new(false);
         let revoke = || revoked.set(true);
         let save = |_: &crate::Settings| Ok(());
-        assert_eq!(
-            save_federation(&mut settings, false, true, save, Some(revoke)),
-            Ok(Outcome::Saved)
-        );
         assert_eq!(
             save_federation(&mut settings, false, true, save, Some(revoke)),
             Err(STALE)
@@ -850,7 +873,7 @@ mod tests {
             save_federation(&mut settings, true, false, |_| Err(STORAGE), Some(revoke)),
             Err(STORAGE)
         );
-        assert_eq!(settings.node_federation, Some(true));
+        assert_eq!(settings.node_federation, None);
         assert!(!revoked.get());
         assert_eq!(
             save_federation(&mut settings, true, false, save, Some(revoke)),
@@ -858,6 +881,12 @@ mod tests {
         );
         assert_eq!(settings.node_federation, Some(false));
         assert!(revoked.get());
+        assert!(!settings.to_global_prefs().node_federation);
+        assert_eq!(
+            save_federation(&mut settings, false, true, save, Some(revoke)),
+            Ok(Outcome::Saved)
+        );
+        assert_eq!(settings.node_federation, Some(true));
         let change = Change::SetFederation {
             previous: false,
             enabled: true,

@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use super::session::{Route, Source};
 
 pub(super) struct Runtime {
-    app: AppHandle,
+    pub(super) app: AppHandle,
     route: Route,
 }
 

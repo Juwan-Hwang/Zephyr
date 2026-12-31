@@ -514,7 +514,8 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
         result.push(Listing {
             kind,
             bundled: entry.bundled,
-            federation_helper: cfg!(target_os = "linux") && kind == KernelKind::SingBox,
+            federation_helper: cfg!(any(target_os = "linux", windows, target_os = "macos"))
+                && kind == KernelKind::SingBox,
             balancer_access:
                 (kind == KernelKind::Xray).then(|| {
                     zephyr_kernel::xray::BalancerAccess::for_platform(
@@ -552,7 +553,7 @@ pub(crate) async fn check_kernel_update(
     app: AppHandle,
     kind: KernelKind,
 ) -> Result<ReleaseHint, &'static str> {
-    super::prepared::native::startup::require_network(&app)?;
+    super::prepared::native::startup::require_outbound(&app).await?;
     let store = app.state::<Installations>();
     let request = uuid::Uuid::new_v4();
     {

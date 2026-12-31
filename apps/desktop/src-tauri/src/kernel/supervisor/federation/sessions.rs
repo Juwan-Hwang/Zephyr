@@ -1,9 +1,9 @@
 //! A DNS answer only covers the dial. Verify the actual helper sockets before
 //! starting the idle clock and before stopping, including the accept queue.
-use super::super::{linux, OwnedPid};
+use super::super::OwnedPid;
+use super::sockets;
 use std::{
     collections::BTreeSet,
-    io::{BufRead as _, BufReader},
     net::{Ipv4Addr, SocketAddr},
 };
 use zephyr_kernel::NativeTransport;
@@ -18,9 +18,21 @@ pub(super) fn idle(owner: OwnedPid, ports: &BTreeSet<u16>) -> Option<bool> {
             )
         })
         .collect();
-    if ports.is_empty() || !linux::owns_listeners(owner, &listeners) {
+    if ports.is_empty() || !sockets::owns_listeners(owner, &listeners) {
         return None;
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let quiet = sockets::idle(ports)?;
+        sockets::owns_listeners(owner, &listeners).then_some(quiet)
+    }
+    #[cfg(target_os = "linux")]
+    linux_idle(owner, ports)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_idle(owner: OwnedPid, ports: &BTreeSet<u16>) -> Option<bool> {
+    use std::io::{BufRead as _, BufReader};
     let table = std::fs::File::open("/proc/self/net/tcp").ok()?;
     let local = format!("{:08X}", u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()));
     let mut observed = BTreeSet::new();
@@ -43,7 +55,7 @@ pub(super) fn idle(owner: OwnedPid, ports: &BTreeSet<u16>) -> Option<bool> {
             _ => return Some(false),
         }
     }
-    (observed == *ports && linux::identity(owner.pid) == Some(owner)).then_some(true)
+    (observed == *ports && sockets::identity(owner.pid) == Some(owner)).then_some(true)
 }
 
 #[cfg(test)]
@@ -54,7 +66,18 @@ mod tests {
     #[test]
     fn queued_and_quiet_connections_prevent_reclamation() -> Result<(), Box<dyn std::error::Error>>
     {
-        let owner = linux::identity(std::process::id()).ok_or("identity")?;
+        #[cfg(target_os = "linux")]
+        let owner = sockets::identity(std::process::id()).ok_or("identity")?;
+        #[cfg(target_os = "macos")]
+        let owner =
+            super::super::super::macos_root::identity(std::process::id()).ok_or("identity")?;
+        #[cfg(windows)]
+        // SAFETY: the pseudo-handle refers to this process and is never closed.
+        let owner = sockets::identity_handle(
+            unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() },
+            std::process::id(),
+        )
+        .ok_or("identity")?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let ports = BTreeSet::from([listener.local_addr()?.port()]);
         assert_eq!(idle(owner, &ports), Some(true));

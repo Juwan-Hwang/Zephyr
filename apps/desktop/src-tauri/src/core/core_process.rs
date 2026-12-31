@@ -982,7 +982,7 @@ pub struct GlobalPreferences {
     pub allow_lan: Option<bool>,
     pub unified_delay: Option<bool>,
     pub webrtc_leak_protection: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub node_federation: bool,
 }
 
@@ -1119,10 +1119,10 @@ pub fn prepare_runtime_config_with_live_proxies(
     let (mut yaml_val, config_port) = project_runtime_policy(content, secret, prefs, live_proxies)?;
 
     // A diagnostic selector could generate demand without a user selection.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let paired = prefs.is_some_and(|p| p.node_federation)
         && crate::kernel::supervisor::federation::needs_helper(&yaml_val);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let paired = false;
     if !paired {
         crate::speed_test::inject_for_runtime(&mut yaml_val);
@@ -2307,10 +2307,12 @@ fn store_child_in_core_state(
     log_path: Option<&std::path::Path>,
     capture: output::Capture,
     started_at: std::time::Instant,
-    #[cfg(target_os = "linux")] bridge: Option<
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))] bridge: Option<
         crate::kernel::supervisor::federation::PreparedBridge,
     >,
-    #[cfg(target_os = "linux")] route: &mut Option<crate::speed_test::DiagnosticRoute>,
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))] route: &mut Option<
+        crate::speed_test::DiagnosticRoute,
+    >,
 ) -> Result<(), (ManagedChild, String)> {
     let mut lock = match lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED) {
         Ok(guard) => guard,
@@ -2328,7 +2330,7 @@ fn store_child_in_core_state(
     };
     let owner = ProcessOwner::primary(instance);
     Supervisor::publish(&child, owner, Kernel::default(), capture);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let paired = if let Some(plan) = bridge {
         let Some(applied) = route.take().and_then(|candidate| {
             if candidate.listener.is_some() || candidate.group_owned {
@@ -2363,7 +2365,7 @@ fn store_child_in_core_state(
     lock.set_last_proxy_endpoint(proxy_endpoint);
     lock.set_last_log_path(log_path.map(|p| p.to_string_lossy().into_owned()));
     lock.set_started_at(Some(started_at));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     if let Some(applied) = paired {
         lock.set_speed_test_listener(None);
         lock.set_speed_test_group_owned(Some(false));
@@ -3237,7 +3239,7 @@ async fn start_core_locked(
             let prepared_config = final_config;
             let mut speed_test_listener = crate::speed_test::route_from_config(&prepared_config);
 
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             let bridge = if worker_prefs.node_federation {
                 crate::kernel::supervisor::federation::PreparedBridge::for_start(
                     &prepared_config,
@@ -3249,10 +3251,10 @@ async fn start_core_locked(
             } else {
                 None
             };
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             let bridge: Option<()> = None;
             let (startup_config, startup_report) = match &bridge {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                 Some(pair) => (
                     std::borrow::Cow::Owned(
                         String::from_utf8(pair.delivery().to_vec())
@@ -3352,7 +3354,7 @@ async fn start_core_locked(
         projected,
         resolved_secret,
     ) = checked.map_err(|_join| "Kernel check task failed")??;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let _ = bridge;
     let active_config_name = profile
         .as_ref()
@@ -3436,7 +3438,7 @@ async fn start_core_locked(
     installed
         .confirm(&paths.core_dir, &exe_path)
         .map_err(|_io| "Kernel changed during preflight. Retry the start.")?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     if bridge.as_ref().is_some_and(|plan| !plan.current()) {
         return Err(CORE_START_SUPERSEDED.to_owned());
     }
@@ -4239,7 +4241,7 @@ async fn start_core_locked(
     // Note: MSL was set to 1000ms in root shell during TUN start if applicable.
     // Non-TUN mode does not need low MSL, and changing it requires root anyway.
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let mut pending_listener = Some(speed_test_listener);
     if let Err((untracked_child, e)) = store_child_in_core_state(
         &state,
@@ -4252,9 +4254,9 @@ async fn start_core_locked(
         log_path.as_deref(),
         capture,
         started_at,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         bridge,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         &mut pending_listener,
     ) {
         let _ = tokio::task::spawn_blocking(move || terminate_child_process(untracked_child)).await;
@@ -4274,7 +4276,7 @@ async fn start_core_locked(
     // those instead of the previous run's. Release the guard here
     // instead of at the end of the function, so the notify and tray
     // refresh below do not keep Prism writes refused.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let pending_listener = Some(speed_test_listener);
     if let Some(listener) = pending_listener {
         confirm_started_listener(&app, listener).await;
@@ -5999,7 +6001,7 @@ mod tests {
         assert!(!config.contains("mode: rule"));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[test]
     fn only_paired_profiles_omit_the_diagnostic_selector() {
         for (node_federation, kind, injected) in [

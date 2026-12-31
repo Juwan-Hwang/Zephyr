@@ -1,6 +1,6 @@
 //! Prepare on the blocking pool before lifecycle admission. Port reservations,
 //! the verified launch image and the helper lease stay with the delivery.
-use super::super::{linux, network, ManagedChild, Supervisor};
+use super::super::{network, ManagedChild, Supervisor};
 use super::LiveBridge;
 use crate::kernel::state::AppliedConfig;
 use std::{
@@ -142,7 +142,9 @@ impl PreparedBridge {
     ) -> Option<()> {
         if !network::awake_at(self.revision)
             || self.primary.confirm().is_err()
-            || !linux::owns_launch(primary.identity()?, self.primary.run())
+            || !primary
+                .primary_peer(applied.run)
+                .owns_launch(self.primary.run(), true)
         {
             return None;
         }
@@ -216,7 +218,7 @@ impl PreparedBridge {
         )
         .and_then(|build| build.probe_native_if(active))
         .map_err(|_error| "Install or repair the node helper in kernel settings")?;
-        // A global opt-in does not confer native outbound trust on a revision.
+        // The global preference does not confer native outbound trust on a revision.
         Self::prepare(source, primary, helper, NativeTrust::Unconfirmed, active)
             .map(Some)
             .map_err(|_issue| {

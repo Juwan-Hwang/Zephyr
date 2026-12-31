@@ -45,6 +45,10 @@ it('distinguishes a blocked start from an unsupported feature and never infers s
     initKernelStatus();
     appStore.set('kernelInfo', { ...live, disconnectProtection: 'unsupported' });
     expect(document.body.textContent).toBe(translations.en.kernelProtectionUnsupported);
+    appStore.set('kernelInfo', { ...live, disconnectProtection: 'app_requests' });
+    expect(document.body.textContent).toBe(translations.en.kernelProtectionRequests);
+    appStore.set('kernelInfo', { ...live, disconnectProtection: 'disabled' });
+    expect(document.body.textContent).toBe(translations.en.stateOff);
     appStore.set('kernelInfo', { ...live, run: null, disconnectProtection: 'required_unavailable' });
     expect(document.body.textContent).toBe(translations.en.kernelProtectionBlocked);
     setLanguage('zh');

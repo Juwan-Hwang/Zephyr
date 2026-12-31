@@ -1421,14 +1421,14 @@ mod tests {
     #[test]
     fn backup_cannot_change_disconnect_protection_even_with_matching_grants() -> std::io::Result<()>
     {
-        for strict in [false, true] {
+        for strict in [None, Some(false), Some(true)] {
             let folder = tempfile::tempdir()?;
             let local = crate::Settings {
                 protect_during_disconnect: strict,
                 ..Default::default()
             };
             let mut imported = crate::Settings {
-                protect_during_disconnect: !strict,
+                protect_during_disconnect: Some(strict != Some(true)),
                 ..Default::default()
             };
             keep_local_kernel_policy(folder.path(), &mut imported, &local)?;

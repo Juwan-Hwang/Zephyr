@@ -39,7 +39,7 @@ use zephyr_kernel_install::{
 const NATIVE: KernelKind = KernelKind::SingBox;
 
 fn supports_unprivileged_policy(settings: &crate::Settings) -> bool {
-    settings.tun_enabled != Some(true) && !settings.protect_during_disconnect
+    settings.tun_enabled != Some(true) && !settings.requires_system_guard()
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -593,7 +593,9 @@ pub(crate) async fn probe_kernel(
     node: usize,
 ) -> Result<zephyr_kernel::comparison::Report, Issue> {
     require_main(&window)?;
-    native::startup::require_network(&app).map_err(|_guard| Issue::Unconfirmed)?;
+    native::startup::require_outbound(&app)
+        .await
+        .map_err(|_guard| Issue::Unconfirmed)?;
     #[cfg(target_os = "linux")]
     {
         comparison::probe(

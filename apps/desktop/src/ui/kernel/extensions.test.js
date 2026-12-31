@@ -257,6 +257,27 @@ it('shows only the active mapping and clears it on retirement or uncertainty', a
     appStore.set('kernelInfo', null);
 });
 
+it('shows the host default before installation and persists an explicit opt-out', async () => {
+    const { appStore } = await import('../state.js');
+    const root = mount();
+    root.insertAdjacentHTML('afterend', '<div id="kernel-federation" hidden><input type="checkbox"></div>');
+    const toggle = document.querySelector('input');
+    const info = { nodeFederation: true, runtimeUnconfirmed: false, profileOverrideKnown: true };
+    appStore.set('kernelInfo', info);
+    api.list.mockResolvedValue([{ kind: 'sing-box', federationHelper: true, installed: false }]);
+    api.grant.mockImplementationOnce(async () => appStore.set('kernelInfo', { ...info, nodeFederation: false }));
+    const dispose = initKernelExtensions();
+    await vi.waitFor(() => expect(root.textContent).toContain('sing-box'));
+    expect(toggle.parentElement.hidden).toBe(false);
+    expect(toggle.checked).toBe(true);
+    expect(api.grant).not.toHaveBeenCalled();
+    toggle.click();
+    await vi.waitFor(() => expect(toggle.checked).toBe(false));
+    expect(api.grant).toHaveBeenCalledWith(false);
+    dispose();
+    appStore.set('kernelInfo', null);
+});
+
 it('requires a local build to enable and allows revocation after removal', async () => {
     const { appStore } = await import('../state.js');
     const root = mount();

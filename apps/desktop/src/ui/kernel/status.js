@@ -48,6 +48,8 @@ export function initKernelStatus() {
     const render = () => {
         const info = appStore.get('kernelInfo');
         const protection = info?.disconnectProtection === 'required_unavailable' ? t('kernelProtectionBlocked')
+            : info?.disconnectProtection === 'app_requests' ? t('kernelProtectionRequests')
+            : info?.disconnectProtection === 'disabled' ? t('stateOff')
             : info?.disconnectProtection === 'unsupported' ? t('kernelProtectionUnsupported') : t('kernelUnconfirmed');
         const status = { ...kernelStatus(info), protection };
         for (const [field, value] of Object.entries(status)) {

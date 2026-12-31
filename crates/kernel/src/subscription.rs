@@ -43,7 +43,7 @@ impl FetchPlan {
                 flavor: effective.flavor,
             });
         let enabled = match mode {
-            // A global opt-in does not authorize an extra request for a
+            // The global default does not authorize an extra request for a
             // profile whose primary has no federation implementation.
             FetchAs::Auto => federated_primary.is_some() || effective.kind == KernelKind::SingBox,
             FetchAs::ClashOnly => false,
@@ -100,7 +100,7 @@ mod tests {
     use crate::KernelKind::{Mihomo, SingBox, Xray};
 
     #[test]
-    fn plans_use_effective_family_and_opt_in_without_rewriting_first_header(
+    fn plans_use_effective_family_and_federation_without_rewriting_first_header(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mihomo = KernelSelection::MIHOMO;
         let sing_box = mihomo.for_profile(Some(SingBox));

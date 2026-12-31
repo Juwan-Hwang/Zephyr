@@ -6,6 +6,12 @@ mod prepare;
 mod selection;
 pub(crate) use selection::Selection;
 mod sessions;
+#[cfg(target_os = "macos")]
+use super::darwin as sockets;
+#[cfg(target_os = "linux")]
+use super::linux as sockets;
+#[cfg(windows)]
+use super::windows as sockets;
 use super::{ManagedChild, ProcessOwner, ProcessRole};
 pub use demand::{HelperPermit, HelperQueue};
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
@@ -177,7 +183,7 @@ async fn verified_connections(
             sleep(Duration::from_millis(wait_ms)).await;
         }
         let pairs = peers.clone();
-        if tokio::task::spawn_blocking(move || super::linux::owns_peers(process, &pairs))
+        if tokio::task::spawn_blocking(move || sockets::owns_peers(process, &pairs))
             .await
             .ok()?
         {
@@ -213,6 +219,7 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn partial_accept_closes_the_batch_without_sending_any_bytes() -> std::io::Result<()> {
         let first = TcpListener::bind("127.0.0.1:0").await?;
@@ -251,7 +258,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires ZEPHYR_RELEASE_DIR containing the pinned host archive"]
     async fn official_helper_proves_each_mapping_without_dialing(
@@ -332,7 +338,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod supervised {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),

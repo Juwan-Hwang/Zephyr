@@ -83,7 +83,7 @@ impl<'a> ReloadExecutor<'a> {
         cause: ReloadCause,
         config: &CheckedConfig<'_>,
     ) -> Result<Self, String> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         super::supervisor::federation::require_standalone(app)?;
         #[cfg(any(windows, target_os = "macos"))]
         require_ordinary_writer(app, Some((port, secret)))?;

@@ -25,6 +25,33 @@ pub(super) struct Tunnel {
     pub(super) device: Option<super::tun::Device>,
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+impl super::PrimaryPeer {
+    pub(crate) async fn tunnel_current(&self) -> bool {
+        let snapshot = || {
+            let child = self.process.upgrade()?;
+            let process = child.try_lock().ok()?;
+            let tun = process.delivery.tun.as_ref()?;
+            if process.local()
+                || tun.owner.run != self.run
+                || process.registration.as_ref()?.owner != tun.owner
+            {
+                return None;
+            }
+            Some((tun.plan.clone(), tun.device?))
+        };
+        let Some((plan, pinned)) = snapshot() else {
+            return false;
+        };
+        self.current()
+            && tokio::task::spawn_blocking(move || super::tun::observe(&plan))
+                .await
+                .is_ok_and(|device| device == Some(pinned))
+            && snapshot().is_some_and(|(_, device)| device == pinned)
+            && self.current()
+    }
+}
+
 impl Delivery {
     pub(super) const fn frozen(&self) -> bool {
         #[cfg(target_os = "linux")]

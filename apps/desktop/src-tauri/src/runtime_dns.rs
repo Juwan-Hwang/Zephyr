@@ -520,7 +520,7 @@ pub(crate) async fn switch_proxy_node(
     if crate::speed_test::speed_test_ready_generation()? != generation {
         return Err(crate::kernel::commands::STALE_WRITE.to_owned());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let selection = crate::kernel::supervisor::federation::Selection::prepare(
         &app, &window, &run, &group, &name,
     )
@@ -539,7 +539,7 @@ pub(crate) async fn switch_proxy_node(
             }
             validate_selection_group_name(&group)?;
             crate::speed_test::check_user_selection(owner, &group, &name)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             if let Some(guard) = &selection {
                 guard.confirm(controller, &group, &name)?;
             }

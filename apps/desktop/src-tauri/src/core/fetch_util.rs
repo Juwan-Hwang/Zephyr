@@ -642,7 +642,7 @@ pub(crate) async fn verify_proxy_destination(
 /// * `Ok(String)` - The response body as a string
 /// * `Err(String)` - Error message if fetch failed
 pub async fn fetch_url_content(url: &str, host_app: &tauri::AppHandle) -> Result<String, String> {
-    crate::kernel::prepared::native::startup::require_network(host_app)?;
+    crate::kernel::prepared::native::startup::require_outbound(host_app).await?;
     let app = Some(host_app);
     let trimmed_url = url.trim();
     // Basic URL validation (scheme, host format) without DNS resolution

@@ -1018,7 +1018,7 @@ pub(crate) async fn update_config(
     let profile_at_check = recorded_profile.clone();
     let saved = tokio::task::spawn_blocking(move || {
         let _run_config = lock_run_config_within(RUN_CONFIG_WAIT)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         crate::kernel::supervisor::federation::require_standalone(&blocking_app)?;
         #[cfg(any(windows, target_os = "macos"))]
         crate::kernel::reload::require_ordinary_writer(&blocking_app, None)?;

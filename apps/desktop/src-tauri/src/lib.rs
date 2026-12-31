@@ -172,8 +172,14 @@ pub(crate) struct Settings {
     kernel_channel: std::collections::BTreeMap<zephyr_kernel::KernelKind, KernelChannel>,
     #[serde(default)]
     node_federation: Option<bool>,
-    #[serde(default)]
-    protect_during_disconnect: bool,
+    // Missing enables managed TUN request checks. A stored true is a stronger
+    // requirement and must never be satisfied by an application-level check.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "disconnect_policy"
+    )]
+    protect_during_disconnect: Option<bool>,
     #[serde(default)]
     dns_nameservers: Option<Vec<String>>,
     #[serde(default)]
@@ -529,7 +535,25 @@ fn default_copy_env_format() -> String {
     }
 }
 
+// Existing policies were booleans. In particular, null is not a valid opt-out.
+fn disconnect_policy<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(value).map(Some)
+}
+
 impl Settings {
+    fn requires_system_guard(&self) -> bool {
+        self.protect_during_disconnect == Some(true)
+    }
+
+    const fn check_tun_outbound(&self) -> bool {
+        cfg!(any(windows, target_os = "macos")) && self.protect_during_disconnect.is_none()
+    }
+
+    fn federation_enabled(&self) -> bool {
+        cfg!(any(target_os = "linux", windows, target_os = "macos"))
+            && self.node_federation.unwrap_or(true)
+    }
+
     /// Extract global preferences for runtime config injection.
     ///
     /// Hosted device access is granted only by a prepared handoff. Neither
@@ -549,8 +573,8 @@ impl Settings {
             allow_lan: self.allow_lan,
             unified_delay: self.unified_delay,
             webrtc_leak_protection: self.webrtc_leak_protection,
-            #[cfg(target_os = "linux")]
-            node_federation: self.node_federation == Some(true),
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            node_federation: self.federation_enabled(),
         }
     }
 }
@@ -2830,7 +2854,7 @@ async fn switch_global_node(
     run: kernel::commands::ExpectedRun,
 ) -> Result<bool, String> {
     use core_manager::core::subscription::{user_switch_global_node, GLOBAL_SWITCH_UNCONFIRMED};
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let selection =
         kernel::supervisor::federation::Selection::prepare(&app, &window, &run, "GLOBAL", &name)
             .await?;
@@ -2841,7 +2865,7 @@ async fn switch_global_node(
         GLOBAL_SWITCH_UNCONFIRMED,
         move |owner, controller| {
             speed_test::check_user_selection(owner, "GLOBAL", &name)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             if let Some(guard) = &selection {
                 guard.confirm(controller, "GLOBAL", &name)?;
             }
@@ -2890,7 +2914,7 @@ async fn switch_mode(
         "Mode switch outcome is unconfirmed",
         move |owner, controller| {
             use kernel::control::ModeRoute;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             kernel::supervisor::federation::require_standalone(owner)?;
             let selection = match (
                 target.as_str(),
@@ -4014,7 +4038,7 @@ mod tests {
         assert_eq!(fs::read(&path)?, damaged);
 
         let restored = serde_json::to_vec(&Settings {
-            protect_during_disconnect: true,
+            protect_during_disconnect: Some(true),
             ..Default::default()
         })?;
         let admitted = admit_startup(&path, |message| {
@@ -4030,9 +4054,30 @@ mod tests {
             true
         });
         assert!(matches!(admitted, Some((policy, settings))
-            if policy.authoritative && settings.protect_during_disconnect));
+            if policy.authoritative && settings.requires_system_guard()));
         assert_eq!(fs::read(&path)?, restored);
         Ok(())
+    }
+
+    #[test]
+    fn disconnect_protection_distinguishes_missing_from_explicit_policy() {
+        let mut doc = serde_json::to_value(Settings::default()).unwrap();
+        assert!(doc.get("protect_during_disconnect").is_none());
+        for stored in [None, Some(false), Some(true)] {
+            if let Some(value) = stored {
+                doc["protect_during_disconnect"] = value.into();
+            }
+            let policy: Settings = serde_json::from_value(doc.clone()).unwrap();
+            assert_eq!(policy.protect_during_disconnect, stored);
+            assert_eq!(policy.requires_system_guard(), stored == Some(true));
+            assert_eq!(
+                policy.check_tun_outbound(),
+                stored.is_none() && cfg!(any(windows, target_os = "macos"))
+            );
+            assert_eq!(serde_json::to_value(policy).unwrap(), doc);
+        }
+        doc["protect_during_disconnect"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Settings>(doc).is_err());
     }
 
     #[test]
@@ -4041,12 +4086,12 @@ mod tests {
         let path = dir.path().join("settings.json");
         assert!(matches!(startup_settings(&path), Ok(None)));
         let strict = Settings {
-            protect_during_disconnect: true,
+            protect_during_disconnect: Some(true),
             ..Default::default()
         };
         let json = serde_json::to_string(&strict)?;
         fs::write(&path, &json)?;
-        assert!(matches!(startup_settings(&path), Ok(Some(s)) if s.protect_during_disconnect));
+        assert!(matches!(startup_settings(&path), Ok(Some(s)) if s.requires_system_guard()));
         let duplicate = json.replacen('{', r#"{"protect_during_disconnect":false,"#, 1);
         for invalid in [duplicate.as_str(), r#"{"protect_during_disconnect":true,"#] {
             fs::write(&path, invalid)?;
@@ -4072,7 +4117,7 @@ mod tests {
         };
         current.kernel.kind = zephyr_kernel::KernelKind::SingBox;
         current.node_federation = Some(false);
-        current.protect_during_disconnect = true;
+        current.protect_during_disconnect = Some(true);
         next.node_federation = Some(true);
         current.last_config = Some("b.yaml".to_owned());
         next.last_proxy_selection
@@ -4082,7 +4127,7 @@ mod tests {
         keep_backend_owned(&mut next, &current);
         assert_eq!(next.kernel, current.kernel);
         assert_eq!(next.node_federation, current.node_federation);
-        assert!(next.protect_during_disconnect);
+        assert!(next.requires_system_guard());
         assert_eq!(next.last_config.as_deref(), Some("b.yaml"));
         assert_eq!(
             next.subscription_user_agent.as_deref(),

@@ -1387,7 +1387,7 @@ pub async fn speed_test_download(
     run: Option<String>,
     generation: u64,
 ) -> Result<SpeedResult, String> {
-    crate::kernel::prepared::native::startup::require_network(&app)?;
+    crate::kernel::prepared::native::startup::require_outbound(&app).await?;
     validate_run_id(run.as_deref())?;
     // A queued run keeps the generation captured before its first precheck.
     // Taking a fresh value here would revive it after a rejected reload.
@@ -1835,7 +1835,7 @@ pub async fn lookup_exit_ip(
     leaf: String,
     generation: u64,
 ) -> Result<ExitIp, String> {
-    crate::kernel::prepared::native::startup::require_network(&app)?;
+    crate::kernel::prepared::native::startup::require_outbound(&app).await?;
     if port == 0 {
         return Err("no proxy port".to_owned());
     }
@@ -2110,7 +2110,7 @@ pub async fn unlock_check(
     only: Option<Vec<String>>,
     unlock_generation: Option<u64>,
 ) -> Result<Vec<zephyr_unlock::CheckResult>, String> {
-    crate::kernel::prepared::native::startup::require_network(&app)?;
+    crate::kernel::prepared::native::startup::require_outbound(&app).await?;
     if port == 0 {
         return Err("no proxy port".to_owned());
     }

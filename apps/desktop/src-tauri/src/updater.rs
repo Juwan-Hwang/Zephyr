@@ -608,7 +608,7 @@ async fn build_update_clients<F>(app: &tauri::AppHandle, base: F) -> Result<Upda
 where
     F: Fn() -> reqwest::ClientBuilder,
 {
-    crate::kernel::prepared::native::startup::require_network(app)?;
+    crate::kernel::prepared::native::startup::require_outbound(app).await?;
     let direct = base().build().map_err(|e| e.to_string())?;
     let via_core = match managed_proxy_endpoint(app).await {
         Some(endpoint) => {

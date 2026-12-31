@@ -242,7 +242,7 @@ pub(crate) async fn apply_runtime_tun(
     use crate::kernel::commands;
     commands::write_bundled(app, window, run, TUN_UNKNOWN, move |host, writer| {
         require_inline_tun()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         crate::kernel::supervisor::federation::require_standalone(host)?;
         let state = host.state::<super::CoreState>();
         let result = send_tun_patch(&state, writer, enable, || {
