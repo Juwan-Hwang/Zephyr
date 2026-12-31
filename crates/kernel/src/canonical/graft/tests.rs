@@ -25,6 +25,34 @@ fn pass_rule_is_a_builtin_for_both_groups_and_rules() -> Test {
     assert!(graft.text.contains("[DIRECT, PASS-RULE]"));
     assert!(graft.text.ends_with("rules: ['MATCH,PASS-RULE'] # tail"));
     assert!(!graft.text.contains("name: PASS-RULE"));
+    let opts = submorph::ConvertOptions::default();
+    let mihomo = submorph::convert(&graft.text, "mihomo", &opts)?;
+    let rendered: Value = serde_yaml::from_str(&mihomo.output)?;
+    let members = field(&rendered, "proxy-groups", 0, "proxies")?;
+    let rules = rendered.get("rules").ok_or("missing rules")?;
+    assert_eq!(members.get(1).and_then(Value::as_str), Some("PASS-RULE"));
+    assert_eq!(
+        rules.get(0).and_then(Value::as_str),
+        Some("MATCH,PASS-RULE")
+    );
+    for target in ["sing-box", "xray", "shadowrocket"] {
+        let converted = submorph::convert(&graft.text, target, &opts)?;
+        assert!(!converted.output.contains("PASS-RULE"), "{target}");
+        let diagnostics = &converted.diagnostics.items;
+        for category in ["group ", "rule "] {
+            assert!(
+                diagnostics.iter().any(|d| d.location.starts_with(category)
+                    && d.message.contains("PASS-RULE exists only in mihomo")),
+                "{target}: {category}"
+            );
+        }
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.message.contains("does not exist")),
+            "{target}"
+        );
+    }
     let json = serde_json::to_string(&serde_yaml::from_str::<Value>(&primary)?)?;
     Base::parse(json.replace("PASS-RULE", r"PASS-\u0052ULE"))?;
     assert!(Base::parse(primary.replace("MATCH,PASS-RULE", "MATCH,missing")).is_err());

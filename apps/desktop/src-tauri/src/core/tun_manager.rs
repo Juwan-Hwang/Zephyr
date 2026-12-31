@@ -1450,6 +1450,28 @@ mod tests {
     }
 
     #[test]
+    fn saving_runtime_tun_requires_a_valid_existing_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("run_config.yaml");
+        assert!(save_runtime_tun(directory.path(), true).is_err());
+        assert!(!path.exists());
+
+        let invalid = "tun: []\n";
+        std::fs::write(&path, invalid).unwrap();
+        assert!(save_runtime_tun(directory.path(), true).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+
+        std::fs::write(&path, "tun: {enable: false}\nmode: rule\n").unwrap();
+        for enable in [true, false] {
+            save_runtime_tun(directory.path(), enable).unwrap();
+            let saved: YamlValue =
+                serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved["tun"]["enable"], enable);
+            assert_eq!(saved["mode"], "rule");
+        }
+    }
+
+    #[test]
     fn recording_tun_changes_no_other_tun_fields() {
         let source = "tun: {enable: false, dns-hijack: ['any:53']}\nrules: ['MATCH,DIRECT']\n";
         let updated = record_tun_in_yaml(source, true).unwrap();
@@ -2414,6 +2436,14 @@ pub async fn set_tun_enabled(app: tauri::AppHandle, enable: bool) -> Result<(), 
         .map_err(|error| format!("TUN config task failed: {error}"))?
 }
 
+// Called on write_bundled's blocking worker under the run-config cleanup lock.
+fn save_runtime_tun(core_dir: &std::path::Path, enable: bool) -> Result<(), String> {
+    let path = core_dir.join("run_config.yaml");
+    let source = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let updated = record_tun_in_yaml(&source, enable)?;
+    super::secure_io::write_file_secure_atomic(&path, &updated)
+}
+
 /// Live changes require the same confirmed delivery as the original PATCH.
 /// Only a stopped startup retry can restore a preference without a run.
 #[tauri::command]
@@ -2456,14 +2486,11 @@ pub(crate) async fn record_tun_enabled(
             if actual != enable {
                 return Err(UNKNOWN.to_owned());
             }
-            let runtime_saved = resolve_app_paths(host).and_then(|paths| {
-                let path = paths.core_dir.join("run_config.yaml");
-                let source = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
-                let updated = record_tun_in_yaml(&source, enable)?;
-                super::secure_io::write_file_secure_atomic(&path, &updated)?;
+            let runtime_saved =
+                resolve_app_paths(host).and_then(|paths| save_runtime_tun(&paths.core_dir, enable));
+            if runtime_saved.is_ok() {
                 crate::prism::host::invalidate_rule_insert_cache();
-                Ok(())
-            });
+            }
             let saved = if enable {
                 record_tun_started(host)
             } else {
