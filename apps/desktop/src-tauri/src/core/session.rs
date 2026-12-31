@@ -296,7 +296,7 @@ impl ForegroundRun for crate::kernel::supervisor::bundled::Restored {
     }
 
     fn into_state(self, (): ()) -> CoreData {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             super::tun_manager::clear_live_tun_override();
             super::tun_manager::set_tun_mode(self.binding.elevated);
@@ -726,7 +726,7 @@ impl<R: ForegroundRun> SessionHost<R::Binding, R> for SessionOwner<'_, R> {
                 return Err(changed());
             }
             let revision = self.revision.checked_add(1).ok_or_else(changed)?;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 let stop = super::core_process::BundledStop::capture(&state).ok_or_else(changed)?;
                 drop(state);
@@ -735,7 +735,7 @@ impl<R: ForegroundRun> SessionHost<R::Binding, R> for SessionOwner<'_, R> {
                 state = self.slot.lock().map_err(|_poison| changed())?;
                 stopped.finish(&mut state).map_err(|_| changed())?;
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             let child = state.take_process().ok_or_else(changed)?;
             let retired = std::mem::replace(
                 &mut *state,
@@ -747,7 +747,7 @@ impl<R: ForegroundRun> SessionHost<R::Binding, R> for SessionOwner<'_, R> {
             drop(state);
             drop(retired);
             self.revision = revision;
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 self.uncertain = true;
                 child.terminate()?;

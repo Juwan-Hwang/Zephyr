@@ -8,7 +8,7 @@ use crate::kernel::prepared::native::startup;
 use crate::kernel::start_intent::STARTS;
 use crate::kernel::state::ProfileSource;
 pub use crate::kernel::supervisor::ensure_executable;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use crate::kernel::supervisor::ChildStop;
 use crate::kernel::supervisor::{output, ManagedChild, ProcessOwner, Supervisor};
 
@@ -2370,7 +2370,7 @@ fn store_child_in_core_state(
         lock.applied = Some(applied);
     }
     lock.set_process(Some(child));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     super::tun_manager::set_tun_mode(false);
     drop(lock);
     Ok(())
@@ -2642,7 +2642,7 @@ async fn is_prism_confirmed_and_rule_files_unchanged(
 
 /// Ordinary starts and the binary updater cannot transfer a service device.
 /// Check the handle even when the controller has not reported its facts yet.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn replacement_allowed(core: &mut CoreData) -> Result<(), String> {
     if core.extension_session().is_some() {
         return Err("Extension kernel requires a prepared handoff".to_owned());
@@ -2661,7 +2661,7 @@ fn replacement_allowed(core: &mut CoreData) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn require_local_replacement(app: &AppHandle, state: &CoreState) -> Result<(), String> {
     startup::require_ordinary(app)?;
     zephyr_kernel_install::check_native_privileges().map_err(|_| {
@@ -3150,7 +3150,7 @@ async fn start_core_locked(
             ..CoreStartResult::published(&state)
         });
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     require_local_replacement(&app, &state)?;
     // The ordinary restart stops its own child below, once the replacement
     // executable and profile have been resolved. A privileged start keeps the
@@ -3261,7 +3261,7 @@ async fn start_core_locked(
                 std::borrow::Cow::Borrowed(_) => prepared_config,
                 std::borrow::Cow::Owned(derived) => derived,
             };
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             crate::kernel::reload::require_closed_device(
                 &serde_yaml::from_str(&config_to_write)
                     .map_err(|_parse| "Cannot verify startup device settings")?,
@@ -3537,7 +3537,7 @@ async fn start_core_locked(
         let app_clone = app.clone();
         tokio::task::spawn_blocking(move || {
             let state = app_clone.state::<CoreState>();
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             require_local_replacement(&app_clone, &state)?;
             stop_core_inner(&app_clone, &state)
         })
@@ -4660,7 +4660,7 @@ pub(crate) fn clear_stopped_core_state(lock: &mut CoreData) {
     if lock.extension_session().is_some() {
         return;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         super::tun_manager::set_tun_mode(false);
         super::tun_manager::clear_live_tun_override();
@@ -4674,16 +4674,16 @@ pub(crate) fn clear_stopped_core_state(lock: &mut CoreData) {
     lock.set_confirmed_runtime_config(None);
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(super) struct BundledStop {
     revision: u64,
     child: Option<ChildStop>,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(super) struct StoppedBundled(BundledStop);
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl BundledStop {
     pub(super) fn capture(core: &CoreData) -> Option<Self> {
         core.extension_session().is_none().then(|| Self {
@@ -4707,7 +4707,7 @@ impl BundledStop {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl StoppedBundled {
     pub(super) fn finish(self, core: &mut CoreData) -> Result<(), String> {
         if core.extension_session().is_some() {
@@ -4753,11 +4753,11 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
     } else {
         Ok(())
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let stop;
     let (extension, delivery) = {
         let lock = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             stop = BundledStop::capture(&lock);
         }
@@ -4795,10 +4795,14 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
         std::thread::spawn(move || crate::tray::refresh_tray_icon(&handle));
         return Ok(());
     }
+    // Only a legacy launch without a tracked child can use the old receipt.
+    // A supervised root process is retired through its own authenticated pipe.
+    #[cfg(target_os = "macos")]
+    let legacy = stop.as_ref().is_some_and(|request| request.child.is_none());
     #[cfg(target_os = "macos")]
     let root_kill_err = {
         let mut err = None;
-        if super::tun_manager::is_tun_mode() {
+        if legacy && super::tun_manager::is_tun_mode() {
             // Scope the privileged cleanup to this app's managed core: an
             // unrelated root mihomo service must never be terminated, and it
             // must not keep the app's own cleanup state alive either.
@@ -4825,15 +4829,15 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
     };
 
     #[cfg(target_os = "macos")]
-    let still_running_root = super::tun_manager::is_tun_mode() && {
+    let still_running_root = legacy && super::tun_manager::is_tun_mode() && {
         let managed_exe = managed_core_exe_path(app);
         super::tun_manager::has_managed_root_mihomo(managed_exe.as_deref())
     };
     #[cfg(not(target_os = "macos"))]
     let still_running_root = false;
 
-    #[cfg(windows)]
-    {
+    #[cfg(any(windows, target_os = "macos"))]
+    if !still_running_root {
         let stopped = stop
             .ok_or(CORE_START_SUPERSEDED)?
             .execute()
@@ -4846,7 +4850,7 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
         drop(core);
         cleanup_run_config(app, state, delivery);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let child = {
         let mut lock = state
             .0
@@ -4863,14 +4867,14 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
         child
     };
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     if let Some(child_process) = child {
         terminate_child_process(child_process)?;
     }
 
     if !still_running_root {
         // The core a live TUN override could describe is gone.
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             super::tun_manager::clear_live_tun_override();
             let _cleanup = RUN_CONFIG_CLEANUP_LOCK

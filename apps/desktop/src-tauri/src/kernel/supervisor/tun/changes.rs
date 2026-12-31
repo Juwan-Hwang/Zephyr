@@ -97,12 +97,12 @@ impl Events {
     fn darwin(
         &self,
         keys: impl IntoIterator<Item = impl AsRef<str>>,
-        index: impl FnOnce(&str) -> Option<u32>,
+        lookup: impl FnOnce(&str) -> Option<u32>,
         replay: impl FnOnce() + Send + 'static,
     ) -> bool {
         // configd can coalesce unrelated changes. Only a batch entirely
         // about one utun is a candidate; global and service keys never are.
-        let mut unit = None;
+        let mut candidate = None;
         for key in keys {
             let Some((suffix, "IPv4" | "IPv6" | "Link")) = key
                 .as_ref()
@@ -114,14 +114,14 @@ impl Events {
             let Ok(n) = suffix.parse::<u32>() else {
                 return false;
             };
-            if suffix != n.to_string() || unit.replace(n).is_some_and(|prev| prev != n) {
+            if suffix != n.to_string() || candidate.replace(n).is_some_and(|prev| prev != n) {
                 return false;
             }
         }
-        let Some(unit) = unit else { return false };
+        let Some(unit) = candidate else { return false };
         let name = format!("utun{unit}");
         let token = u64::from(unit) + 1;
-        let Some(index) = index(&name) else {
+        let Some(index) = lookup(&name) else {
             return false;
         };
         let Ok(mut slot) = self.0.try_lock() else {

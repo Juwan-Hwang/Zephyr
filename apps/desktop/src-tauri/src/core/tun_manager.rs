@@ -79,7 +79,7 @@ const TUN_REFUSED: &str = "Core rejected TUN mode change";
 // Windows owns both directions through a checked host handoff. Neither a
 // matching RunRef nor a stopped retry authorizes an independent device write.
 fn require_inline_tun() -> Result<(), String> {
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         return Err(TUN_RETIRED.to_owned());
     }
     Ok(())
@@ -1959,6 +1959,7 @@ pub async fn kill_all_mihomo_as_root_cmd(app: tauri::AppHandle) -> Result<(), St
 #[tauri::command]
 #[cfg(target_os = "macos")]
 pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<bool, String> {
+    require_inline_tun()?;
     // Keep replacement starts excluded until the verified teardown and its
     // TUN-off preference commit both finish.
     let _start_guard =
@@ -2491,8 +2492,8 @@ fn record_tun_reconciled(
 
 /// Initialize TUN mode flag from config file (call at app startup)
 pub fn init_tun_mode_from_config(app: &AppHandle) -> Result<(), String> {
-    // Only publication of a verified Windows service can set this flag.
-    if cfg!(windows) {
+    // Only publication of a verified host can set this flag.
+    if cfg!(any(windows, target_os = "macos")) {
         return Ok(());
     }
     let paths = resolve_app_paths(app)?;
@@ -2530,6 +2531,7 @@ pub(crate) async fn restart_core_as_root_cmd(
         commands, prepared::native::startup, start_intent::STARTS, supervisor::network,
     };
     const STALE: &str = "TUN_RECORD_RETIRED: the running delivery changed";
+    require_inline_tun()?;
     let url = window.url().map_err(|_error| STALE)?;
     if !commands::main_document(window.label(), &url) {
         return Err(STALE.to_owned());

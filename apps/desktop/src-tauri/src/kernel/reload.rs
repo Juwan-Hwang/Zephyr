@@ -4,7 +4,7 @@ use super::supervisor::pool::PendingPool;
 use super::{control::ClashApi, preflight::CheckedConfig};
 use zephyr_kernel::{ClashRequest, Kernel, Platform, ReloadCause, ReloadPlan};
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn ordinary_slot(core: &crate::core_manager::CoreData, endpoint: Option<(u16, &str)>) -> bool {
     if core.extension_session().is_some()
         || core.runtime_reload_unconfirmed()
@@ -32,7 +32,7 @@ fn ordinary_slot(core: &crate::core_manager::CoreData, endpoint: Option<(u16, &s
 /// Check the parsed candidate, not the preferences that preceded a script.
 /// An ambiguous scalar must not be interpreted as disabled by the host and
 /// then as enabled by the kernel's YAML decoder.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn require_closed_device(yaml: &serde_yaml::Value) -> Result<(), String> {
     use crate::config_manager::merged_entry;
     if let Some(tun) = merged_entry(yaml, "tun", 0) {
@@ -48,7 +48,7 @@ pub(crate) fn require_closed_device(yaml: &serde_yaml::Value) -> Result<(), Stri
 /// Called under runtime writer or lifecycle ownership. Synchronous Prism
 /// must not wait for a lifecycle lock here. A trial owns both files until
 /// publication, even when its new foreground process is already local.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn require_ordinary_writer(
     app: &tauri::AppHandle,
     endpoint: Option<(u16, &str)>,
@@ -85,7 +85,7 @@ impl<'a> ReloadExecutor<'a> {
     ) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         super::supervisor::federation::require_standalone(app)?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         require_ordinary_writer(app, Some((port, secret)))?;
         let mut executor = Self::request(port, secret, cause, config)?;
         executor.pool = PendingPool::prepare(

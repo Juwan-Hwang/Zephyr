@@ -273,7 +273,7 @@ fn send_hot_reload(
         .build()
         .map_err(|e| ReloadError::not_applied(format!("HTTP client error: {e}")))?;
     let config = std::fs::read_to_string(run_config_path).ok();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let mut listener = {
         let text = config
             .as_deref()
@@ -284,7 +284,7 @@ fn send_hot_reload(
         crate::kernel::reload::require_closed_device(&yaml).map_err(ReloadError::not_applied)?;
         crate::speed_test::route_with_base(&yaml, Some(text))
     };
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let mut listener = config
         .as_deref()
         .map(crate::speed_test::route_from_config)
@@ -831,7 +831,7 @@ pub(crate) struct PreparedConfigRollback {
 
 impl PreparedConfigRollback {
     pub(super) fn new(app: &AppHandle) -> Result<Self, String> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         crate::kernel::reload::require_ordinary_writer(app, None)?;
         let runtime_epoch = RuntimeWriteEpoch::enter();
         let path = ensure_app_storage(app)?.core_dir.join("run_config.yaml");
@@ -1148,7 +1148,7 @@ fn write_running_config(
     config: &serde_json::Value,
     before: &serde_json::Value,
 ) -> Result<(), String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::kernel::reload::require_ordinary_writer(&state.app, None)?;
     let _runtime_epoch = RuntimeWriteEpoch::enter();
     // A script may add an unauthenticated control surface (such as
@@ -1195,7 +1195,7 @@ fn write_running_config(
     }
     let mut yaml_val = serde_yaml::to_value(&stripped)
         .map_err(|e| format!("Failed to serialize config to YAML: {e}"))?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::kernel::reload::require_closed_device(&yaml_val)?;
     // A script that rewrote `proxy-groups` or `listeners` may have dropped
     // the speed-test group or listener: put back the missing one while a

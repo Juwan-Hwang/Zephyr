@@ -535,9 +535,9 @@ impl Settings {
     /// Windows device access is granted only by a prepared handoff. Neither
     /// a profile nor a saved preference can authorize an ordinary launch.
     pub fn to_global_prefs(&self) -> crate::core_manager::core::core_process::GlobalPreferences {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(windows, target_os = "macos"))]
         let tun_enabled = Some(false);
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let tun_enabled = self.tun_enabled;
         crate::core_manager::core::core_process::GlobalPreferences {
             mode: self.mode.clone(),
@@ -1977,7 +1977,7 @@ fn patch_settings_blocking(
         "dns_nameservers",
         "dns_fallbacks",
         "webrtc_leak_protection",
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         "tun_enabled",
     ]
     .iter()
@@ -1989,7 +1989,7 @@ fn patch_settings_blocking(
     } else {
         None
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if patch.get("tun_enabled").is_some() {
         kernel::reload::require_ordinary_writer(app, None)?;
     }
