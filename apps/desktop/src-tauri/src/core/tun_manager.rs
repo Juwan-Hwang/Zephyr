@@ -1399,7 +1399,14 @@ mod tests {
                 );
                 assert_eq!(Capture::read(&core).is_some(), !enable);
                 drop(core);
-                assert_eq!(interfaces(), 1 + usize::from(enable));
+                // The controller can acknowledge shutdown before Linux
+                // unregisters the interface. Never send a second PATCH.
+                let expected = 1 + usize::from(enable);
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while interfaces() != expected && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(interfaces(), expected);
                 assert!(current());
             }
         })
