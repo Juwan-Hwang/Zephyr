@@ -4050,6 +4050,10 @@ html:not(.kb-nav) .search-field:focus-within {
 .upd-badge[data-tone="accent"] { color: var(--accent-ink); background: color-mix(in srgb, var(--color-accent) 14%, transparent); }
 .upd-badge[data-tone="success"] { color: var(--zephyr-color-success); background: color-mix(in srgb, var(--zephyr-color-success) 14%, transparent); }
 .upd-badge[data-tone="danger"] { color: var(--zephyr-color-danger); background: color-mix(in srgb, var(--zephyr-color-danger) 14%, transparent); }
+.upd-badge[data-tone="warning"] { color: var(--zephyr-color-warning); background: color-mix(in srgb, var(--zephyr-color-warning) 16%, transparent); }
+/* Official notices (ui/notices.js) reuse this card; a critical one gets a faint red edge. */
+html:not(.dark) .upd-badge[data-tone="warning"] { color: color-mix(in srgb, var(--zephyr-color-warning) 62%, #000); }
+#notice-dialog[data-severity="critical"] .upd-card { border-color: color-mix(in srgb, var(--zephyr-color-danger) 45%, transparent); }
 .upd-title { font-size: 14px; font-weight: 600; line-height: 20px; color: var(--text-primary); }
 .upd-sub { margin-top: 2px; font-size: 12px; line-height: 18px; color: var(--text-muted); }
 .upd-rows { border: 1px solid var(--zephyr-border-subtle); border-radius: var(--radius-md); background: var(--zephyr-bg-muted); }

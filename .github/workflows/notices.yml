@@ -1,0 +1,194 @@
+name: Notices
+
+# Publishes the official notices the app reads (src-tauri/src/notices.rs).
+# The editable source is source.json in the maintainer's gist; this run checks
+# it, stamps issued_at, signs it with the release key, and writes notices.json
+# and notices.json.minisig back to the same gist. Run it by hand after editing
+# source.json. The steps are described in the gist's README.md.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: notices
+  cancel-in-progress: false
+
+env:
+  GIST_ID: 0e1c5d1a3af4d2f9c60bc2c9943e34c5
+
+jobs:
+  publish:
+    # The gist and the keys belong to the upstream repository.
+    if: github.repository == 'Juwan-Hwang/Zephyr'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check secrets
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          GIST_SECRET: ${{ secrets.GIST_SECRET }}
+        run: |
+          if [ -z "$MINISIGN_PRIVATE_KEY" ] || [ -z "$GIST_SECRET" ]; then
+            echo "::error::MINISIGN_PRIVATE_KEY and GIST_SECRET are both required to publish notices"
+            exit 1
+          fi
+
+      - name: Install minisign
+        run: |
+          curl -sL --proto =https https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz -o minisign.tar.gz
+          echo "9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73  minisign.tar.gz" | sha256sum -c -
+          tar xzf minisign.tar.gz
+          sudo mv minisign-linux/x86_64/minisign /usr/local/bin/
+          rm -rf minisign.tar.gz minisign-linux
+
+      - name: Read source.json from the gist
+        env:
+          GIST_SECRET: ${{ secrets.GIST_SECRET }}
+        run: |
+          curl -fsSL --proto =https \
+            -H "Authorization: Bearer $GIST_SECRET" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/gists/$GIST_ID" -o gist.json
+          if [ "$(jq -r '.files["source.json"].truncated' gist.json)" != "false" ]; then
+            echo "::error::source.json is missing from the gist or too large"
+            exit 1
+          fi
+          jq -j '.files["source.json"].content' gist.json > source.json
+          rm gist.json
+
+      - name: Validate and stamp issued_at
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+
+          const errors = [];
+          const fail = (msg) => errors.push(msg);
+          let src;
+          try {
+            src = JSON.parse(readFileSync('source.json', 'utf8'));
+          } catch (e) {
+            console.error(`::error::source.json is not valid JSON: ${e.message}`);
+            process.exit(1);
+          }
+
+          const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+          const SEVERITIES = ['info', 'warning', 'critical'];
+          const PLATFORMS = ['windows', 'macos', 'linux'];
+          const INSTALLS = ['installer', 'portable', 'flatpak'];
+          const BUILDS = ['official', 'unofficial', 'any'];
+          const KEYS = ['id', 'severity', 'title', 'body', 'versions', 'platforms', 'install', 'build', 'starts_at', 'expires_at', 'link'];
+          const COMPARATOR = /^(\*|(>=|<=|>|<|=)?v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?)$/;
+          const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+
+          const textMap = (where, v, required) => {
+            if (v === undefined && !required) return;
+            if (!isObj(v) || !Object.keys(v).length) return fail(`${where}: expected an object of language → text, e.g. {"zh": "…", "en": "…"}`);
+            for (const [lang, text] of Object.entries(v)) {
+              if (!/^[a-z]{2}(-[A-Za-z]{2,4})?$/.test(lang)) fail(`${where}: "${lang}" is not a language code`);
+              if (typeof text !== 'string' || !text.trim()) fail(`${where}.${lang}: expected non-empty text`);
+            }
+            if (!('en' in v)) console.log(`::warning::${where} has no "en" text; other languages fall back to the first one given`);
+          };
+          const list = (where, v, allowed) => {
+            if (v === undefined) return;
+            if (!Array.isArray(v) || !v.length) return fail(`${where}: expected a non-empty list from ${allowed.join(', ')}`);
+            for (const x of v) if (!allowed.includes(x)) fail(`${where}: "${x}" is not one of ${allowed.join(', ')}`);
+          };
+          const time = (where, v) => {
+            if (v === undefined) return undefined;
+            // Date.parse rolls an impossible day over (02-30 → 03-02), so the
+            // calendar date must read back unchanged.
+            const ymd = typeof v === 'string' ? v.slice(0, 10).split('-').map(Number) : [];
+            const day = new Date(Date.UTC(ymd[0], ymd[1] - 1, ymd[2]));
+            const realDate = ymd.length === 3 && day.getUTCFullYear() === ymd[0] && day.getUTCMonth() === ymd[1] - 1 && day.getUTCDate() === ymd[2];
+            if (typeof v !== 'string' || !ISO.test(v) || !realDate || Number.isNaN(Date.parse(v))) {
+              fail(`${where}: expected an ISO 8601 time with a zone, e.g. 2027-01-01T00:00:00Z`);
+              return undefined;
+            }
+            return Date.parse(v);
+          };
+
+          if (!isObj(src)) fail('source.json: expected an object');
+          else {
+            if (src.schema !== 1) fail('schema: expected 1');
+            for (const k of Object.keys(src)) if (!['schema', 'issued_at', 'notices'].includes(k)) fail(`unknown top-level key "${k}"`);
+            if (!Array.isArray(src.notices)) fail('notices: expected a list');
+          }
+          const notices = Array.isArray(src?.notices) ? src.notices : [];
+          if (notices.length > 50) fail('notices: at most 50 entries');
+          const ids = new Set();
+          notices.forEach((n, i) => {
+            const where = `notices[${i}]`;
+            if (!isObj(n)) return fail(`${where}: expected an object`);
+            for (const k of Object.keys(n)) if (!KEYS.includes(k)) fail(`${where}: unknown key "${k}"`);
+            if (typeof n.id !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(n.id)) fail(`${where}.id: expected 1-64 letters, digits, ".", "_" or "-"`);
+            else if (ids.has(n.id)) fail(`${where}.id: "${n.id}" is used twice`);
+            else ids.add(n.id);
+            if (!SEVERITIES.includes(n.severity)) fail(`${where}.severity: expected ${SEVERITIES.join(' | ')}`);
+            textMap(`${where}.title`, n.title, true);
+            textMap(`${where}.body`, n.body, false);
+            if (n.versions !== undefined) {
+              const ok = typeof n.versions === 'string' && n.versions.trim() !== ''
+                && n.versions.split('||').every((alt) => {
+                  const parts = alt.trim().split(/\s+/).filter(Boolean);
+                  return parts.length > 0 && parts.every((p) => COMPARATOR.test(p));
+                });
+              if (!ok) fail(`${where}.versions: expected a range like ">=1.2.0 <2.6.5" or "*"`);
+            }
+            list(`${where}.platforms`, n.platforms, PLATFORMS);
+            list(`${where}.install`, n.install, INSTALLS);
+            if (n.build !== undefined && !BUILDS.includes(n.build)) fail(`${where}.build: expected ${BUILDS.join(' | ')}`);
+            const start = time(`${where}.starts_at`, n.starts_at);
+            const end = time(`${where}.expires_at`, n.expires_at);
+            if (start !== undefined && end !== undefined && start >= end) fail(`${where}: starts_at must be before expires_at`);
+            if (n.link !== undefined) {
+              let ok = typeof n.link === 'string' && n.link.startsWith('https://github.com/Juwan-Hwang/');
+              // Checked after parsing too: "/Juwan-Hwang/../x" resolves to another account.
+              try { const u = new URL(n.link); ok = ok && u.host === 'github.com' && u.pathname.startsWith('/Juwan-Hwang/'); } catch { ok = false; }
+              if (!ok) fail(`${where}.link: must start with https://github.com/Juwan-Hwang/`);
+            }
+          });
+
+          if (errors.length) {
+            for (const e of errors) console.error(`::error::${e}`);
+            process.exit(1);
+          }
+          const out = JSON.stringify({ schema: 1, issued_at: new Date().toISOString(), notices }, null, 2) + '\n';
+          if (Buffer.byteLength(out) > 256 * 1024) {
+            console.error('::error::notices.json would exceed 256 KB, the most the app reads');
+            process.exit(1);
+          }
+          writeFileSync('notices.json', out);
+          console.log(`notices.json: ${notices.length} notice(s)`);
+          NODE
+
+      - name: Sign notices.json
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+        run: |
+          KEY_FILE=$(mktemp)
+          printf '%s' "$MINISIGN_PRIVATE_KEY" > "$KEY_FILE"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          minisign -S -s "$KEY_FILE" -m notices.json -x notices.json.minisig
+
+      - name: Publish to the gist
+        env:
+          GIST_SECRET: ${{ secrets.GIST_SECRET }}
+        run: |
+          jq -n --rawfile doc notices.json --rawfile sig notices.json.minisig \
+            '{files: {"notices.json": {content: $doc}, "notices.json.minisig": {content: $sig}}}' > patch.json
+          curl -fsSL --proto =https -X PATCH \
+            -H "Authorization: Bearer $GIST_SECRET" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/gists/$GIST_ID" \
+            --data-binary @patch.json -o published.json
+          # The app verifies the exact bytes it downloads: check the gist kept them.
+          jq -j '.files["notices.json"].content' published.json > published-notices.json
+          jq -j '.files["notices.json.minisig"].content' published.json > published-notices.json.minisig
+          cmp notices.json published-notices.json
+          cmp notices.json.minisig published-notices.json.minisig
+          minisign -V -P RWRkVQqGWolsGBbhZRpFQ3sPG/i4A2dGlf2E0NXJvZAviVd/I+sUzw1Z \
+            -m published-notices.json -x published-notices.json.minisig
+          echo "Published $(jq -r '.notices | length' notices.json) notice(s), issued_at $(jq -r .issued_at notices.json)"
