@@ -16,13 +16,25 @@ pub(super) fn desktop(app: &AppHandle) -> Result<(), Issue> {
     if tun_manager::is_tun_toggling() || !crate::sys_proxy::ownership_absent(app) {
         return Err(Issue::Unconfirmed);
     }
-    // Windows authorizes the current device in Foreground::read, not from
+    // Hosted platforms authorize the current device in Foreground::read, not from
     // the UI flag. Rollback can run after the previous handle has exited.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     if tun_manager::is_tun_mode() {
         return Err(Issue::Unconfirmed);
     }
     zephyr_kernel_install::check_native_privileges().map_err(|_error| Issue::Privilege)
+}
+
+/// Only explicit, consented requests call this on a worker. The caller must
+/// recheck its plan after the OS dialog, before any lifecycle mutation.
+#[cfg(target_os = "macos")]
+pub(super) fn authorize_host() -> Result<(), Issue> {
+    use zephyr_service::{client_error::ClientError, darwin::peer::Desktop};
+    let caller = Desktop::caller().map_err(|_identity| Issue::Privilege)?;
+    caller.authorize().map(drop).map_err(|err| match err {
+        ClientError::AccessDenied => Issue::Cancelled,
+        _ => Issue::Privilege,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -118,7 +130,7 @@ impl Foreground {
 
 fn foreground(app: &AppHandle, elevated: bool) -> Result<Foreground, Issue> {
     desktop(app)?;
-    if elevated && !cfg!(windows) {
+    if elevated && !cfg!(any(windows, target_os = "macos")) {
         return Err(Issue::Privilege);
     }
     let state = app.state::<super::CoreState>();

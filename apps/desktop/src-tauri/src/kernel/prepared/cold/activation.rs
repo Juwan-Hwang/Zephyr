@@ -211,7 +211,7 @@ mod tests {
     use super::*;
     use zephyr_kernel::{BuildIdentity, KernelSelection, KernelVersion, Platform};
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn managed_tun_activation_binds_both_hosts_before_and_after_reversal() {
         use KernelKind::{Mihomo, SingBox};

@@ -253,7 +253,7 @@ impl Saved {
         // checked against a trusted build before executing even the probe.
         let context = if let Ok(clash) = serde_json::from_slice::<ClashContext>(image.context()) {
             if clash.binding.build.kind != zephyr_kernel::KernelKind::SingBox
-                || clash.binding.elevated && !cfg!(windows)
+                || clash.binding.elevated && !cfg!(any(windows, target_os = "macos"))
             {
                 return Err(invalid());
             }

@@ -121,7 +121,7 @@ fn pinned(settings: &Settings, kind: KernelKind) -> bool {
 
 // A profile's own tun.enable or an installed service is never a grant.
 fn device_policy(settings: &Settings) -> bool {
-    cfg!(windows)
+    cfg!(any(windows, target_os = "macos"))
         && settings.tun_enabled == Some(true)
         && !settings.protect_during_disconnect
         && settings.allow_lan != Some(true)
@@ -905,12 +905,13 @@ mod tests {
         assert_ne!(fingerprint(&settings, profile, None), Some(recovery));
         assert_eq!(switch_revision(&settings, profile, managed), None);
         settings.tun_enabled = Some(true);
-        let suppressed = cfg!(windows) && settings.to_global_prefs().tun_enabled == Some(false);
+        let suppressed = cfg!(any(windows, target_os = "macos"))
+            && settings.to_global_prefs().tun_enabled == Some(false);
         let device = switch_revision(&settings, profile, bundled);
         assert_eq!(device.is_some(), suppressed);
         assert_ne!(device, Some(switch));
         let hosted = fingerprint(&settings, profile, managed);
-        assert_eq!(hosted.is_some(), cfg!(windows));
+        assert_eq!(hosted.is_some(), cfg!(any(windows, target_os = "macos")));
         assert_ne!(hosted, Some(recovery));
         assert_eq!(
             switch_to(&settings, profile, managed, KernelKind::Mihomo).is_some(),
@@ -924,10 +925,11 @@ mod tests {
         assert!(!launch(&settings, NATIVE).unwrap().elevated);
         settings.tun_enabled = Some(true);
         for kind in KernelKind::ALL {
-            let ordinary = cfg!(windows) && settings.to_global_prefs().tun_enabled == Some(false);
+            let ordinary = cfg!(any(windows, target_os = "macos"))
+                && settings.to_global_prefs().tun_enabled == Some(false);
             let expected = match kind {
                 KernelKind::Mihomo => ordinary.then_some(false),
-                KernelKind::SingBox => cfg!(windows).then_some(true),
+                KernelKind::SingBox => cfg!(any(windows, target_os = "macos")).then_some(true),
                 KernelKind::Xray => None,
             };
             assert_eq!(launch(&settings, kind).map(|host| host.elevated), expected);

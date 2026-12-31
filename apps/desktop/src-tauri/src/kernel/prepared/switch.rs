@@ -189,6 +189,12 @@ impl Switch {
             ask,
         )?;
         drop(dialog);
+        #[cfg(target_os = "macos")]
+        if current.input.launch.elevated {
+            claim.check().map_err(Issue::from)?;
+            base.require(Base::read(app)?)?;
+            admission::authorize_host()?;
+        }
         let admission = PreparedChange::verify_claim(app, claim, Some(&current), accepted_stale)?;
         let plan = ManagedPlan::prepare(app, id, admission, Some(text), accepted_stale)?;
         let access = plan.access(app)?;
@@ -279,7 +285,7 @@ mod tests {
                 || Ok(()),
                 |message| {
                     assert!(message.contains("IPv4, IPv6 and DNS"));
-                    assert!(message.contains("Windows service"));
+                    assert!(message.contains(super::super::profile::HOST_NAME));
                     assert!(message.contains(warning));
                     assert!(!message.contains("No elevation"));
                     false

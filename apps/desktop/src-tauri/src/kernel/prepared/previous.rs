@@ -41,7 +41,7 @@ pub(super) struct Previous<'a> {
 }
 
 impl Origin {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn bundled(&self) -> Result<&bundled::Observation, Issue> {
         match &self.evidence {
             Some(Evidence::Ordinary(observation, _)) => Ok(observation),

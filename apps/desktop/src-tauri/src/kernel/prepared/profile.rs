@@ -35,7 +35,7 @@ use zephyr_kernel_install::{
     recovery::{BundledLaunch, Store},
 };
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) mod device;
 
 #[derive(serde::Deserialize)]
@@ -627,7 +627,7 @@ pub(super) struct AdmissionFault {
 
 enum BundledRequest {
     Profile(Arc<managed::Request>),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Device {
         generation: u64,
     },
@@ -637,7 +637,7 @@ impl BundledRequest {
     fn guard(&self, app: &AppHandle) -> Result<(), Issue> {
         match self {
             Self::Profile(request) => super::admission::request(app, request).map(|_| ()),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Self::Device { .. } => super::admission::desktop(app),
         }
     }
@@ -648,7 +648,7 @@ impl BundledRequest {
                 confirm(app, request)
             }
             Self::Profile(_) => Err(Issue::Stale),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Self::Device { generation } => device::confirm(app, edit, *generation),
         }
     }
@@ -1018,6 +1018,12 @@ impl BundledPlan {
     }
 }
 
+pub(super) const HOST_NAME: &str = if cfg!(target_os = "macos") {
+    "macOS helper"
+} else {
+    "Windows service"
+};
+
 pub(super) fn route_notice(target: KernelKind, hosted: bool, elevated: bool) -> Option<String> {
     let name = target.id();
     if elevated {
@@ -1026,9 +1032,9 @@ pub(super) fn route_notice(target: KernelKind, hosted: bool, elevated: bool) -> 
         } else {
             "If there is an ordinary previous profile, recovery will attempt to restore it without TUN."
         };
-        Some(format!("Allow the Windows service to run the pinned {name} build with administrator privileges?\n\nThis profile will manage device-wide IPv4, IPv6 and DNS routes. It will disable the speed-test listener and local proxy ports from both the profile and global settings, including after refresh, restart or recovery. Switching interrupts existing connections. Traffic may bypass the tunnel while it is disconnected. {fallback}"))
+        Some(format!("Allow the {HOST_NAME} to run the pinned {name} build with administrator privileges?\n\nThis profile will manage device-wide IPv4, IPv6 and DNS routes. It will disable the speed-test listener and local proxy ports from both the profile and global settings, including after refresh, restart or recovery. Switching interrupts existing connections. Traffic may bypass the tunnel while it is disconnected. {fallback}"))
     } else if hosted {
-        Some(format!("Stop device-wide TUN and start {name} without administrator privileges?\n\nThis interrupts connections. IPv4, IPv6 and DNS traffic may go directly to the network. The saved TUN preference stays on. If this switch fails, the Windows service may restart the previous privileged tunnel."))
+        Some(format!("Stop device-wide TUN and start {name} without administrator privileges?\n\nThis interrupts connections. IPv4, IPv6 and DNS traffic may go directly to the network. The saved TUN preference stays on. If this switch fails, the {HOST_NAME} may restart the previous privileged tunnel."))
     } else {
         None
     }
@@ -1082,6 +1088,13 @@ fn verify(
         claim.check()?;
         claim.candidate().base.require(Base::read(app)?)?;
         confirm(app, &current)?;
+        #[cfg(target_os = "macos")]
+        if elevated {
+            super::admission::authorize_host()?;
+            claim.check()?;
+            claim.candidate().base.require(Base::read(app)?)?;
+            confirm(app, &current)?;
+        }
     }
     let admission = PreparedChange::verify_claim(app, claim, Some(&current), false)
         .map_err(preparation_issue)?;
@@ -1308,7 +1321,7 @@ mod tests {
             let message = route_notice(target, old, new).unwrap();
             assert!(message.contains(disclosure));
             assert!(message.contains("IPv4, IPv6 and DNS"));
-            assert!(message.contains("Windows service"));
+            assert!(message.contains(HOST_NAME));
         }
     }
 

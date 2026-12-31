@@ -536,7 +536,7 @@ impl Observation {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn prepare_device(
         &self,
         root: &Path,
@@ -889,7 +889,7 @@ impl Binding {
     fn verify_switch(&self, prior: &Self, old: &[u8], delivered: &[u8]) -> io::Result<()> {
         let edit = self.activation.as_deref().ok_or_else(stale)?;
         let device = edit.device.ok_or_else(stale)?;
-        if !cfg!(windows)
+        if !cfg!(any(windows, target_os = "macos"))
             || !self.device_switch()
             || prior.activation.is_some()
             || prior.host != device.previous_host
@@ -932,7 +932,7 @@ impl Binding {
                     .as_deref()
                     .is_some_and(|edit| edit.device.is_some())
             || (binding.elevated
-                && (!cfg!(windows)
+                && (!cfg!(any(windows, target_os = "macos"))
                     || !binding.dependencies.is_empty()
                     || binding.topology.is_none()))
             || binding.port == 0
@@ -952,7 +952,7 @@ impl Binding {
     }
 }
 
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]
 fn device_text(saved: &AcceptedText, enable: bool) -> io::Result<AcceptedText> {
     let mut text = AcceptedText::new(device_document(saved.base(), enable)?);
     text.profile.clone_from(&saved.profile);

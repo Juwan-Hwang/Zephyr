@@ -31,9 +31,11 @@ const RULE_BYTES: usize = 128 * 1024 * 1024;
 /// Eligibility of the delivered bytes only. The host still requires an
 /// explicit grant, the pinned installation and a live service reservation.
 pub(super) fn hosted_tun(config: &managed::AuditedConfig) -> Option<&managed::TunPlan> {
-    config
-        .private_tun()
-        .filter(|plan| cfg!(windows) && plan.strict_route && config.fake_ip_pool().is_none())
+    config.private_tun().filter(|plan| {
+        cfg!(any(windows, target_os = "macos"))
+            && plan.strict_route
+            && config.fake_ip_pool().is_none()
+    })
 }
 
 /// Never pass this object over IPC. Grants are independent of subscription data.

@@ -39,7 +39,7 @@ fn validated(
 ) -> Option<DeviceEdit> {
     let edit = binding.device?;
     if binding.build.kind != KernelKind::Mihomo
-        || binding.build.platform != Platform::Windows
+        || binding.build.platform != Platform::current()
         || binding.preference.is_some()
         || binding.activation.is_some()
         || binding.selection_revision.is_some()
@@ -170,14 +170,15 @@ mod tests {
     }
 
     #[test]
-    fn only_an_ordinary_windows_desktop_can_project_both_hosts() {
+    fn only_an_ordinary_desktop_with_host_support_can_project_both_hosts() {
         let name = "work.yaml";
         let mut s = Settings {
             last_config: Some(name.into()),
             tun_enabled: None,
             ..Settings::default()
         };
-        let ordinary = cfg!(windows) && s.to_global_prefs().tun_enabled == Some(false);
+        let ordinary = cfg!(any(windows, target_os = "macos"))
+            && s.to_global_prefs().tun_enabled == Some(false);
         let enable = project(&s, name, None, true);
         assert_eq!(enable.is_some(), ordinary);
         assert!(project(&s, name, None, false).is_none());

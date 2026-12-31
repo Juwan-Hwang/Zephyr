@@ -327,7 +327,7 @@ mod tests {
     use KernelKind::Mihomo;
     const TARGET: KernelSelection = release(NATIVE);
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn managed_tun_saved_switch_binds_restart_and_refresh_to_the_same_profile_and_ports() {
         use super::super::{authorized, launch, running_revision};
@@ -380,7 +380,9 @@ mod tests {
             last_config: Some(name.into()),
             ..Settings::default()
         };
-        if cfg!(windows) && settings.to_global_prefs().tun_enabled == Some(false) {
+        if cfg!(any(windows, target_os = "macos"))
+            && settings.to_global_prefs().tun_enabled == Some(false)
+        {
             settings.tun_enabled = Some(true);
         }
         let mut saved = Binding {

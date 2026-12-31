@@ -147,7 +147,7 @@ impl Undo {
             .try_lock_owned()
             .map_err(|_busy| Issue::Busy)?;
         let routing = if fallback.access.elevated() {
-            " The Windows service will restore the previous privileged TUN. Traffic may bypass it while disconnected."
+            " The privileged host will restore the previous TUN. Traffic may bypass it while disconnected."
         } else if hosted {
             " This stops device-wide TUN. IPv4, IPv6 and DNS traffic may go directly to the network."
         } else {
@@ -157,6 +157,11 @@ impl Undo {
             return Err(Issue::Cancelled);
         }
         base.require(Base::read(app)?)?;
+        #[cfg(target_os = "macos")]
+        if fallback.access.elevated() {
+            super::admission::authorize_host()?;
+            base.require(Base::read(app)?)?;
+        }
         Ok(Self {
             trace,
             base,

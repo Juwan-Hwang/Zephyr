@@ -142,17 +142,23 @@ impl Checked {
         let dialog = Arc::clone(&app.state::<Previews>().picker)
             .try_lock_owned()
             .map_err(|_busy| Issue::Busy)?;
+        let host = super::HOST_NAME;
         let action = if self.plan.activation.elevated {
-            "Allow the Windows service to run the bundled mihomo build as administrator and save TUN as enabled? It will take over IPv4, IPv6 and DNS routes for this device. An ordinary desktop restart does not grant service access."
+            format!("Allow the {host} to run the bundled mihomo build as administrator and save TUN as enabled? It will take over IPv4, IPv6 and DNS routes for this device. An ordinary desktop restart does not grant service access.")
         } else {
-            "Stop the Windows service tunnel, run bundled mihomo without elevation and save TUN as disabled? IPv4, IPv6 and DNS may go directly to the network. Recovery may restart the previous privileged tunnel."
+            format!("Stop the {host} tunnel, run bundled mihomo without elevation and save TUN as disabled? IPv4, IPv6 and DNS may go directly to the network. Recovery may restart the previous privileged tunnel.")
         };
         let accepted = app.dialog().message(format!("{action}\n\nSwitching interrupts connections. Traffic may bypass the tunnel while it is disconnected. Zephyr will keep an encrypted recovery copy and try to restore the previous process if startup fails."))
-            .title("Zephyr: Windows TUN")
+            .title("Zephyr: TUN")
             .buttons(MessageDialogButtons::OkCancel).blocking_show();
         drop(dialog);
         if !accepted {
             return Err(Issue::Cancelled);
+        }
+        #[cfg(target_os = "macos")]
+        if self.plan.activation.elevated {
+            self.current(app)?;
+            admission::authorize_host()?;
         }
         self.current(app)
     }

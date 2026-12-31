@@ -668,11 +668,11 @@ pub(crate) async fn switch_bundled_tun(
     require_main(&window).map_err(|reason| native::ActivationFailure::Blocked {
         reason: reason.into(),
     })?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         profile::device::switch(app, &run, enable, on_started).await
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (app, run, enable, on_started);
         Err(native::ActivationFailure::Blocked {
