@@ -16,6 +16,23 @@ const BASE: &str = "# 订阅 🚀\r\nproxies:\r\n  - {name: A, type: http, serve
 const EXTRA: &str = r#"{"outbounds":[{"type":"http","tag":"A","server":"other.test","server_port":80},{"type":"naive","tag":"B","server":"b.test","server_port":443,"username":"u","password":"p","detour":"A","tls":{"enabled":true}}]}"#;
 
 #[test]
+fn pass_rule_is_a_builtin_for_both_groups_and_rules() -> Test {
+    let primary = BASE
+        .replace("[A, DIRECT]", "[DIRECT, PASS-RULE]")
+        .replace("MATCH,G", "MATCH,PASS-RULE");
+    let graft = Base::parse(primary.clone())?.graft_variants(EXTRA)?;
+    assert_eq!(graft.added, 2);
+    assert!(graft.text.contains("[DIRECT, PASS-RULE]"));
+    assert!(graft.text.ends_with("rules: ['MATCH,PASS-RULE'] # tail"));
+    assert!(!graft.text.contains("name: PASS-RULE"));
+    let json = serde_json::to_string(&serde_yaml::from_str::<Value>(&primary)?)?;
+    Base::parse(json.replace("PASS-RULE", r"PASS-\u0052ULE"))?;
+    assert!(Base::parse(primary.replace("MATCH,PASS-RULE", "MATCH,missing")).is_err());
+    assert!(Base::parse(primary.replace("PASS-RULE]", "missing]")).is_err());
+    Ok(())
+}
+
+#[test]
 fn explicit_global_is_a_selector_not_a_reserved_proxy() -> Test {
     let primary = BASE
         .replace("name: G,", "name: GLOBAL,")

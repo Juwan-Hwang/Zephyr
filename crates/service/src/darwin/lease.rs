@@ -2,7 +2,6 @@
 //! a descriptor. Never open a desktop-owned path as the privileged user.
 use super::{ErrorCode, Socket};
 use rustix::{
-    event::{poll, PollFd, PollFlags, Timespec},
     fs::{fcntl_getfl, OFlags},
     io::{fcntl_setfd, FdFlags},
     net::{
@@ -52,15 +51,7 @@ pub(super) enum Prefix {
 }
 
 pub(super) fn receive(socket: &Socket) -> io::Result<Option<Prefix>> {
-    let timeout = socket
-        .remaining()?
-        .map(Timespec::try_from)
-        .transpose()
-        .map_err(|_range| io::ErrorKind::InvalidInput)?;
-    let mut wait = [PollFd::new(&socket.stream, PollFlags::IN)];
-    if poll(&mut wait, timeout.as_ref())? == 0 {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
+    socket.wait_readable()?;
     let guard = EXEC.lock().map_err(|_lock| io::ErrorKind::Interrupted)?;
     let mut tag = [0];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];

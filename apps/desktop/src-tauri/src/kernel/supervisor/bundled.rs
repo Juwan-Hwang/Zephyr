@@ -1685,6 +1685,8 @@ impl Standby {
             let closed = self.delivery.controller_only(active)?;
             let filename = closed.command().args.last().ok_or_else(stale)?.clone();
             let mut command = crate::kernel::launch::command(closed.command());
+            #[cfg(target_os = "linux")]
+            super::linux::unprivileged(&mut command);
             closed.attach(&mut command, lease)?;
             closed.confirm()?;
             let reservation = super::UnsentPool(
@@ -2247,25 +2249,32 @@ pub(crate) mod tests {
             .ok_or_else(stale)?
             .verify(home, &exe, &|| true)?;
         let until = Instant::now() + Duration::from_secs(45);
+        let child = core.process().ok_or_else(stale)?;
         let observation = loop {
+            if child.try_wait()?.is_some() {
+                return Err(stale());
+            }
             if let Some(sample) = verified.observe(Mode::Rule, until).await {
-                break sample;
+                // The independent child check opens fresh sockets. Retry both
+                // checks together so an earlier observation cannot go stale.
+                let remaining = until.saturating_duration_since(Instant::now());
+                if crate::kernel::control::ready::child_health(
+                    child,
+                    port,
+                    secret,
+                    core.last_proxy_endpoint(),
+                    remaining.min(Duration::from_secs(5)),
+                )
+                .await
+                {
+                    break sample;
+                }
             }
             if Instant::now() >= until {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         };
-        assert!(
-            crate::kernel::control::ready::child_health(
-                core.process().ok_or_else(stale)?,
-                port,
-                secret,
-                core.last_proxy_endpoint(),
-                Duration::from_secs(5),
-            )
-            .await
-        );
         Ok((core, observation))
     }
 

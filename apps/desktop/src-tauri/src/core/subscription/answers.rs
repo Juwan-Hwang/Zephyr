@@ -168,7 +168,16 @@ where
             return Ok(None);
         }
         tokio::task::spawn_blocking(move || {
-            let answer = String::from_utf8(bytes).map_err(|_invalid| Issue::Secondary)?;
+            let raw = String::from_utf8(bytes).map_err(|_invalid| Issue::Secondary)?;
+            // Only unwrap recognized Clash configs. Normalizing a native SFM
+            // response to YAML here would lose its origin and native checks.
+            let answer = if let Some(decoded) = super::try_decode_base64_content(&raw) {
+                normalize_subscription_content(decoded)
+                    .map_err(|_invalid| Issue::Secondary)?
+                    .0
+            } else {
+                raw
+            };
             validated.graft_variants(&answer).map(Some)
         })
         .await
@@ -263,7 +272,11 @@ mod tests {
     #[tokio::test]
     async fn serial_answers_keep_primary_metadata_and_redact_optional_errors() -> Result<(), String>
     {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode("proxies: [{name: b, type: http, server: b.test, port: 80}]\n");
         for (second, warning, added) in [
+            (Ok(answer(&encoded, "secret")), None, 1),
             (
                 Err("429 https://host.test/secret".to_owned()),
                 Some(Warning::Download),

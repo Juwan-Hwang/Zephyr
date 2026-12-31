@@ -5,7 +5,7 @@
 - **[Kernel selection](README_en.md#choosing-a-kernel)**: Mihomo by default, optional sing-box and Xray processes, a global default, profile overrides and session-only changes. Platform and session capabilities determine which controls are available.
 - **Managed switches**: Preview route and selection changes, check the target configuration, and revalidate before switching or undoing. Switching processes may interrupt connections.
 - **Native sing-box**: Run a trusted local configuration unchanged, with restricted controls and no automatic system proxy changes.
-- **Experimental Linux helper**: Opt in to lazy sing-box activation for eligible TCP paths. Native Mihomo paths do not use the helper.
+- **On-demand helper**: Enabled by default on Windows, macOS and Linux. Eligible TCP paths start sing-box on demand. Native Mihomo paths do not use the helper. Automatic subscription downloads may send a second SFM request; select the primary request only to avoid it.
 - **Multi-profile Management** — Create, read, edit, delete, and switch between YAML configurations
 - **Subscription Management** — Download and update subscriptions (URL/file/QR/drag-and-drop), base64 auto-decode, 3-tier download fallback (direct → Mihomo proxy → system proxy)
 - **Subscription Auto-Update** — Per-subscription configurable interval (30 min – 24 h), background tokio scheduler, manual trigger-all

@@ -501,13 +501,17 @@ pub(crate) fn require_network(app: &AppHandle) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Recheck before initiating desktop traffic, not when admitting the local
-/// recovery work that can restore the tunnel. Route evidence supplements the OS guard.
-pub(crate) async fn require_outbound(app: &AppHandle) -> Result<(), &'static str> {
+pub(crate) async fn require_network_async(app: &AppHandle) -> Result<(), &'static str> {
     let host = app.clone();
     tokio::task::spawn_blocking(move || require_network(&host))
         .await
-        .map_err(|_worker| PROTECTION_UNAVAILABLE)??;
+        .map_err(|_worker| PROTECTION_UNAVAILABLE)?
+}
+
+/// Recheck before initiating desktop traffic, not when admitting the local
+/// recovery work that can restore the tunnel. Route evidence supplements the OS guard.
+pub(crate) async fn require_outbound(app: &AppHandle) -> Result<(), &'static str> {
+    require_network_async(app).await?;
     #[cfg(any(windows, target_os = "macos"))]
     {
         use crate::{core_manager::core::tun_manager, kernel::supervisor::network};

@@ -1091,6 +1091,40 @@ enum Action<'a, B, D> {
 #[must_use]
 pub struct AdmittedRetry<'a, B, D>(Action<'a, B, D>);
 
+/// The journal already names this replacement, but until publication the
+/// foreground cannot receive its exit. Reject it like a failed launch, not
+/// another retryable death. The caller still owns the exclusive writer.
+pub(crate) fn publish_replacement(
+    store: &mut Store,
+    snapshot: Snapshot,
+    stopping: &dyn Fn() -> bool,
+    publish: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), Failure> {
+    let stopped = stopping() || store.stop_requested().map_err(|_io| Failure::Frozen)?;
+    if !stopped && publish().is_ok() {
+        return Ok(());
+    }
+    let journal = store.read().map_err(|_io| Failure::Frozen)?;
+    if journal
+        .active()
+        .and_then(zephyr_kernel::recovery::Transition::current)
+        != Some(snapshot)
+    {
+        return Err(Failure::Frozen);
+    }
+    if stopped || stopping() || store.stop_requested().map_err(|_io| Failure::Frozen)? {
+        store
+            .update(&journal, Journal::stop)
+            .map_err(|_io| Failure::Frozen)?;
+        return Err(Failure::Stopped);
+    }
+    store.require_retired().map_err(|_io| Failure::Frozen)?;
+    store
+        .update(&journal, |j| j.restart_failed(snapshot))
+        .map_err(|_io| Failure::Frozen)?;
+    Err(Failure::RecoveryFailed)
+}
+
 impl AdmittedRetry<'_, NativeBinding, CheckedConfig> {
     pub fn launch(self, host: &mut impl SessionHost) -> Result<NativeRun, Failure> {
         self.launch_with(host, |supervisor, material, owner, snapshot, lifecycle| {
@@ -1200,6 +1234,58 @@ mod tests {
     use std::time::Duration;
     use zephyr_kernel::recovery::{Change, Observation};
     use zephyr_kernel_install::recovery::SealedSnapshot;
+
+    #[test]
+    fn rejected_publication_persists_failure_unless_stopped(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for stop in [false, true] {
+            let home = tempfile::tempdir()?;
+            let mut store = Store::acquire(home.path())?;
+            let target = Snapshot {
+                id: [7; 16],
+                run: ProcessOwner::primary(1).run.durable()?,
+            };
+            let change = Change {
+                operation: 42,
+                target,
+            };
+            let image = SealedSnapshot::seal(&[0; 32], target.id, vec![1])?;
+            let pending = store.reserve(&Journal::default(), change, None, &[image])?;
+            let applying = store.update(&pending, |j| j.apply(change, None))?;
+            let watching = store.update(&applying, |j| j.verified(change))?;
+            let now = Instant::now();
+            let mut observation = Observation::new(change, now);
+            observation.sample(change, now + Duration::from_secs(10), true)?;
+            let stable = store.update(&watching, |j| j.promote(&observation))?;
+            let replacement = Snapshot {
+                run: ProcessOwner::primary(3).run.durable()?,
+                ..target
+            };
+            let claimed =
+                store.update(&stable, |j| j.claim_restart(target.run, replacement.run))?;
+            let current = store.update(&claimed, |j| j.restarted(target, replacement))?;
+            let reject = || Err(std::io::ErrorKind::Interrupted.into());
+            assert_eq!(
+                publish_replacement(&mut store, target, &|| false, reject),
+                Err(Failure::Frozen)
+            );
+            assert_eq!(store.read()?, current);
+            let result = publish_replacement(&mut store, replacement, &|| false, || {
+                if stop {
+                    Store::request_stop(home.path())?;
+                }
+                reject()
+            });
+            if stop {
+                assert_eq!(result, Err(Failure::Stopped));
+                assert_eq!(store.read()?.resume(), Resume::Stopped);
+            } else {
+                assert_eq!(result, Err(Failure::RecoveryFailed));
+                assert_eq!(store.read()?.resume(), Resume::Repair);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn interrupted_first_start_claims_failure_without_opening_the_target(

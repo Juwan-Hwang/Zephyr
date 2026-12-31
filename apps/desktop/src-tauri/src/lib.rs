@@ -499,10 +499,18 @@ pub(crate) fn migrate_settings(mut settings: Settings, settings_file: &Path) -> 
     }
 
     if settings.schema_version < 2 {
+        let before = settings.custom_args.len();
+        let descriptor = zephyr_kernel::mihomo::DESCRIPTOR;
+        descriptor.remove_legacy_blocked_args(&mut settings.custom_args);
+        let removed = before - settings.custom_args.len();
+        if removed > 0 {
+            eprintln!("[Settings] Migration v1→v2: removed {removed} reserved core argument(s)");
+        }
         settings.kernel = zephyr_kernel::KernelSelection::default();
         settings
             .kernel_args
             .entry(zephyr_kernel::KernelKind::Mihomo)
+            .and_modify(|args| descriptor.remove_legacy_blocked_args(args))
             .or_insert_with(|| settings.custom_args.clone());
         settings.schema_version = 2;
     }
@@ -4220,7 +4228,17 @@ mod tests {
         let path = directory.path().join("settings.json");
         let settings = Settings {
             schema_version: 1,
-            custom_args: vec!["--log-level".to_owned(), "debug".to_owned()],
+            custom_args: [
+                "-ext-ui",
+                " ",
+                "-m",
+                "--SECRET=x",
+                "--log-level",
+                "debug",
+                "-d",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
             ..Settings::default()
         };
         let migrated = migrate_settings(settings, &path);

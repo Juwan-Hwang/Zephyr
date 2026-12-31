@@ -19,7 +19,14 @@ pub struct NodeMapping {
     pub target_index: Option<usize>,
 }
 
-const BUILTINS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
+pub(super) const BUILTINS: &[&str] = &[
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "PASS",
+    "PASS-RULE",
+    "COMPATIBLE",
+];
 const MAX_EDGES: usize = 250_000;
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
