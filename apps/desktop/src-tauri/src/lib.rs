@@ -3622,6 +3622,7 @@ pub fn run() {
             set_ui_scale,
             kernel::commands::get_kernel_info,
             kernel::prepared::native::startup::release_disconnect_requirement,
+            kernel::prepared::native::startup::restore_disconnect_protection,
             kernel::prepared::native::startup::accept_ordinary_start,
             core_manager::core::kernel_preference::set_kernel_preference,
             kernel::commands::get_kernel_session,

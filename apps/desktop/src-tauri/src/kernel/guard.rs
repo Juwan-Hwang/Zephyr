@@ -45,22 +45,55 @@ pub(crate) fn restore_intent(app: &AppHandle) {
     }
 }
 
-pub(crate) fn reconcile(app: &AppHandle) -> Result<(), &'static str> {
-    if pending()
-        && app
-            .state::<crate::SettingsState>()
-            .0
-            .lock()
-            .map_err(|_lock| UNAVAILABLE)?
-            .protect_during_disconnect
-            == Some(false)
-    {
-        return release(app);
+pub(crate) fn reconcile(app: &AppHandle, retry: Option<u64>) -> Result<(), &'static str> {
+    let _lock = SERIAL.lock().map_err(|_lock| UNAVAILABLE)?;
+    let policy = || {
+        let state = app.state::<crate::SettingsState>();
+        let current = state.0.try_lock().map_err(|_lock| UNAVAILABLE)?;
+        Ok::<_, &'static str>((current.protect_during_disconnect, current.tun_enabled))
+    };
+    let expected = policy()?;
+    if !pending() && !wanted(app, false)? {
+        return Ok(());
     }
-    ensure(app, false)
+    if expected.0 != Some(false) && armed() && verify().is_ok() {
+        return Ok(());
+    }
+    STATE.store(PENDING, Ordering::Release);
+    checked_host(
+        retry.is_some(),
+        || {
+            !retry.is_some_and(crate::core_manager::core::core_process::user_stopped_since)
+                && policy() == Ok(expected)
+        },
+        platform::ready,
+    )?;
+    if expected.0 == Some(false) {
+        return release_locked(app, false);
+    }
+    arm_locked(app)
+}
+
+fn checked_host(
+    interactive: bool,
+    current: impl Fn() -> bool,
+    ready: impl FnOnce(bool) -> io::Result<()>,
+) -> Result<(), &'static str> {
+    if !current() || ready(interactive).is_err() || !current() {
+        return Err(UNAVAILABLE);
+    }
+    Ok(())
 }
 
 pub(crate) fn ensure(app: &AppHandle, enabling: bool) -> Result<(), &'static str> {
+    ensure_with(app, enabling, true)
+}
+
+pub(crate) fn ensure_with(
+    app: &AppHandle,
+    enabling: bool,
+    interactive: bool,
+) -> Result<(), &'static str> {
     let _lock = SERIAL.lock().map_err(|_lock| UNAVAILABLE)?;
     if !pending() && !wanted(app, enabling)? {
         return Ok(());
@@ -69,14 +102,57 @@ pub(crate) fn ensure(app: &AppHandle, enabling: bool) -> Result<(), &'static str
         return Ok(());
     }
     STATE.store(PENDING, Ordering::Release);
+    platform::ready(interactive).map_err(|_host| UNAVAILABLE)?;
+    arm_locked(app)
+}
+
+fn arm_locked(app: &AppHandle) -> Result<(), &'static str> {
+    install_block(app)?;
+    STATE.store(ACTIVE, Ordering::Release);
+    Ok(())
+}
+
+fn install_block(app: &AppHandle) -> Result<(), &'static str> {
     let path = marker(app)?;
-    platform::ready().map_err(|_host| UNAVAILABLE)?;
     crate::core_manager::core::secure_io::write_file_secure_atomic(&path, "required\n")
         .map_err(|_io| UNAVAILABLE)?;
     platform::request(GuardAction::Arm).map_err(|_host| UNAVAILABLE)?;
-    platform::request(GuardAction::Verify).map_err(|_host| UNAVAILABLE)?;
-    STATE.store(ACTIVE, Ordering::Release);
-    Ok(())
+    platform::request(GuardAction::Verify).map_err(|_host| UNAVAILABLE)
+}
+
+// Start from an explicit opt-out only. Until commit the marker belongs to
+// this operation, and the previous durable policy permits its removal.
+pub(crate) fn restore_automatic(
+    app: &AppHandle,
+    device: Option<super::supervisor::OwnedPid>,
+    current: impl Fn() -> bool,
+    confirm: impl FnOnce() -> bool,
+    commit: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let _lock = SERIAL.lock().map_err(|_lock| UNAVAILABLE)?;
+    if pending() || marker(app)?.try_exists().map_err(|_io| UNAVAILABLE)? || !current() {
+        return Err(UNAVAILABLE);
+    }
+    if device.is_none() {
+        return commit();
+    }
+    checked_host(true, &current, platform::ready)?;
+    STATE.store(PENDING, Ordering::Release);
+    let result = install_block(app).and_then(|()| {
+        #[cfg(target_os = "linux")]
+        platform::attach(device)?;
+        // On hosted platforms the pinned tunnel observation also attaches it.
+        if !confirm() || platform::request(GuardAction::Verify).is_err() || !current() {
+            return Err(UNAVAILABLE);
+        }
+        commit()
+    });
+    if result.is_ok() {
+        STATE.store(ACTIVE, Ordering::Release);
+    } else {
+        release_locked(app, false)?;
+    }
+    result
 }
 
 pub(crate) fn verify() -> Result<(), &'static str> {
@@ -86,10 +162,51 @@ pub(crate) fn verify() -> Result<(), &'static str> {
     Err(UNAVAILABLE)
 }
 
+#[cfg(test)]
+#[test]
+fn checked_host_reuses_without_prompt_and_rechecks_after_interactive_retry() {
+    let valid = std::cell::Cell::new(true);
+    assert!(checked_host(
+        false,
+        || valid.get(),
+        |prompt| {
+            assert!(!prompt);
+            Ok(())
+        }
+    )
+    .is_ok());
+    assert!(checked_host(
+        true,
+        || valid.get(),
+        |_| Err(io::ErrorKind::PermissionDenied.into())
+    )
+    .is_err());
+    assert!(checked_host(
+        true,
+        || valid.get(),
+        |prompt| {
+            assert!(prompt);
+            valid.set(false);
+            Ok(())
+        }
+    )
+    .is_err());
+    assert!(checked_host(true, || valid.get(), |_| panic!("stopped")).is_err());
+    valid.set(true);
+    assert!(checked_host(true, || valid.get(), |_| Ok(())).is_ok());
+}
+
 pub(crate) fn release(app: &AppHandle) -> Result<(), &'static str> {
     let _lock = SERIAL.lock().map_err(|_lock| UNAVAILABLE)?;
+    release_locked(app, true)
+}
+
+fn release_locked(app: &AppHandle, interactive: bool) -> Result<(), &'static str> {
     let path = marker(app)?;
     if armed() || path.try_exists().map_err(|_io| UNAVAILABLE)? {
+        if interactive {
+            platform::ready(true).map_err(|_host| UNAVAILABLE)?;
+        }
         platform::request(GuardAction::Release).map_err(|_host| UNAVAILABLE)?;
         STATE.store(PENDING, Ordering::Release);
         match std::fs::remove_file(path) {
@@ -130,17 +247,24 @@ mod platform {
         .map_err(io::Error::other)
     }
     #[cfg(target_os = "macos")]
-    fn connect(action: GuardAction) -> io::Result<zephyr_service::darwin::Connection> {
+    fn connect(_: GuardAction) -> io::Result<zephyr_service::darwin::Connection> {
         let caller = zephyr_service::darwin::peer::Desktop::caller().map_err(io::Error::other)?;
-        if matches!(action, GuardAction::Arm | GuardAction::Release) {
-            caller.authorize()
-        } else {
-            caller.connect()
-        }
-        .map_err(io::Error::other)
+        caller.connect().map_err(io::Error::other)
     }
-    pub(super) fn ready() -> io::Result<()> {
-        connect(GuardAction::Arm).map(drop)
+    pub(super) fn ready(interactive: bool) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if interactive {
+            return zephyr_service::darwin::peer::Desktop::caller()
+                .and_then(zephyr_service::darwin::peer::Desktop::authorize)
+                .map(drop)
+                .map_err(io::Error::other);
+        }
+        connect(if interactive {
+            GuardAction::Arm
+        } else {
+            GuardAction::Verify
+        })
+        .map(drop)
     }
     pub(super) fn request(action: GuardAction) -> io::Result<()> {
         let mut connection = connect(action)?;
@@ -255,20 +379,35 @@ mod platform {
             Ok(())
         }
     }
-    pub(super) fn ready() -> io::Result<()> {
+    pub(super) fn ready(interactive: bool) -> io::Result<()> {
         let mut host = HOST.lock().map_err(|_lock| io::ErrorKind::Interrupted)?;
         if host.is_none() {
+            if !interactive {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
             *host = Some(Pipe::start()?);
         }
         drop(host);
         Ok(())
     }
 
+    #[cfg(test)]
+    #[test]
+    fn unattended_reconciliation_does_not_launch_pkexec() {
+        assert_eq!(
+            ready(false).unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        for action in [GuardAction::Arm, GuardAction::Release] {
+            assert_eq!(
+                request(action).unwrap_err().kind(),
+                io::ErrorKind::NotConnected
+            );
+        }
+    }
+
     fn exchange(action: LinuxGuard) -> io::Result<()> {
         let mut host = HOST.lock().map_err(|_lock| io::ErrorKind::Interrupted)?;
-        if host.is_none() && matches!(action, LinuxGuard::Arm {} | LinuxGuard::Release {}) {
-            *host = Some(Pipe::start()?);
-        }
         let result = host
             .as_mut()
             .ok_or(io::ErrorKind::NotConnected)?
@@ -302,7 +441,7 @@ mod platform {
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod platform {
-    pub(super) fn ready() -> std::io::Result<()> {
+    pub(super) fn ready(_: bool) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
     pub(super) fn request(_: super::GuardAction) -> std::io::Result<()> {

@@ -190,10 +190,14 @@ mod host {
     impl Launch {
         pub fn prepare(command: &mut Command) -> Result<Option<Self>> {
             let _lock = LOCK.lock().map_err(|_lock| ErrorCode::Internal)?;
-            if cfg!(test) || !std::path::Path::new(TOKEN).try_exists().map_err(internal)? {
+            if cfg!(test) {
                 return Ok(None);
             }
-            replace(None)?;
+            if std::path::Path::new(TOKEN).try_exists().map_err(internal)? {
+                replace(None)?;
+            }
+            // Restoring protection in place needs the original device set and
+            // a process-specific group even when PF was off at launch.
             command.gid(GROUP);
             Ok(Some(Self {
                 before: tunnels()?,
@@ -204,7 +208,7 @@ mod host {
     impl Drop for Launch {
         fn drop(&mut self) {
             if let Ok(_lock) = LOCK.lock() {
-                if matches!(anchor(), Ok(true)) {
+                if std::path::Path::new(TOKEN).exists() && matches!(anchor(), Ok(true)) {
                     let _closed = replace(None);
                 }
             }
@@ -224,7 +228,12 @@ mod host {
                 None => replace(None),
             },
             GuardAction::Verify => verify(),
-            GuardAction::Release => release(),
+            GuardAction::Release => {
+                if let Some(run) = active {
+                    *run.attached.lock().map_err(|_lock| ErrorCode::Internal)? = None;
+                }
+                release()
+            }
             GuardAction::Attach { index } => {
                 if !anchor()? {
                     return Ok(false);

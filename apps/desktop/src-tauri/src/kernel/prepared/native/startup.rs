@@ -101,20 +101,44 @@ impl Default for Startup {
 
 pub(crate) fn begin(app: &AppHandle, settings_authoritative: bool) {
     guard::restore_intent(app);
-    start_reconciliation(app, settings_authoritative, user_stop_count(), None);
+    start_reconciliation(app, settings_authoritative, user_stop_count(), None, false);
 }
 
-pub(crate) fn retry_protection(app: &AppHandle, stop: u64) -> bool {
+pub(crate) async fn retry_protection(app: &AppHandle, stop: u64) -> Result<bool, String> {
     if user_stopped_since(stop) || !app.state::<Startup>().retry_protection() {
-        return false;
+        return Ok(false);
     }
     start_reconciliation(
         app,
         app.state::<crate::StartupPolicy>().authoritative,
         stop,
         None,
+        true,
     );
-    true
+    let gate = app.state::<Startup>();
+    let _ordinary = settled(gate.0.subscribe(), false).await;
+    if user_stopped_since(stop) {
+        return Err(BLOCKED.to_owned());
+    }
+    if gate.protection_blocked() {
+        return Err(PROTECTION_UNAVAILABLE.to_owned());
+    }
+    // A stopped journal still needs explicit start admission; a recovered
+    // extension already owns its process and must not be launched twice.
+    let recovered = *gate.0.borrow() == Status::Extension;
+    Ok(recovered)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn protection_required(app: &AppHandle) {
+    // A rendered profile may request TUN even without a saved preference.
+    app.state::<Startup>().0.send_if_modified(|status| {
+        if *status != Status::Ordinary {
+            return false;
+        }
+        *status = Status::ProtectionUnavailable;
+        true
+    });
 }
 
 fn start_reconciliation(
@@ -122,12 +146,13 @@ fn start_reconciliation(
     settings_authoritative: bool,
     stop_epoch: u64,
     expected: Option<Journal>,
+    authorize_guard: bool,
 ) {
     let handle = app.clone();
     let worker = app.clone();
     tauri::async_runtime::spawn(async move {
         let task = tokio::task::spawn_blocking(move || {
-            if guard::reconcile(&worker).is_err() {
+            if guard::reconcile(&worker, authorize_guard.then_some(stop_epoch)).is_err() {
                 return Ok(Status::ProtectionUnavailable);
             }
             reconcile(
@@ -158,8 +183,24 @@ fn start_reconciliation(
 const PROTECTION_UNAVAILABLE: &str = "KERNEL_PROTECTION_UNAVAILABLE";
 
 // The WebView can select a locale, never the contents of the consent dialog.
-fn disconnect_warning(language: &str) -> &'static str {
-    match language {
+fn disconnect_warning(language: &str) -> String {
+    let persistent = match language {
+        "zh" => "以后启动或重新开启 TUN 时保护仍将关闭，直到你在内核页恢复自动保护。",
+        "ja" => "カーネル画面で自動保護に戻すまで、再起動後も TUN の保護は無効です。",
+        "ko" => "커널 화면에서 자동 보호를 복원할 때까지 다시 시작해도 TUN 보호가 꺼진 상태로 유지됩니다.",
+        "ru" => "При следующих запусках защита TUN останется отключённой до восстановления автозащиты на странице ядра.",
+        "es" => "La protección de TUN seguirá desactivada al reiniciar hasta que restaures la protección automática en la página del núcleo.",
+        "fa" => "در اجراهای بعدی هم محافظت TUN خاموش می‌ماند تا محافظت خودکار را در صفحه هسته بازگردانید.",
+        "tk" => "Ýadro sahypasynda awtomatik goragy dikeldýänçäňiz, täzeden işe girizilende hem TUN goragy öçük galar.",
+        "my" => "ကာနယ်စာမျက်နှာတွင် အလိုအလျောက် ကာကွယ်မှုကို ပြန်မဖွင့်မချင်း ပြန်စချိန်တွင်လည်း TUN ကာကွယ်မှု ပိတ်ထားပါမည်။",
+        "ar" => "ستظل حماية TUN معطلة عند إعادة التشغيل حتى تستعيد الحماية التلقائية من صفحة النواة.",
+        "ur" => "کرنل کے صفحے پر خودکار تحفظ بحال کرنے تک دوبارہ آغاز پر بھی TUN کا تحفظ بند رہے گا۔",
+        "sw" => "Ulinzi wa TUN utabaki umezimwa hata ukianzisha upya hadi urejeshe ulinzi wa kiotomatiki kwenye ukurasa wa kiini.",
+        "tr" => "Çekirdek sayfasında otomatik korumayı geri yükleyene kadar TUN koruması yeniden başlatmalarda da kapalı kalır.",
+        "vi" => "Bảo vệ TUN sẽ vẫn tắt khi khởi động lại cho đến khi bạn khôi phục bảo vệ tự động trên trang nhân.",
+        _ => "Protection stays off on future starts, even when you enable TUN again, until you restore automatic protection on the kernel page.",
+    };
+    let warning = match language {
         "zh" => "要在本机解除 TUN 断线保护要求并继续启动吗？隧道断开时，流量可能绕过代理。",
         "ja" => "この端末で TUN 切断時の保護を必須とせずに起動を続けますか？トンネルが切断されると、通信がプロキシを経由しない場合があります。",
         "ko" => "이 기기에서 TUN 연결 해제 시 보호를 필수로 요구하지 않고 시작을 계속할까요? 터널 연결이 끊기면 트래픽이 프록시를 우회할 수 있습니다.",
@@ -174,7 +215,8 @@ fn disconnect_warning(language: &str) -> &'static str {
         "tr" => "Bu cihazda TUN bağlantısı koptuğunda koruma zorunluluğu kaldırılsın ve başlatmaya devam edilsin mi? Tünel bağlantısı koparsa trafik proxy üzerinden geçmeyebilir.",
         "vi" => "Bỏ yêu cầu bảo vệ khi TUN ngắt kết nối trên thiết bị này và tiếp tục khởi động? Nếu đường hầm bị ngắt, lưu lượng có thể không đi qua proxy.",
         _ => "Disable the TUN disconnect protection requirement on this device and resume startup? Traffic may bypass the proxy if the tunnel disconnects.",
-    }
+    };
+    format!("{warning}\n\n{persistent}")
 }
 
 #[tauri::command]
@@ -236,9 +278,150 @@ pub(crate) async fn release_disconnect_requirement(
         }
         drop(picker);
         if blocked {
-            start_reconciliation(&app, true, stop, None);
+            start_reconciliation(&app, true, stop, None, false);
         }
         Ok(true)
+    })
+    .await
+}
+
+fn save_automatic(
+    current: &mut crate::Settings,
+    persist: impl FnOnce(&crate::Settings) -> Result<(), String>,
+) -> Result<(), &'static str> {
+    if current.protect_during_disconnect != Some(false) {
+        return Err(guard::UNAVAILABLE);
+    }
+    let mut next = current.clone();
+    next.protect_during_disconnect = None;
+    persist(&next).map_err(|_io| guard::UNAVAILABLE)?;
+    *current = next;
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn restore_disconnect_protection(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    run: Option<crate::kernel::commands::ExpectedRun>,
+    expected_instance: u64,
+) -> Result<(), super::Issue> {
+    use super::{CoreState, Issue, Previews};
+    use crate::core_manager::core::{subscription, tun_manager, CORE_START_LOCK};
+    use crate::kernel::{commands::SessionHint, supervisor::network};
+
+    super::super::require_main(&window)?;
+    let stop = user_stop_count();
+    let picker = std::sync::Arc::clone(&app.state::<Previews>().picker)
+        .try_lock_owned()
+        .map_err(|_busy| Issue::Busy)?;
+    let start = CORE_START_LOCK.try_lock().map_err(|_busy| Issue::Busy)?;
+    let mode = subscription::lock_mode_for_user()
+        .await
+        .map_err(|_busy| Issue::Busy)?;
+    super::super::worker(move || {
+        let _locks = (picker, start, mode);
+        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(3))
+            .map_err(|_busy| Issue::Busy)?;
+        let state = app.state::<CoreState>();
+        let settings = app.state::<crate::SettingsState>();
+        let revision = network::awake_revision().ok_or(Issue::Stale)?;
+        let current = || {
+            if user_stopped_since(stop)
+                || !network::awake_at(revision)
+                || super::super::require_main(&window).is_err()
+                || tun_manager::is_tun_toggling()
+                || !app.state::<Startup>().can_enter()
+                || !settings
+                    .0
+                    .try_lock()
+                    .is_ok_and(|s| s.protect_during_disconnect == Some(false))
+            {
+                return false;
+            }
+            let Ok(core) = state.0.try_lock() else {
+                return false;
+            };
+            if core.instance_revision() != expected_instance {
+                return false;
+            }
+            match (&run, SessionHint::sample(&core)) {
+                (None, Some(SessionHint::Stopped)) => {
+                    core.last_port().is_none() && core.extension_session().is_none()
+                }
+                (Some(expected), Some(SessionHint::Active { run })) => expected.matches(run),
+                _ => false,
+            }
+        };
+        if !current() || (run.is_none() && !stopped_reset_allowed(&app)) {
+            return Err(Issue::Stale);
+        }
+        let mut device = None;
+        #[cfg(any(windows, target_os = "macos"))]
+        let mut tunnel = None;
+        if run.is_some() {
+            let core = state.0.try_lock().map_err(|_busy| Issue::Busy)?;
+            let child = core.process().ok_or(Issue::Stale)?;
+            let peer = child.primary_peer(core.run_ref().ok_or(Issue::Stale)?);
+            let owner = child.identity().ok_or(Issue::Stale)?;
+            let observed = core.runtime_facts().tun_enabled.confirmed();
+            #[cfg(target_os = "linux")]
+            let controller = core
+                .extension_session()
+                .is_none()
+                .then(|| (core.last_port(), core.last_secret().to_owned()));
+            drop(core);
+            #[cfg(target_os = "linux")]
+            let observed = match controller {
+                Some((port, secret)) if peer.current() => {
+                    crate::prism::pipeline::confirmed_tun_enabled(
+                        port.ok_or(Issue::Stale)?,
+                        &secret,
+                    )
+                }
+                Some(_) => return Err(Issue::Stale),
+                None => observed,
+            };
+            if observed.ok_or(Issue::Unavailable)? {
+                if !peer.current() {
+                    return Err(Issue::Stale);
+                }
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    if !tokio::runtime::Handle::current().block_on(peer.tunnel_current()) {
+                        return Err(Issue::Unconfirmed);
+                    }
+                    tunnel = Some(peer);
+                }
+                device = Some(owner);
+            }
+        }
+        let confirm = || {
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                tunnel.is_some_and(|peer| {
+                    tokio::runtime::Handle::current().block_on(peer.tunnel_current())
+                })
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                cfg!(target_os = "linux")
+            }
+        };
+        guard::restore_automatic(&app, device, current, confirm, || {
+            let mut current = settings.0.try_lock().map_err(|_busy| guard::UNAVAILABLE)?;
+            if run.is_some() && device.is_none() && current.tun_enabled == Some(true) {
+                return Err(guard::UNAVAILABLE);
+            }
+            save_automatic(&mut current, |next| crate::persist_settings(&app, next))?;
+            if run.is_none() && current.requires_system_guard() {
+                app.state::<Startup>()
+                    .0
+                    .send_replace(Status::ProtectionUnavailable);
+            }
+            Ok(())
+        })
+        .map_err(|_error| Issue::Unavailable)
     })
     .await
 }
@@ -721,7 +904,7 @@ pub(crate) async fn retry_host(
     }) {
         return Err(HOST_REQUIRED.to_owned());
     }
-    start_reconciliation(app, true, stop, Some(expected));
+    start_reconciliation(app, true, stop, Some(expected), false);
     let _ordinary = settled(gate.0.subscribe(), false).await;
     if user_stopped_since(stop) || !matches!(*gate.0.borrow(), Status::Extension | Status::Ordinary)
     {
@@ -1264,6 +1447,7 @@ mod tests {
     #[test]
     fn disconnect_warning_accepts_only_known_locales() {
         let english = disconnect_warning("en");
+        assert!(english.contains("future starts"));
         assert_eq!(disconnect_warning("zh\nOK"), english);
         assert_eq!(disconnect_warning(""), english);
         for lang in [
@@ -1272,9 +1456,31 @@ mod tests {
             let warning = disconnect_warning(lang);
             assert_ne!(warning, english);
             assert!(warning.contains("TUN"));
+            assert!(warning.contains("\n\n"));
         }
         let chinese = disconnect_warning("zh");
         assert!(chinese.contains("本机") && chinese.contains("绕过代理"));
+    }
+
+    #[test]
+    fn automatic_protection_survives_reopen_and_failed_writes_do_not_publish() {
+        let gate = Startup::default();
+        gate.0.send_replace(Status::Stopped);
+        let mut settings = crate::Settings {
+            tun_enabled: Some(true),
+            ..Default::default()
+        };
+        gate.release_requirement(&mut settings, |_| Ok(())).unwrap();
+        let reopen = |s: &crate::Settings| {
+            serde_json::from_value::<crate::Settings>(serde_json::to_value(s).unwrap()).unwrap()
+        };
+        settings = reopen(&settings);
+        assert!(!settings.requires_system_guard());
+        assert!(save_automatic(&mut settings, |_| Err("io".to_owned())).is_err());
+        assert_eq!(settings.protect_during_disconnect, Some(false));
+        save_automatic(&mut settings, |_| Ok(())).unwrap();
+        assert!(reopen(&settings).requires_system_guard());
+        assert!(save_automatic(&mut settings, |_| panic!("stale")).is_err());
     }
 
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]

@@ -3473,9 +3473,14 @@ async fn start_core_locked(
     #[cfg(target_os = "linux")]
     if linux_tun || crate::kernel::guard::pending() {
         let host = app.clone();
-        tokio::task::spawn_blocking(move || crate::kernel::guard::ensure(&host, linux_tun))
-            .await
-            .map_err(|_worker| crate::kernel::guard::UNAVAILABLE)??;
+        let ready = tokio::task::spawn_blocking(move || {
+            crate::kernel::guard::ensure_with(&host, linux_tun, false)
+        })
+        .await;
+        if !matches!(ready, Ok(Ok(()))) {
+            crate::kernel::prepared::native::startup::protection_required(&app);
+            return Err(crate::kernel::guard::UNAVAILABLE.to_owned());
+        }
     }
     // In macOS TUN mode, the running mihomo is root-owned and cannot be killed by
     // ordinary child cleanup, and holds the port until restart_core_as_root runs.
@@ -4390,11 +4395,10 @@ pub async fn start_core(
         window.label(),
         &window.url().map_err(|_url| "denied")?,
     );
-    let resume = explicit_start == Some(true)
-        && main
-        && !startup::retry_protection(&app, stop)
-        && !startup::is_ordinary(&app);
-    if resume && startup::retry_host(&window, &app, stop).await? {
+    let explicit = explicit_start == Some(true) && main;
+    let recovered = explicit && startup::retry_protection(&app, stop).await?;
+    let resume = explicit && !startup::is_ordinary(&app);
+    if recovered || (resume && startup::retry_host(&window, &app, stop).await?) {
         let slot = app.state::<CoreState>();
         let core = slot.0.lock().map_err(|_lock| CORE_START_SUPERSEDED)?;
         let run = core.run_ref().ok_or(CORE_START_SUPERSEDED)?;

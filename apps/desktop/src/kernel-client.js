@@ -100,6 +100,19 @@ export async function releaseDisconnectRequirement(language) {
     return await invoke(COMMANDS.RELEASE_DISCONNECT_REQUIREMENT, { language }) === true;
 }
 
+export async function restoreDisconnectProtection() {
+    const session = currentKernelSession();
+    const info = session?.info;
+    if (!info || info.disconnectProtection !== 'disabled' || info.runtimeUnconfirmed
+        || coreReplacementInProgress() || readingKernelSession()) throw new Error('Stale kernel session');
+    const run = info.run;
+    if (!validRun(run) && !confirmedStopped(info)) throw new Error('Unconfirmed kernel session');
+    const expectedInstance = run ? run.instance : await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION);
+    if (!Number.isSafeInteger(expectedInstance) || expectedInstance < 0 || session !== currentKernelSession()
+        || coreReplacementInProgress() || readingKernelSession()) throw new Error('Stale kernel session');
+    await invoke(COMMANDS.RESTORE_DISCONNECT_PROTECTION, { run, expectedInstance });
+}
+
 /** @param {string} language */
 export async function acceptOrdinaryStart(language) {
     return await invoke(COMMANDS.ACCEPT_ORDINARY_START, { language }) === true;

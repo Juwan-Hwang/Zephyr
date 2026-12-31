@@ -48,11 +48,22 @@ export function initKernelStatus() {
     if (!root) return;
     const release = root.querySelector('#kernel-release-guard');
     const onRelease = async () => {
-        if (!(release instanceof HTMLButtonElement) || release.disabled) return;
+        if (!(release instanceof HTMLButtonElement) || release.disabled || release.hidden) return;
+        const restore = release.dataset.i18n === 'kernelProtectionRestore';
         release.disabled = true;
         try {
             const client = await import('../../kernel-client.js');
-            if (await client.releaseDisconnectRequirement(appStore.get('currentLang'))) await client.refreshKernelSession();
+            if (restore) {
+                try {
+                    await client.restoreDisconnectProtection();
+                } finally {
+                    // A failed host cleanup can leave a pending protection marker.
+                    await client.refreshKernelSession();
+                }
+                return;
+            }
+            if (!await client.releaseDisconnectRequirement(appStore.get('currentLang'))) return;
+            await client.refreshKernelSession();
         } catch {
             showNotification(t('kernelExtOperationError'), 'error');
         } finally {
@@ -62,7 +73,12 @@ export function initKernelStatus() {
     release?.addEventListener('click', onRelease);
     const render = () => {
         const info = appStore.get('kernelInfo');
-        if (release instanceof HTMLButtonElement) release.hidden = !['system', 'required_unavailable'].includes(info?.disconnectProtection);
+        if (release instanceof HTMLButtonElement) {
+            const key = info?.disconnectProtection === 'disabled' ? 'kernelProtectionRestore' : 'kernelProtectionRelease';
+            release.hidden = !['system', 'required_unavailable', 'disabled'].includes(info?.disconnectProtection);
+            release.dataset.i18n = key;
+            release.textContent = t(key);
+        }
         const protection = info?.disconnectProtection === 'required_unavailable' ? t('kernelProtectionBlocked')
             : info?.disconnectProtection === 'system' ? t('stateOn')
             : info?.disconnectProtection === 'automatic' ? t('kernelProtectionAuto')

@@ -4,7 +4,7 @@ import { locales } from '../../locale.js';
 import { appStore } from '../state.js';
 import { initKernelStatus, kernelStatus } from './status.js';
 
-vi.mock('../../kernel-client.js', () => ({ releaseDisconnectRequirement: vi.fn(), refreshKernelSession: vi.fn() }));
+vi.mock('../../kernel-client.js', () => ({ releaseDisconnectRequirement: vi.fn(), restoreDisconnectProtection: vi.fn(), refreshKernelSession: vi.fn() }));
 
 const live = {
     families: [{ kind: 'mihomo', displayName: 'Mihomo' }, { kind: 'sing-box', displayName: 'sing-box' }],
@@ -80,6 +80,14 @@ it('only refreshes protection after a single native confirmation', async () => {
     expect(client.refreshKernelSession).not.toHaveBeenCalled();
     button.click();
     await vi.waitFor(() => expect(client.refreshKernelSession).toHaveBeenCalledOnce());
+    appStore.set('kernelInfo', { ...live, disconnectProtection: 'disabled' });
+    expect(button.hidden).toBe(false);
+    expect(button.textContent).toBe(translations[currentLang].kernelProtectionRestore);
+    button.click();
+    button.click();
+    await vi.waitFor(() => expect(client.refreshKernelSession).toHaveBeenCalledTimes(2));
+    expect(client.restoreDisconnectProtection).toHaveBeenCalledOnce();
+    expect(client.releaseDisconnectRequirement).toHaveBeenCalledTimes(2);
 });
 
 it('replaces metadata together on session updates and repaints translated labels without IPC', () => {

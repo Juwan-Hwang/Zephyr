@@ -393,7 +393,12 @@ pub(super) fn control(action: GuardAction, active: Option<&Launch>) -> Result<bo
     let _lock = LOCK.lock().map_err(|_lock| ErrorCode::Internal)?;
     let engine = Engine::open()?;
     match action {
-        GuardAction::Release => engine.replace(false, None, None),
+        GuardAction::Release => {
+            if let Some(run) = active {
+                *run.attached.lock().map_err(|_lock| ErrorCode::Internal)? = None;
+            }
+            engine.replace(false, None, None)
+        }
         GuardAction::Verify => engine.verify(),
         GuardAction::Arm => match active {
             None => engine.replace(true, None, None),

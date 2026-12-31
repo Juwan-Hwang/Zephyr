@@ -137,6 +137,24 @@ it.each([true, false])('binds a stopped TUN reset to the original instance (stil
     }
 });
 
+it.each([true, false])('binds automatic protection to the visible session (stopped=%s)', async stopped => {
+    const session = live();
+    session.info.disconnectProtection = 'disabled';
+    if (stopped) {
+        session.info.run = null;
+        session.info.evidence = { level: 'stopped' };
+        session.controller = null;
+    }
+    const { client, invoke } = await setup(session);
+    if (stopped) invoke.mockResolvedValueOnce(7);
+    invoke.mockRejectedValueOnce('denied');
+    await expect(client.restoreDisconnectProtection()).rejects.toBeDefined();
+    expect(invoke).toHaveBeenLastCalledWith('restore_disconnect_protection', {
+        run: stopped ? null : run, expectedInstance: stopped ? 7 : run.instance,
+    });
+    expect(client.currentKernelSession().info.disconnectProtection).toBe('disabled');
+});
+
 it('requests a localized host decision without supplying the warning or consent', async () => {
     const { client, invoke } = await setup();
     invoke.mockResolvedValueOnce('true').mockResolvedValueOnce(true);
