@@ -349,7 +349,7 @@ pub(crate) async fn restore_disconnect_protection(
                 (None, Some(SessionHint::Stopped)) => {
                     core.last_port().is_none() && core.extension_session().is_none()
                 }
-                (Some(expected), Some(SessionHint::Active { run })) => expected.matches(run),
+                (Some(expected), Some(SessionHint::Active { run: live })) => expected.matches(live),
                 _ => false,
             }
         };
@@ -364,7 +364,7 @@ pub(crate) async fn restore_disconnect_protection(
             let child = core.process().ok_or(Issue::Stale)?;
             let peer = child.primary_peer(core.run_ref().ok_or(Issue::Stale)?);
             let owner = child.identity().ok_or(Issue::Stale)?;
-            let observed = core.runtime_facts().tun_enabled.confirmed();
+            let published = core.runtime_facts().tun_enabled.confirmed();
             #[cfg(target_os = "linux")]
             let controller = core
                 .extension_session()
@@ -380,8 +380,10 @@ pub(crate) async fn restore_disconnect_protection(
                     )
                 }
                 Some(_) => return Err(Issue::Stale),
-                None => observed,
+                None => published,
             };
+            #[cfg(not(target_os = "linux"))]
+            let observed = published;
             if observed.ok_or(Issue::Unavailable)? {
                 if !peer.current() {
                     return Err(Issue::Stale);
@@ -409,12 +411,14 @@ pub(crate) async fn restore_disconnect_protection(
             }
         };
         guard::restore_automatic(&app, device, current, confirm, || {
-            let mut current = settings.0.try_lock().map_err(|_busy| guard::UNAVAILABLE)?;
-            if run.is_some() && device.is_none() && current.tun_enabled == Some(true) {
+            let mut policy = settings.0.try_lock().map_err(|_busy| guard::UNAVAILABLE)?;
+            if run.is_some() && device.is_none() && policy.tun_enabled == Some(true) {
                 return Err(guard::UNAVAILABLE);
             }
-            save_automatic(&mut current, |next| crate::persist_settings(&app, next))?;
-            if run.is_none() && current.requires_system_guard() {
+            save_automatic(&mut policy, |next| crate::persist_settings(&app, next))?;
+            let blocked = run.is_none() && policy.requires_system_guard();
+            drop(policy);
+            if blocked {
                 app.state::<Startup>()
                     .0
                     .send_replace(Status::ProtectionUnavailable);

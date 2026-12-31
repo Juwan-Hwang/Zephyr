@@ -208,7 +208,7 @@ fn confirm_tun_patch(
     };
     publish(None)?;
     let mut actual = read();
-    if let Some(bind) = bind {
+    if let Some(bind_device) = bind {
         // A controller observation alone cannot confirm protected traffic.
         // Complete the retry here even if the originating WebView has gone.
         actual = actual.or_else(read);
@@ -220,12 +220,13 @@ fn confirm_tun_patch(
             core.process()
                 .and_then(crate::kernel::supervisor::ManagedChild::identity)
         };
-        if bind(actual.unwrap_or(false), owner).is_err() || actual.is_none() {
+        if bind_device(actual.unwrap_or(false), owner).is_err() || actual.is_none() {
             let mut core = crate::backend_event::lock_best_effort(&state.0);
             if core.run_ref() != Some(expected) {
                 return Err(TUN_RETIRED.to_owned());
             }
             core.mark_runtime_reload_unconfirmed();
+            drop(core);
             return Err(TUN_UNKNOWN.to_owned());
         }
     }

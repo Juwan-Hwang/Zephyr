@@ -1302,8 +1302,8 @@ pub(crate) async fn update_config(
         Ok(res) => {
             let status = res.status();
             if reload_unconfirmed {
-                hot_reload_message =
-                    "Reload confirmation failed; restart the core before retrying".to_owned();
+                "Reload confirmation failed; restart the core before retrying"
+                    .clone_into(&mut hot_reload_message);
             } else if status.is_success() {
                 hot_reload_success = true;
                 // The listener the core reports after the reload: the run
