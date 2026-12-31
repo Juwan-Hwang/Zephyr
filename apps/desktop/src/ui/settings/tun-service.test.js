@@ -4,11 +4,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 vi.mock('../../api.js', () => ({ invoke: vi.fn(), setSecret: vi.fn() }));
 vi.mock('../../websocket.js', () => ({ setWsSecret: vi.fn() }));
 vi.mock('../notifications.js', () => ({ showNotification: vi.fn(), showConfirmModal: vi.fn() }));
-vi.mock('../tun.js', () => ({ restartOnCurrentProfile: vi.fn().mockResolvedValue({ secret: 'new' }) }));
 
 import { invoke, setSecret } from '../../api.js';
 import { showNotification, showConfirmModal } from '../notifications.js';
-import { restartOnCurrentProfile } from '../tun.js';
 import { translations } from '../../i18n.js';
 import { appStore } from '../state.js';
 import { Bus, Events } from '../events.js';
@@ -87,6 +85,7 @@ describe('settings: the TUN service row', () => {
         initTunServiceSetting();
         await settle();
         expect(row.state.textContent).toBe(t[key]);
+        expect(mInvoke).toHaveBeenCalledWith('get_tun_service_status', { passive: true });
         expect(row.state.dataset.i18n).toBe(key);
         expect(row.install.classList.contains('hidden')).toBe(!canInstall);
         expect(row.uninstall.classList.contains('hidden')).toBe(!canRemove);
@@ -186,7 +185,9 @@ describe('settings: the TUN service row', () => {
         await settle();
         expect(mConfirm).toHaveBeenCalledWith(t.tunServiceTitle, t.tunServiceUninstallConfirm, { danger: true, confirmText: t.tunServiceUninstallAction });
         expect(mNotify).toHaveBeenCalledWith(t.tunServiceUninstalled, 'success');
-        expect(vi.mocked(restartOnCurrentProfile)).not.toHaveBeenCalled();
+        expect(mInvoke.mock.calls.map(([command]) => command)).toEqual([
+            'get_tun_service_status', 'uninstall_tun_service', 'get_tun_service_status',
+        ]);
         expect(vi.mocked(setSecret)).not.toHaveBeenCalled();
         expect(row.state.textContent).toBe(t.tunServiceStateNotInstalled);
         expect(row.uninstall.classList.contains('hidden')).toBe(true);
@@ -204,7 +205,7 @@ describe('settings: the TUN service row', () => {
         row.uninstall.click();
         await settle();
         expect(mInvoke).toHaveBeenCalledWith('uninstall_tun_service');
-        expect(vi.mocked(restartOnCurrentProfile)).not.toHaveBeenCalled();
+        expect(mInvoke).toHaveBeenCalledTimes(3);
     });
 
     it('holds the network lock while it changes the service, and waits for no other change', async () => {
@@ -240,7 +241,9 @@ describe('settings: the TUN service row', () => {
         row.install.click();
         await settle();
         expect(mNotify).toHaveBeenCalledWith(t.tunWindowsServiceFailed, 'error');
-        expect(vi.mocked(restartOnCurrentProfile)).not.toHaveBeenCalled();
+        expect(mInvoke.mock.calls.map(([command]) => command)).toEqual([
+            'get_tun_service_status', 'install_tun_service', 'get_tun_service_status',
+        ]);
     });
 
     it('leaves the core alone after a failure that stopped nothing', async () => {
@@ -256,7 +259,7 @@ describe('settings: the TUN service row', () => {
         row.uninstall.click();
         await settle();
         expect(mNotify).toHaveBeenCalledWith(t.tunServiceUninstallFailed, 'error');
-        expect(vi.mocked(restartOnCurrentProfile)).not.toHaveBeenCalled();
+        expect(mInvoke).toHaveBeenCalledTimes(3);
     });
 
     it('follows an install made from the TUN switch', async () => {

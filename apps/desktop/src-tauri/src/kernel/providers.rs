@@ -824,7 +824,7 @@ mod tests {
             source: text.into(),
             controller_port: 19090,
             launch: Launch::default(),
-            secret: "abcdefghijklmnopqrstuvwxyz012345".to_owned(),
+            secret: crate::core_manager::core::core_process::generate_secret(),
             approved_native_revision: None,
             speed: None,
             selections: Selections::default(),

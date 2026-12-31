@@ -25,6 +25,7 @@ pub mod global_shortcut;
 pub mod kernel;
 pub mod minisign_verify;
 pub mod network_coordinator;
+pub mod notices;
 pub mod os_notification;
 pub mod prism;
 pub mod process_icon;
@@ -236,6 +237,9 @@ pub(crate) struct Settings {
     /// means the default, on.
     #[serde(default)]
     sys_proxy_bypass_local: Option<bool>,
+    /// Receive official notices; `None` means the default, on.
+    #[serde(default)]
+    notices_enabled: Option<bool>,
     // --- Global user preferences (applied to all profiles) ---
     /// Proxy mode: rule, global, or direct.
     #[serde(default)]
@@ -1877,6 +1881,8 @@ fn save_settings(
     // The system proxy bypass list is saved by its own dialog as a patch.
     next.sys_proxy_bypass.clone_from(&guard.sys_proxy_bypass);
     next.sys_proxy_bypass_local = guard.sys_proxy_bypass_local;
+    // The official notices switch saves itself as a patch.
+    next.notices_enabled = guard.notices_enabled;
     // DNS choices and server edits also use patch_settings. An unrelated
     // full snapshot must not restore the values from before those edits.
     next.dns_rewrite_enabled = guard.dns_rewrite_enabled;
@@ -2000,6 +2006,7 @@ async fn patch_settings(app: tauri::AppHandle, patch: serde_json::Value) -> Resu
 }
 
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri deserializes the argument list by value.
 fn find_reserved_core_arg(args: Vec<String>) -> Option<String> {
     match zephyr_kernel::mihomo::DESCRIPTOR.filter_custom_args(&args) {
         Err(zephyr_kernel::LaunchError::BlockedArgument(flag)) => Some(flag),
@@ -2091,6 +2098,7 @@ fn patch_settings_blocking(
             "show_exit_ip",
             "speed_test_enabled",
             "sys_proxy_bypass_local",
+            "notices_enabled",
         ] {
             if let Some(value) = map.get(field) {
                 if !value.is_boolean() && !value.is_null() {
@@ -2201,6 +2209,7 @@ fn patch_settings_blocking(
             }
         }
         patch_field!(sys_proxy_bypass_local);
+        patch_field!(notices_enabled);
         // A non-null mode was already rejected during validation, so only an
         // explicit null (Restore Defaults) reaches here: it is an intentional
         // preference reset, not a live mode change. Live mode changes go
@@ -3717,6 +3726,7 @@ pub fn run() {
             get_latest_client_versions,
             get_latest_client_version,
             update_client,
+            notices::fetch_notices,
             fetch_text,
             core_manager::core::tun_manager::restart_core_as_root_cmd,
             set_tun_enabled,

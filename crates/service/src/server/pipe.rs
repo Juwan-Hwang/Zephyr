@@ -151,9 +151,9 @@ fn client(pipe: HANDLE, sid: &str) -> Option<OwnedHandle> {
     Some(process)
 }
 
-fn serve(pipe: OwnedHandle) {
-    let raw = token::raw(&pipe);
-    let Ok(pipe) = Pipe::new(std::fs::File::from(pipe)) else {
+fn serve(handle: OwnedHandle) {
+    let raw = token::raw(&handle);
+    let Ok(pipe) = Pipe::new(std::fs::File::from(handle)) else {
         return;
     };
     let mut reader = BufReader::new(pipe);

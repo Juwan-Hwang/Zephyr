@@ -219,8 +219,8 @@ function lockScroll() {
  * Unlock body scroll.
  */
 function unlockScroll() {
-    // The update dialog sits under the shared modal and keeps its own lock.
-    document.body.style.overflow = document.getElementById('update-dialog') ? 'hidden' : '';
+    // A notes dialog (update or notice) sits under the shared modal and keeps its own lock.
+    document.body.style.overflow = document.querySelector('[data-notes-dialog]') ? 'hidden' : '';
 }
 
 /**

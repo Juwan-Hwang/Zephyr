@@ -114,3 +114,54 @@ export function isRemoteNewer(remote, local) {
   // Both have prerelease: compare identifiers
   return comparePrerelease(r.prerelease, l.prerelease) > 0;
 }
+
+/**
+ * Compare two versions by SemVer precedence: positive when `a` is newer,
+ * negative when older, 0 when equal. A leading "v" is ignored.
+ * @param {string} a
+ * @param {string} b
+ * @returns {number}
+ */
+export function compareVersions(a, b) {
+  const na = normalizeVersion(a);
+  const nb = normalizeVersion(b);
+  if (isRemoteNewer(na, nb)) return 1;
+  if (isRemoteNewer(nb, na)) return -1;
+  return 0;
+}
+
+const COMPARATOR = /^(>=|<=|>|<|=)?(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/;
+
+/**
+ * Whether `version` lies in `range`. A range is comparators separated by
+ * spaces, all of which must hold (">=1.2.0 <2.6.5"); "||" separates
+ * alternatives. An empty range or "*" matches every version. A range that
+ * can't be read matches nothing, so a typo never widens who a check reaches.
+ * @param {string} version
+ * @param {string | null | undefined} range
+ * @returns {boolean}
+ */
+export function satisfiesRange(version, range) {
+  if (range == null) return true;
+  const text = String(range).trim();
+  if (!text || text === '*') return true;
+  const v = normalizeVersion(version);
+  if (!/^\d+\.\d+\.\d+/.test(v)) return false;
+  return text.split('||').some((alt) => {
+    const parts = alt.trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) return false;
+    return parts.every((part) => {
+      if (part === '*') return true;
+      const m = COMPARATOR.exec(part);
+      if (!m) return false;
+      const cmp = compareVersions(v, m[2]);
+      switch (m[1]) {
+        case '>=': return cmp >= 0;
+        case '<=': return cmp <= 0;
+        case '>': return cmp > 0;
+        case '<': return cmp < 0;
+        default: return cmp === 0;
+      }
+    });
+  });
+}

@@ -2135,8 +2135,9 @@ pub(crate) mod tests {
             fs::write(&local, rules)?;
             BTreeMap::from([("local.yaml".to_owned(), Sha256::digest(rules).into())])
         };
+        let credential = crate::core_manager::core::core_process::generate_secret();
         let (profile, secret, config) = if let Some(blocked) = protected {
-            let secret = "abcdefghijklmnopqrstuvwxyz012345";
+            let secret = credential.as_str();
             let text = format!("external-controller: 127.0.0.1:{port}\nsecret: {secret}\nmixed-port: {}\nallow-lan: false\nprofile: {{store-selected: false}}\nmode: rule\nproxies: [{{name: Other, type: http, server: {}, port: {}}}]\nproxy-groups: [{{name: Route, type: select, proxies: [Other,DIRECT]}}]\nrule-providers: {{local: {{type: file, behavior: domain, path: ./local.yaml}}}}\nrules: ['RULE-SET,local,REJECT','DST-PORT,{blocked},REJECT','NETWORK,UDP,REJECT','MATCH,Route']\n", proxy.port, other.ip(), other.port());
             let profile = if switch_local_rule.is_some() {
                 "test.yaml"

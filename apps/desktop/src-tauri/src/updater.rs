@@ -92,7 +92,7 @@ fn error_chain(e: &reqwest::Error) -> String {
 /// `ALL_PROXY` value can be set by unrelated local software, and the loopback
 /// drain request in particular must not be routable through one.
 #[derive(Clone)]
-struct UpdateClients {
+pub(crate) struct UpdateClients {
     direct: reqwest::Client,
     via_core: Option<reqwest::Client>,
 }
@@ -195,7 +195,11 @@ impl UpdateClients {
 
     /// [`Self::get_text`] with a tighter body cap, so a small document (a
     /// signature) stops reading at its own limit instead of the metadata one.
-    async fn get_text_capped(&self, url: &str, max_bytes: usize) -> Result<String, String> {
+    pub(crate) async fn get_text_capped(
+        &self,
+        url: &str,
+        max_bytes: usize,
+    ) -> Result<String, String> {
         let response = self.get(url).await?;
         let status = response.status();
         if !status.is_success() {
@@ -586,7 +590,7 @@ async fn build_github_client(app: &tauri::AppHandle) -> Result<UpdateClients, St
 /// server that keeps trickling data never trips the per-read timeout, so
 /// `get_latest_version` would sit there for the whole asset budget before
 /// falling back to another source. A minute is generous for this traffic.
-async fn build_metadata_client(app: &tauri::AppHandle) -> Result<UpdateClients, String> {
+pub(crate) async fn build_metadata_client(app: &tauri::AppHandle) -> Result<UpdateClients, String> {
     build_update_clients(app, || {
         reqwest::Client::builder()
             .user_agent(format!("Zephyr/{}", env!("CARGO_PKG_VERSION")))
@@ -1152,7 +1156,13 @@ async fn fetch_core_binary(
     let temp_exe_path = core_dir.join(format!("{}_{temp_suffix}.tmp", plan.install_name));
     let extracted = run_blocking("Core extraction", {
         let (archive, exe) = (archive_path.clone(), temp_exe_path.clone());
-        move || extract_core_binary(&archive, &exe, &plan)
+        move || {
+            extract_core_binary(&archive, &exe, &plan)?;
+            if let Some(pin) = plan.files.get(plan.install_name) {
+                verify_sha256(&exe, pin.as_str())?;
+            }
+            Ok::<_, String>(())
+        }
     })
     .await;
     let _ = tokio::fs::remove_file(&archive_path).await;
@@ -1184,6 +1194,41 @@ async fn admit_core_update<'a>(
     Ok(guard)
 }
 
+const PIN_REQUIRED: &str = "Protected TUN requires the Mihomo build shipped with Zephyr. Update Zephyr before replacing the core.";
+
+fn check_update_policy(
+    pinned: bool,
+    guard_required: bool,
+    configured_tun: Option<bool>,
+    running_tun: Option<bool>,
+) -> Result<(), &'static str> {
+    if !pinned && (guard_required || configured_tun == Some(true) || running_tun == Some(true)) {
+        return Err(PIN_REQUIRED);
+    }
+    Ok(())
+}
+
+fn require_compatible_core(app: &tauri::AppHandle, pinned: bool) -> Result<(), String> {
+    let (guard, tun) = {
+        let state = app.state::<crate::SettingsState>();
+        let settings = state.0.try_lock().map_err(|_lock| PIN_REQUIRED)?;
+        (settings.requires_system_guard(), settings.tun_enabled)
+    };
+    let runtime = app
+        .state::<CoreState>()
+        .0
+        .try_lock()
+        .map_err(|_lock| PIN_REQUIRED)?
+        .runtime_facts();
+    check_update_policy(
+        pinned,
+        guard || crate::kernel::guard::pending(),
+        tun,
+        runtime.tun_enabled.confirmed(),
+    )
+    .map_err(str::to_owned)
+}
+
 async fn update_core_inner(
     window: Window,
     state: State<'_, CoreState>,
@@ -1202,6 +1247,10 @@ async fn update_core_inner(
     );
 
     let plan = resolve_install(app, &url).await?;
+    // Only the embedded channel binds the unpacked executable. A release
+    // archive digest alone cannot authorize the privileged host to run it.
+    let pinned = plan.files.contains_key(plan.install_name);
+    require_compatible_core(app, pinned)?;
     let target_version = plan.version.raw.clone();
     require_upgrade(app, &target_version).await?;
     let paths = core_manager::ensure_app_storage(app)?;
@@ -1255,6 +1304,8 @@ async fn update_core_inner(
     let app_for_stop = app.clone();
     let stop_res = tokio::task::spawn_blocking(move || {
         let stop_state = app_for_stop.state::<CoreState>();
+        // TUN may have been enabled while the download waited for the start lock.
+        require_compatible_core(&app_for_stop, pinned)?;
         #[cfg(any(windows, target_os = "macos"))]
         core_manager::core::core_process::require_local_replacement(&app_for_stop, &stop_state)?;
         core_manager::stop_core_inner(&app_for_stop, &stop_state)
@@ -2358,6 +2409,22 @@ async fn update_client_inner(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpinned_update_never_displaces_a_protected_or_tun_core() {
+        assert_eq!(check_update_policy(false, false, None, Some(false)), Ok(()));
+        for (guard, configured, live) in [
+            (true, None, None),
+            (false, Some(true), None),
+            (false, Some(false), Some(true)),
+        ] {
+            assert_eq!(
+                check_update_policy(false, guard, configured, live),
+                Err(PIN_REQUIRED)
+            );
+            assert_eq!(check_update_policy(true, guard, configured, live), Ok(()));
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]

@@ -103,6 +103,7 @@ import { initKernelPreferences } from './kernel/preferences.js';
 import { initRoutedGroups } from './kernel/routed.js';
 import { initKernelExtensions } from './kernel/extensions.js';
 import { initSpeedSettings, afterSpeedSettingsReset, speedSettingsResetToken } from './settings/speed-settings.js';
+import { initNoticesToggle } from './notices.js';
 import { initTunnelSettings } from './settings/tunnels.js';
 import { applyFailover, applySmart, applyAutoTest, readSmartState, readAutoTestEnabled, shownFailover, queueSmartConfigWrite, smartEnabledOf } from './settings/auto-switch.js';
 import { initSubscriptionSettings, keepFallbackProfile } from './settings/subscriptions.js';
@@ -2407,6 +2408,9 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
 
     // ---- Latency test address + download speed test (settings/speed-settings.js) ----
     registerCleanup(initSpeedSettings());
+
+    // ---- Receive official notices (ui/notices.js) ----
+    registerCleanup(initNoticesToggle());
 
     // ---- Theme + Opacity (delegated to settings/theme.js) ----
     const _themeApi = initThemeSettings({

@@ -165,7 +165,7 @@ mod tests {
             Supervisor::spawn_bundled(Command::new(home.join("missing")), Some(&pool)).is_err()
         );
         pool.check()?;
-        let child = Supervisor::spawn_bundled(Command::new("/bin/true"), Some(&pool))?;
+        let child = Supervisor::spawn_bundled(Command::new("/usr/bin/true"), Some(&pool))?;
         child.terminate()?;
         assert!(pool.reserve().is_err());
         Ok(())

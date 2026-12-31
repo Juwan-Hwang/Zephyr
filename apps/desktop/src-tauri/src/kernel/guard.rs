@@ -57,7 +57,7 @@ pub(crate) fn reconcile(app: &AppHandle, retry: Option<u64>) -> Result<(), &'sta
         #[cfg(target_os = "linux")]
         if let Some(stop) = retry {
             let path = crate::core_manager::core::core_process::get_core_exe_path(app)
-                .map_err(|_| UNAVAILABLE)?;
+                .map_err(|_path| UNAVAILABLE)?;
             if needs_inspector(&path) {
                 checked_host(
                     true,
@@ -112,6 +112,12 @@ pub(crate) fn ensure_with(
     let _lock = SERIAL.lock().map_err(|_lock| UNAVAILABLE)?;
     if !pending() && !wanted(app, enabling)? {
         return Ok(());
+    }
+    // An ordinary update can predate the user's first protected TUN launch.
+    // Reject an incompatible installation before arming a new system block.
+    #[cfg(target_os = "linux")]
+    if enabling {
+        crate::core_manager::core::core_process::check_protected_core(app)?;
     }
     if armed() && verify().is_ok() {
         return Ok(());
@@ -358,7 +364,7 @@ pub(crate) use platform::inspect;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn inspector_ready(interactive: bool) -> Result<(), &'static str> {
-    platform::ready(interactive).map_err(|_| UNAVAILABLE)
+    platform::ready(interactive).map_err(|_host| UNAVAILABLE)
 }
 
 #[cfg(target_os = "linux")]
@@ -495,15 +501,15 @@ mod platform {
         result
     }
 
-    fn exchange(action: LinuxGuard) -> io::Result<()> {
-        if roundtrip::<LinuxGuard>(&action)? != action {
+    fn exchange(action: &LinuxGuard) -> io::Result<()> {
+        if roundtrip::<LinuxGuard>(action)? != *action {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(())
     }
 
     pub(super) fn request(action: GuardAction) -> io::Result<()> {
-        exchange(match action {
+        exchange(&match action {
             GuardAction::Arm => LinuxGuard::Arm {},
             GuardAction::Release => LinuxGuard::Release {},
             GuardAction::Verify => LinuxGuard::Verify {},
@@ -514,7 +520,7 @@ mod platform {
         owner: Option<crate::kernel::supervisor::OwnedPid>,
     ) -> Result<(), &'static str> {
         let process = owner.ok_or(UNAVAILABLE)?;
-        exchange(LinuxGuard::Attach {
+        exchange(&LinuxGuard::Attach {
             pid: process.pid,
             started_at: process.started_at,
         })
