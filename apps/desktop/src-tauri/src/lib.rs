@@ -4114,6 +4114,17 @@ mod tests {
     }
 
     #[test]
+    fn legacy_federation_requires_an_explicit_opt_out() -> Result<(), serde_json::Error> {
+        let mut raw = serde_json::to_value(Settings::default())?;
+        assert!(serde_json::from_value::<Settings>(raw.clone())?.federation_enabled());
+        raw.as_object_mut().unwrap().remove("node_federation");
+        assert!(serde_json::from_value::<Settings>(raw.clone())?.federation_enabled());
+        raw["node_federation"] = false.into();
+        assert!(!serde_json::from_value::<Settings>(raw)?.federation_enabled());
+        Ok(())
+    }
+
+    #[test]
     fn full_save_keeps_choices_written_since_its_read() {
         let mut current = Settings::default();
         current

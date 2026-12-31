@@ -37,6 +37,28 @@ const first = 'a'.repeat(64);
 const second = 'b'.repeat(64);
 const base = { kind: 'example', installed: true, pinnedVersion: pin, installedArchives: { [pin]: first } };
 
+it('offers only the helper at startup and never changes federation on download cancellation', async () => {
+    const { appStore } = await import('../state.js');
+    const root = mount();
+    const info = { run: null, runtimeUnconfirmed: false, profileOverrideKnown: true, nodeFederation: true, evidence: { level: 'stopped' } };
+    appStore.set('kernelInfo', info);
+    const helper = { ...base, kind: 'sing-box', federationHelper: true, installed: false };
+    api.list.mockResolvedValueOnce([base, helper]).mockResolvedValueOnce([{ ...helper, progress: 'downloading' }]).mockResolvedValue([helper]);
+    api.install.mockResolvedValueOnce('download');
+    const dispose = initKernelExtensions(root);
+    await vi.waitFor(() => expect(root.querySelector('[data-action="install"]')).not.toBeNull());
+    expect(root.textContent).not.toContain('example');
+    root.querySelector('[data-action="install"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-action="cancel"]')).not.toBeNull());
+    root.querySelector('[data-action="cancel"]').click();
+    expect(api.cancel).toHaveBeenCalledWith('sing-box', 'download');
+    expect(api.grant).not.toHaveBeenCalled();
+    root.querySelector('input').click();
+    expect(api.grant).toHaveBeenCalledWith(false);
+    dispose();
+    appStore.set('kernelInfo', null);
+});
+
 it.each(['corrupt', 'unknown', 'cleanup'])('retires only the identified %s archive before reinstalling', async state => {
     const root = mount();
     const latest = { tag: next, newerThanPin: true, compatibility: { status: 'supported' } };

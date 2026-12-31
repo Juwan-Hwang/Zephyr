@@ -93,7 +93,8 @@ import { initProxyToggle, refreshSysProxyStatus } from './ui/sysproxy.js';
 import { initWindowControls } from './ui/window-controls.js';
 import { initDeepLink } from './ui/deep-link.js';
 import { sendOSNotification } from './ui/os-notification.js';
-import { showCoreStartError, hideCoreStartError, PROTECTION_UNAVAILABLE, TUN_CHOICE, startupDecision } from './ui/core-error.js';
+import { showCoreStartError, hideCoreStartError, PROTECTION_UNAVAILABLE, startupDecision } from './ui/core-error.js';
+import { initKernelExtensions } from './ui/kernel/extensions.js';
 import { initNoSubscriptionState } from './ui/no-subscription.js';
 import { initGlobalShortcut, registerDefaultShortcuts, initShortcutSettings } from './ui/global-shortcut.js';
 import { bind } from './ui/bind.js';
@@ -665,13 +666,20 @@ async function initApp() {
   // startup continues from here once a retry succeeds.
   let explicitStart = false;
   while (!(await startCoreAndConfigure(explicitStart))) {
-    const request = lastCoreStartError === TUN_CHOICE ? acceptOrdinaryStart : releaseDisconnectRequirement;
+    // A successful guard can outlive any later failure, including TUN_CHOICE.
+    const session = await refreshKernelSession({ preferenceOnly: true });
+    const protectedStart = lastCoreStartError === PROTECTION_UNAVAILABLE
+      || ['system', 'required_unavailable'].includes(session?.info.disconnectProtection);
+    if (protectedStart && !startupDecision(lastCoreStartError)) {
+      await invoke(COMMANDS.SHOW_MAIN_WINDOW).catch(() => {});
+    }
+    const request = protectedStart ? releaseDisconnectRequirement : acceptOrdinaryStart;
     let released = false;
     await showCoreStartError(lastCoreStartError, async () => {
       const accepted = await request(appStore.get('currentLang'));
-      released = accepted && lastCoreStartError === PROTECTION_UNAVAILABLE;
+      released = accepted && protectedStart;
       return accepted;
-    });
+    }, protectedStart, initKernelExtensions);
     // Retry may request authorization again. Release only resumes reconciliation.
     explicitStart = !released;
   }

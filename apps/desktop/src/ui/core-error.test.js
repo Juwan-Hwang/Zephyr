@@ -5,7 +5,7 @@ vi.mock('../api.js', () => ({ readCoreLog: vi.fn() }));
 vi.mock('../i18n.js', () => ({ t: (/** @type {string} */ key) => key }));
 vi.mock('./state.js', () => ({ appStore: { get: (/** @type {string} */ key) => /** @type {any} */ (state)[key] } }));
 
-const { showCoreStartError, hideCoreStartError, relocateCoreStartError } = await import('./core-error.js');
+const { showCoreStartError, hideCoreStartError, relocateCoreStartError, startupDecision } = await import('./core-error.js');
 
 describe('core startup banner', () => {
     beforeEach(() => {
@@ -34,6 +34,30 @@ describe('core startup banner', () => {
         action.click();
         await done;
         expect(resumed).toHaveBeenCalledOnce();
+    });
+
+    it.each(['KERNEL_TUN_CHOICE_REQUIRED', 'missing executable'])('offers guard release first for %s', async message => {
+        const release = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+        const done = showCoreStartError(message, release, true);
+        const action = /** @type {HTMLButtonElement} */ (document.querySelector('.core-error-actions .is-secondary'));
+        expect(action.textContent).toBe('kernelProtectionRelease');
+        action.click();
+        await vi.waitFor(() => expect(action.disabled).toBe(false));
+        action.click();
+        await done;
+        expect(release).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['KERNEL_FEDERATION_HELPER_REQUIRED', 'KERNEL_FEDERATION_PROFILE_UNSUPPORTED'])('mounts repair before retrying %s', async message => {
+        expect(startupDecision(message)).toBe(true);
+        const dispose = vi.fn();
+        const repair = vi.fn(() => dispose);
+        const done = showCoreStartError(message, undefined, false, repair);
+        expect(repair).toHaveBeenCalledOnce();
+        expect(document.body.textContent).not.toContain(message);
+        /** @type {HTMLButtonElement} */ (document.querySelector('.core-error-actions .btn-accent')).click();
+        await done;
+        expect(dispose).toHaveBeenCalledOnce();
     });
 
     it('keeps the saved TUN choice until the host confirms ordinary mode', async () => {

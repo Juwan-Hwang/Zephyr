@@ -23,11 +23,16 @@ export const PROTECTION_UNAVAILABLE = 'KERNEL_PROTECTION_UNAVAILABLE';
 export const PUBLICATION_BLOCKED = 'KERNEL_PUBLICATION_BLOCKED';
 export const TUN_CHOICE = 'KERNEL_TUN_CHOICE_REQUIRED';
 const HOST_REQUIRED = 'KERNEL_TUN_AUTH_REQUIRED';
+const HELPER_REQUIRED = 'KERNEL_FEDERATION_HELPER_REQUIRED';
+const PROFILE_UNSUPPORTED = 'KERNEL_FEDERATION_PROFILE_UNSUPPORTED';
+/** @type {(() => void) | undefined} */
+let disposeRepair;
 
 /** @param {unknown} message */
 export function startupDecision(message) {
     return message === PROTECTION_UNAVAILABLE || message === PUBLICATION_BLOCKED
-        || message === HOST_REQUIRED || message === TUN_CHOICE;
+        || message === HOST_REQUIRED || message === TUN_CHOICE
+        || message === HELPER_REQUIRED || message === PROFILE_UNSUPPORTED;
 }
 const DOWN_CLASS = 'core-down';
 
@@ -134,14 +139,19 @@ export function relocateCoreStartError() {
  * Show the error card and resolve when the user presses Retry.
  * @param {string} message - raw error from start_core
  * @param {() => Promise<boolean>} [requestRelease]
+ * @param {boolean} [protectedStart]
+ * @param {(repair: HTMLElement) => () => void} [mountRepair]
  * @returns {Promise<void>}
  */
-export function showCoreStartError(message, requestRelease) {
+export function showCoreStartError(message, requestRelease, protectedStart = false, mountRepair) {
     hideCoreStartError();
     const blocked = message === PROTECTION_UNAVAILABLE;
-    const choice = message === TUN_CHOICE;
+    const choice = message === TUN_CHOICE && !protectedStart;
+    const federation = message === HELPER_REQUIRED || message === PROFILE_UNSUPPORTED;
     const description = blocked ? 'kernelProtectionBlocked'
-        : choice ? 'kernelTunChoice'
+        : message === TUN_CHOICE ? 'kernelTunChoice'
+        : message === HELPER_REQUIRED ? 'kernelExtInstall'
+        : message === PROFILE_UNSUPPORTED ? 'kernelCatalogBlocked'
         : message === HOST_REQUIRED ? 'kernelTunRecovery'
         : message === PUBLICATION_BLOCKED ? 'kernelPublicationBlocked' : 'coreStartFailedSub';
     // The banner opens the home page that is showing (minimal or console);
@@ -157,7 +167,7 @@ export function showCoreStartError(message, requestRelease) {
 
     const title = document.createElement('h3');
     title.className = 'core-error-title';
-    title.textContent = t(blocked ? 'kernelProtection' : 'coreStartFailedTitle');
+    title.textContent = t(blocked ? 'kernelProtection' : federation ? 'kernelFederation' : 'coreStartFailedTitle');
 
     const sub = document.createElement('p');
     sub.className = 'core-error-sub';
@@ -184,7 +194,7 @@ export function showCoreStartError(message, requestRelease) {
     actions.className = 'core-error-actions';
     actions.append(retry);
     const release = document.createElement('button');
-    if ((blocked || choice) && requestRelease) {
+    if ((blocked || protectedStart || choice) && requestRelease) {
         release.type = 'button';
         release.className = 'btn-ghost core-error-retry is-secondary';
         release.textContent = t(choice ? 'kernelTunOff' : 'kernelProtectionRelease');
@@ -222,6 +232,12 @@ export function showCoreStartError(message, requestRelease) {
     if (!startupDecision(message)) text.append(detail);
     card.append(icon, text, actions, log);
     placeCard(card);
+    if (federation && mountRepair) {
+        const repair = document.createElement('div');
+        repair.className = 'col-span-full w-full min-w-0 text-start text-sm';
+        card.append(repair);
+        disposeRepair = mountRepair(repair);
+    }
     // Retry → Loading… at one width from the start, not from the first press.
     reserveLabelWidth(retry, [action, t('loading')]);
     const mainEl = document.getElementById('app-main-container');
@@ -256,6 +272,8 @@ export function showCoreStartError(message, requestRelease) {
 
     return new Promise((resolve) => {
         const resume = () => {
+            disposeRepair?.();
+            disposeRepair = undefined;
             release.disabled = true;
             retry.disabled = true;
             retry.setAttribute('aria-busy', 'true');
@@ -283,6 +301,8 @@ export function showCoreStartError(message, requestRelease) {
 
 /** Remove the error card (after a successful retry). */
 export function hideCoreStartError() {
+    disposeRepair?.();
+    disposeRepair = undefined;
     document.getElementById(CARD_ID)?.remove();
     restoreInert();
     document.getElementById('home-hero')?.classList.remove('is-core-error');

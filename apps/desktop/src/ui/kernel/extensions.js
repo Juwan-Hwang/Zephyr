@@ -1,6 +1,6 @@
 // @ts-check
 import { cancelKernelInstall, checkKernelUpdate, installKernel, listKernels, preflightKernelVersion, setNodeFederation, uninstallKernel } from '../../kernel-client.js';
-import { validRun } from '../../kernel-client/session.js';
+import { confirmedStopped, validRun } from '../../kernel-client/session.js';
 import { reviewSwitch } from './review.js';
 import { Bus, Events } from '../events.js';
 import { appStore } from '../state.js';
@@ -113,9 +113,18 @@ function builds(line, row, transferring) {
     }
 }
 
-export function initKernelExtensions() {
-    const root = document.getElementById('kernel-extensions');
+/** @param {HTMLElement} [repair] Startup recovery only exposes the pinned helper. */
+export function initKernelExtensions(repair) {
+    const root = repair ? document.createElement('div') : document.getElementById('kernel-extensions');
     if (!root) return () => {};
+    const federation = repair ? document.createElement('label') : document.getElementById('kernel-federation');
+    if (repair && federation) {
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.disabled = true;
+        federation.append(input, ` ${t('kernelFederation')} · ${t('kernelFederationDetails')}`);
+        repair.append(root, federation);
+    }
 
     /** @type {Map<string, string>} */
     const tickets = new Map();
@@ -123,9 +132,8 @@ export function initKernelExtensions() {
     root.after(review);
     /** @type {(() => void) | undefined} */
     let discard;
-    const federation = document.getElementById('kernel-federation');
     const toggle = federation?.querySelector('input');
-    const assignments = document.getElementById('kernel-node-assignments');
+    const assignments = repair ? null : document.getElementById('kernel-node-assignments');
     let installed = false;
     /** @type {string | undefined} */
     let trayInventory;
@@ -156,6 +164,7 @@ export function initKernelExtensions() {
         }
         toggle.checked = info?.nodeFederation === true;
         toggle.disabled = saving || federation.hidden || info?.runtimeUnconfirmed !== false
+            || (!!repair && !confirmedStopped(info))
             || info?.profileOverrideKnown !== true || ((!installed || blocked) && !toggle.checked);
     };
     const changeGrant = async () => {
@@ -193,6 +202,7 @@ export function initKernelExtensions() {
             root.replaceChildren();
             for (const row of rows) {
                 if (!row || typeof row.kind !== 'string') continue;
+                if (repair && row.federationHelper !== true) continue;
                 const source = pinnedSource(row);
                 const line = document.createElement('div');
                 line.className = 'flex flex-wrap items-center justify-between gap-3 border-t border-[var(--zephyr-bg-muted)] py-3';
@@ -254,7 +264,7 @@ export function initKernelExtensions() {
                 const transferring = ['downloading', 'verifying', 'publishing', 'inspecting'].includes(progress);
                 const activePin = row.activeArchive && row.activeArchive === row.installedArchives?.[row.pinnedVersion];
                 if (action.dataset.action === 'cancel' || (!transferring && !activePin)) line.append(action);
-                builds(line, row, transferring);
+                if (!repair) builds(line, row, transferring);
                 if (transferring) polling = true;
                 else if (ticket) tickets.delete(row.kind);
             }
@@ -326,5 +336,6 @@ export function initKernelExtensions() {
         toggle?.removeEventListener('change', changeGrant);
         if (timer) clearTimeout(timer);
         root.removeEventListener('click', click);
+        repair?.replaceChildren();
     };
 }

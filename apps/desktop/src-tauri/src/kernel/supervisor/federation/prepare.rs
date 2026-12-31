@@ -207,24 +207,30 @@ impl PreparedBridge {
         if !needs_helper(&document) {
             return Ok(None);
         }
+        let failure = |reason: &str| {
+            if active() {
+                reason
+            } else {
+                "Startup cancelled"
+            }
+            .to_owned()
+        };
+        const PROFILE: &str = "KERNEL_FEDERATION_PROFILE_UNSUPPORTED";
         if !custom.is_empty() {
-            return Err("Node federation requires the standard launch arguments".to_owned());
+            return Err(failure(PROFILE));
         }
         let primary = BundledLaunch::verify(&paths.core_dir, exe, custom, active)
-            .map_err(|_error| "Cannot verify the bundled kernel for node federation")?;
+            .map_err(|_error| failure(PROFILE))?;
         let helper = VerifiedBuild::open(
             &paths.app_data_dir.join("kernels"),
             zephyr_kernel::KernelKind::SingBox,
         )
         .and_then(|build| build.probe_native_if(active))
-        .map_err(|_error| "Install or repair the node helper in kernel settings")?;
+        .map_err(|_error| failure("KERNEL_FEDERATION_HELPER_REQUIRED"))?;
         // The global preference does not confer native outbound trust on a revision.
         Self::prepare(source, primary, helper, NativeTrust::Unconfirmed, active)
             .map(Some)
-            .map_err(|_issue| {
-                "Cannot safely federate this profile. Check node, group, UDP and DNS settings."
-                    .to_owned()
-            })
+            .map_err(|_issue| failure(PROFILE))
     }
 
     pub(crate) fn current(&self) -> bool {

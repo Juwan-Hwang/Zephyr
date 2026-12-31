@@ -1243,7 +1243,14 @@ mod tests {
         settings.protect_during_disconnect = Some(true);
         assert!(accept_local_policy(&mut settings, |_| panic!()).is_err());
         assert_eq!(settings.tun_enabled, Some(true));
-        settings.protect_during_disconnect = Some(false);
+        let gate = Startup::default();
+        gate.0.send_replace(Status::Ordinary);
+        settings.protect_during_disconnect = None;
+        gate.release_requirement(&mut settings, |_| Ok(())).unwrap();
+        assert!(gate.can_enter());
+        assert_eq!(settings.tun_enabled, Some(true));
+        assert!(!settings.requires_system_guard());
+        assert!(accept_local_policy(&mut settings, |_| Err("disk".to_owned())).is_err());
         accept_local_policy(&mut settings, |next| {
             assert_eq!(next.tun_enabled, Some(false));
             Ok(())
