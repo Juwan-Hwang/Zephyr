@@ -158,7 +158,7 @@ fn error_chain(e: &reqwest::Error) -> String {
 /// `ALL_PROXY` value can be set by unrelated local software, and the loopback
 /// drain request in particular must not be routable through one.
 #[derive(Clone)]
-struct UpdateClients {
+pub(crate) struct UpdateClients {
     direct: reqwest::Client,
     via_core: Option<reqwest::Client>,
 }
@@ -253,7 +253,11 @@ impl UpdateClients {
 
     /// [`Self::get_text`] with a tighter body cap, so a small document (a
     /// signature) stops reading at its own limit instead of the metadata one.
-    async fn get_text_capped(&self, url: &str, max_bytes: usize) -> Result<String, String> {
+    pub(crate) async fn get_text_capped(
+        &self,
+        url: &str,
+        max_bytes: usize,
+    ) -> Result<String, String> {
         let response = self.get(url).await?;
         let status = response.status();
         if !status.is_success() {
@@ -558,7 +562,9 @@ async fn build_github_client(app: Option<&tauri::AppHandle>) -> Result<UpdateCli
 /// server that keeps trickling data never trips the per-read timeout, so
 /// `get_latest_version` would sit there for the whole asset budget before
 /// falling back to another source. A minute is generous for this traffic.
-async fn build_metadata_client(app: Option<&tauri::AppHandle>) -> Result<UpdateClients, String> {
+pub(crate) async fn build_metadata_client(
+    app: Option<&tauri::AppHandle>,
+) -> Result<UpdateClients, String> {
     build_update_clients(app, || {
         reqwest::Client::builder()
             .user_agent(format!("Zephyr/{}", env!("CARGO_PKG_VERSION")))

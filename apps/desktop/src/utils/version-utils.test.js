@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { normalizeVersion, parseSemVer, isRemoteNewer } from './version-utils.js';
+import { normalizeVersion, parseSemVer, isRemoteNewer, compareVersions, satisfiesRange } from './version-utils.js';
 
 describe('normalizeVersion', () => {
     it('strips a leading v or V and surrounding whitespace', () => {
@@ -93,5 +93,54 @@ describe('isRemoteNewer', () => {
 
     it('works on normalized tag names', () => {
         expect(isRemoteNewer(normalizeVersion('v1.3.0'), normalizeVersion('1.2.9'))).toBe(true);
+    });
+});
+
+describe('compareVersions', () => {
+    it('orders by SemVer precedence and ignores a leading v', () => {
+        expect(compareVersions('1.2.3', '1.2.3')).toBe(0);
+        expect(compareVersions('v1.2.4', '1.2.3')).toBe(1);
+        expect(compareVersions('1.2.3-beta.1', '1.2.3')).toBe(-1);
+    });
+});
+
+describe('satisfiesRange', () => {
+    it('matches everything for an empty range or *', () => {
+        expect(satisfiesRange('1.2.0', undefined)).toBe(true);
+        expect(satisfiesRange('1.2.0', null)).toBe(true);
+        expect(satisfiesRange('1.2.0', '')).toBe(true);
+        expect(satisfiesRange('1.2.0', '*')).toBe(true);
+    });
+
+    it('requires every space-separated comparator', () => {
+        const range = '>=1.2.0 <2.6.5';
+        expect(satisfiesRange('1.2.0', range)).toBe(true);
+        expect(satisfiesRange('v2.6.4', range)).toBe(true);
+        expect(satisfiesRange('2.6.5', range)).toBe(false);
+        expect(satisfiesRange('1.1.9', range)).toBe(false);
+        expect(satisfiesRange('2.6.5-beta.1', range)).toBe(true);
+    });
+
+    it('supports each operator and an exact version', () => {
+        expect(satisfiesRange('1.2.0', '>1.1.0')).toBe(true);
+        expect(satisfiesRange('1.2.0', '>1.2.0')).toBe(false);
+        expect(satisfiesRange('1.2.0', '<=1.2.0')).toBe(true);
+        expect(satisfiesRange('1.2.0', '=1.2.0')).toBe(true);
+        expect(satisfiesRange('1.2.0', '1.2.0')).toBe(true);
+        expect(satisfiesRange('1.2.1', '1.2.0')).toBe(false);
+    });
+
+    it('accepts any alternative separated by ||', () => {
+        expect(satisfiesRange('1.0.0', '<1.1.0 || >=2.0.0')).toBe(true);
+        expect(satisfiesRange('1.5.0', '<1.1.0 || >=2.0.0')).toBe(false);
+    });
+
+    it('matches nothing for a range or version it cannot read', () => {
+        expect(satisfiesRange('1.2.0', '>=1.2')).toBe(false);
+        expect(satisfiesRange('1.2.0', 'latest')).toBe(false);
+        expect(satisfiesRange('1.2.0', '>=1.2.0-alpha..1')).toBe(false);
+        expect(satisfiesRange('1.2.0', '>=1.2.0-alpha.')).toBe(false);
+        expect(satisfiesRange('', '>=1.0.0')).toBe(false);
+        expect(satisfiesRange('nightly', '*')).toBe(true);
     });
 });
