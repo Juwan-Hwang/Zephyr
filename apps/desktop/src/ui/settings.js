@@ -26,7 +26,7 @@ import {
     coreReplacements,
     speedTestReadyGeneration,
 } from '../api.js';
-import { restartCore, getConfig } from '../kernel-client.js';
+import { restartCore, getConfig, resetHostedTun } from '../kernel-client.js';
 import { translations, setLanguage } from '../i18n.js';
 import { escapeHtml } from '../utils/sanitize.js';
 import { debounce } from '../utils/debounce.js';
@@ -2508,7 +2508,31 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                 }
             };
 
+            const hosted = /^(win|mac)/i.test(navigator.platform) || /windows/i.test(navigator.userAgent);
             try {
+                // The original host revision must still match the device
+                // snapshot. Do this before changing ports, mode or DNS.
+                if (hosted) {
+                    const controller = new AbortController();
+                    const abort = () => controller.abort();
+                    window.addEventListener('pagehide', abort, { once: true });
+                    const reset = await trackResult('tun_enabled', async () => {
+                        if (appStore.get('isNetworkUpdating')) throw new Error('Network busy');
+                        appStore.set('isNetworkUpdating', true);
+                        try {
+                            const handoff = await resetHostedTun(bundledWriteRun(), controller.signal);
+                            appStore.set('isTunEnabled', false);
+                            if (handoff) Bus.emit(Events.CORE_RESTARTED, { activeConfig: handoff.activeConfig, trafficUpdated: true, prepared: true, dnsOverlay: false });
+                        } finally {
+                            appStore.set('isNetworkUpdating', false);
+                        }
+                    });
+                    window.removeEventListener('pagehide', abort);
+                    if (!reset) {
+                        showNotification(t.tunToggleFailed, 'error');
+                        return;
+                    }
+                }
                 if (closeTrayToggle) {
                     closeTrayToggle.checked = true;
                     resetTo('close_to_tray', true);
@@ -2970,7 +2994,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                 // commands apply changes to the running core first), so a stale
                 // snapshot cannot revert a concurrent toggle. Resetting it is an
                 // explicit partial update.
-                await trackResult('tun_enabled', async () => {
+                if (!hosted) await trackResult('tun_enabled', async () => {
                     // Live core first, then the stored preference — the same
                     // order the mode reset above uses, and for the same reason:
                     // clearing only the preference would leave the core routing

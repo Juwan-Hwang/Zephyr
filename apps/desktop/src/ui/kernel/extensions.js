@@ -34,6 +34,7 @@ function pinnedSource({ sourceRepo, pinnedVersion, license }) {
 }
 
 const release = /^v\d{1,20}\.\d{1,20}\.\d{1,20}$/;
+const digest = /^[a-f0-9]{64}$/;
 const versions = new Intl.Collator('en', { numeric: true });
 
 /** @param {string} kind @param {string} action @param {string} label @param {string} [tag] @param {string} [archive] */
@@ -58,13 +59,33 @@ function builds(line, row, transferring) {
     const { kind, latest, installedArchives, pinnedVersion, activeArchive } = row;
     if (!installedArchives || row.inventoryIssue || row.pinnedDownloadBytes === null) return;
     const info = appStore.get('kernelInfo');
+    const blocked = new Set();
+    const issues = Array.isArray(row.storageIssues) ? row.storageIssues : [];
+    const pending = Array.isArray(row.unverifiedUpdates) ? row.unverifiedUpdates : [];
+    for (const entry of [...issues, ...pending]) {
+        const tag = entry?.latestTag;
+        if (typeof tag !== 'string' || !release.test(tag)) continue;
+        const archive = entry.archiveSha256;
+        const cleanup = entry.cleanupOnly === true;
+        if (!cleanup) blocked.add(tag);
+        const corrupt = entry.failure === 'KERNEL_REINSTALL_REQUIRED' && entry.repair === 'uninstall-and-reinstall';
+        const item = document.createElement('div');
+        item.className = 'flex w-full flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]';
+        const identified = typeof archive === 'string' && digest.test(archive);
+        item.textContent = `${tag}${identified ? ` · ${archive.slice(0, 12)}` : ''} · ${t(corrupt ? 'kernelExtRepair' : 'subVersionUnverified')}`;
+        if (!transferring && identified && archive !== activeArchive && tag !== pinnedVersion
+            && (corrupt || typeof entry.cleanupOnly === 'boolean')) {
+            item.append(command(kind, cleanup ? 'cleanup-update' : 'remove-update', t('kernelExtUninstall'), tag, archive));
+        }
+        line.append(item);
+    }
     const installed = Object.keys(installedArchives).filter(tag => release.test(tag)
-        && /^[a-f0-9]{64}$/.test(installedArchives[tag])).sort(versions.compare).reverse();
+        && !blocked.has(tag) && digest.test(installedArchives[tag])).sort(versions.compare).reverse();
     const current = info?.kind === kind && !info.native && !info.federated && info.runtimeUnconfirmed === false
         && validRun(info.run) && installed.find(tag => tag === info.version && installedArchives[tag] === activeArchive);
     if (!transferring) line.append(command(kind, 'check', t('checkUpdate')));
     const tags = [...installed];
-    if (latest && release.test(latest.tag) && !tags.includes(latest.tag)) tags.unshift(latest.tag);
+    if (latest && release.test(latest.tag) && !blocked.has(latest.tag) && !tags.includes(latest.tag)) tags.unshift(latest.tag);
     for (const tag of tags) {
         const archive = installedArchives[tag];
         const item = document.createElement('div');
@@ -190,7 +211,12 @@ export function initKernelExtensions() {
                 const ticket = tickets.get(row.kind);
                 const progress = typeof row.progress === 'string' ? row.progress : 'idle';
                 const transfer = transferProgress(row);
-                if (progress === 'failed') {
+                const pinIssue = Array.isArray(row.storageIssues) && row.storageIssues.find((/** @type {any} */ issue) =>
+                    issue?.latestTag === null && issue.version === row.pinnedVersion);
+                const repairPin = pinIssue?.failure === 'KERNEL_REINSTALL_REQUIRED' && pinIssue.repair === 'uninstall-and-reinstall';
+                if (pinIssue && !transfer) {
+                    state.textContent = t(repairPin ? 'kernelExtRepair' : 'subVersionUnverified');
+                } else if (progress === 'failed') {
                     state.textContent = t('kernelExtOperationError');
                     if (ticket) showNotification(t('kernelExtOperationError'), 'error');
                 } else if (transfer) {
@@ -214,7 +240,7 @@ export function initKernelExtensions() {
                 if (ticket && ['downloading', 'verifying', 'publishing', 'inspecting'].includes(progress)) {
                     action.dataset.action = 'cancel';
                     action.textContent = t('kernelExtCancel');
-                } else if (row.installed && !row.inventoryIssue) {
+                } else if ((row.installed || repairPin) && !row.inventoryIssue) {
                     action.dataset.action = 'uninstall';
                     action.textContent = t('kernelExtUninstall');
                 } else {
@@ -223,7 +249,7 @@ export function initKernelExtensions() {
                     if (Number.isSafeInteger(row.pinnedDownloadBytes) && row.pinnedDownloadBytes > 0) {
                         action.textContent += ` · ${formatBytes(row.pinnedDownloadBytes)}`;
                     }
-                    action.dataset.unavailable = String(Boolean(row.inventoryIssue) || row.pinnedDownloadBytes === null);
+                    action.dataset.unavailable = String(Boolean(row.inventoryIssue || pinIssue) || row.pinnedDownloadBytes === null);
                 }
                 const transferring = ['downloading', 'verifying', 'publishing', 'inspecting'].includes(progress);
                 const activePin = row.activeArchive && row.activeArchive === row.installedArchives?.[row.pinnedVersion];
@@ -264,7 +290,9 @@ export function initKernelExtensions() {
             if (action === 'install') tickets.set(kind, await installKernel(kind));
             else if (action === 'check') await checkKernelUpdate(kind);
             else if (action === 'update' && tag) tickets.set(kind, await installKernel(kind, tag));
-            else if (action === 'remove-update' && tag && archive) await uninstallKernel(kind, tag, { archiveSha256: archive, cleanupOnly: false });
+            else if ((action === 'remove-update' || action === 'cleanup-update') && tag && archive) {
+                await uninstallKernel(kind, tag, { archiveSha256: archive, cleanupOnly: action === 'cleanup-update' });
+            }
             else if (action === 'cancel') {
                 const ticket = tickets.get(kind);
                 if (ticket) await cancelKernelInstall(kind, ticket);

@@ -332,6 +332,7 @@ pub(crate) async fn accept_ordinary_start(
         return Err(TUN_CHOICE.to_owned());
     }
     accept_local_policy(&mut current, |next| crate::persist_settings(&app, next))?;
+    drop(current);
     Ok(true)
 }
 
@@ -381,6 +382,43 @@ pub(crate) async fn wait_for_ordinary(app: &AppHandle) -> Result<(), String> {
 pub(crate) fn is_ordinary(app: &AppHandle) -> bool {
     app.try_state::<Startup>()
         .is_some_and(|gate| *gate.0.borrow() == Status::Ordinary)
+}
+
+// A device handoff returns an observing receipt. Keep its policy immutable
+// until the trial has published or rolled back; the writer rechecks the run.
+pub(crate) async fn wait_for_device_publish(app: &AppHandle) -> bool {
+    let mut rx = app.state::<Startup>().0.subscribe();
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        rx.wait_for(|status| *status != Status::Extension),
+    )
+    .await;
+    matches!(result, Ok(Ok(status)) if *status == Status::Ordinary)
+}
+
+pub(crate) fn stopped_reset_allowed(app: &AppHandle) -> bool {
+    let status = *app.state::<Startup>().0.borrow();
+    if !matches!(
+        status,
+        Status::Stopped | Status::Ordinary | Status::Extension
+    ) {
+        return false;
+    }
+    let Ok(home) = install::root(app) else {
+        return false;
+    };
+    match Store::existing(&home) {
+        Ok(None) => status != Status::Extension,
+        Ok(Some(store)) => {
+            store.require_retired().is_ok()
+                && store.read().is_ok_and(|journal| {
+                    journal.pending_start().is_none()
+                        && journal.active().is_none()
+                        && matches!(journal.resume(), Resume::Stopped | Resume::Normal)
+                })
+        }
+        Err(_) => false,
+    }
 }
 
 pub(crate) fn require_ordinary(app: &AppHandle) -> Result<(), String> {

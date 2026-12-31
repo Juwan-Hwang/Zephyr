@@ -98,6 +98,80 @@ fn read_runtime_tun(writer: &crate::kernel::control::Writer<'_>) -> Option<bool>
     reported_tun_value(&bytes)
 }
 
+fn reset_preference(app: &AppHandle) -> Result<(), String> {
+    crate::commit_settings(app, |settings| settings.tun_enabled = None)?;
+    clear_live_tun_override();
+    schedule_tun_refresh(app);
+    Ok(())
+}
+
+/// A restore-defaults action may only forget an already disabled device.
+/// Neither an earlier controller read nor the receipt alone proves this.
+#[tauri::command]
+pub(crate) async fn reset_hosted_tun(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    run: Option<crate::kernel::commands::ExpectedRun>,
+    expected_instance: u64,
+) -> Result<(), String> {
+    use super::core_process::{user_stop_count, user_stopped_since};
+    use crate::kernel::{commands, prepared::native::startup};
+    if !cfg!(any(windows, target_os = "macos"))
+        || !commands::main_document(window.label(), &window.url().map_err(|_url| TUN_RETIRED)?)
+    {
+        return Err(TUN_RETIRED.to_owned());
+    }
+    let stop = user_stop_count();
+    if let Some(expected) = run {
+        if !startup::wait_for_device_publish(&app).await || user_stopped_since(stop) {
+            return Err(TUN_RETIRED.to_owned());
+        }
+        return commands::write_bundled(app, window, expected, TUN_UNKNOWN, move |host, writer| {
+            #[cfg(any(windows, target_os = "macos"))]
+            crate::kernel::reload::require_ordinary_writer(host, None)?;
+            if read_runtime_tun(writer) != Some(false)
+                || !writer.current()
+                || user_stopped_since(stop)
+                || !host
+                    .state::<super::CoreState>()
+                    .0
+                    .lock()
+                    .is_ok_and(|core| core.instance_revision() == expected_instance)
+            {
+                return Err(TUN_UNKNOWN.to_owned());
+            }
+            reset_preference(host)
+        })
+        .await;
+    }
+    let start = super::CORE_START_LOCK
+        .try_lock()
+        .map_err(|_busy| TUN_RETIRED)?;
+    let mode = super::subscription::lock_mode_for_user().await?;
+    tokio::task::spawn_blocking(move || {
+        let _start = start;
+        let _mode = mode;
+        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(3))?;
+        if is_tun_mode() || is_tun_toggling() || !startup::stopped_reset_allowed(&app) {
+            return Err(TUN_RETIRED.to_owned());
+        }
+        let state = app.state::<super::CoreState>();
+        let core = state.0.lock().map_err(|_lock| TUN_RETIRED)?;
+        if core.instance_revision() != expected_instance
+            || core.extension_session().is_some()
+            || core.last_port().is_some()
+            || commands::SessionHint::sample(&core) != Some(commands::SessionHint::Stopped)
+            || user_stopped_since(stop)
+        {
+            return Err(TUN_RETIRED.to_owned());
+        }
+        drop(core);
+        reset_preference(&app)
+    })
+    .await
+    .map_err(|_worker| TUN_UNKNOWN)?
+}
+
 /// The webview can disappear after the PATCH. Invalidate prior observations
 /// before the GET, without holding the state mutex during controller I/O.
 fn acknowledged_tun(

@@ -37,6 +37,37 @@ const first = 'a'.repeat(64);
 const second = 'b'.repeat(64);
 const base = { kind: 'example', installed: true, pinnedVersion: pin, installedArchives: { [pin]: first } };
 
+it.each(['corrupt', 'unknown', 'cleanup'])('retires only the identified %s archive before reinstalling', async state => {
+    const root = mount();
+    const latest = { tag: next, newerThanPin: true, compatibility: { status: 'supported' } };
+    const slot = { latestTag: next, archiveSha256: second };
+    const issue = state === 'corrupt'
+        ? { storageIssues: [{ ...slot, failure: 'KERNEL_REINSTALL_REQUIRED', repair: 'uninstall-and-reinstall' }] }
+        : { unverifiedUpdates: [{ ...slot, cleanupOnly: state === 'cleanup' }] };
+    api.list.mockResolvedValueOnce([{ ...base, latest, ...issue }]).mockResolvedValue([{ ...base, latest }]);
+    const dispose = initKernelExtensions();
+    await vi.waitFor(() => expect(root.textContent).toContain(second.slice(0, 12)));
+    expect(root.textContent).toContain(state === 'corrupt' ? 'kernelExtRepair' : 'subVersionUnverified');
+    expect(root.querySelector('[data-action="version"]')).toBeNull();
+    if (state !== 'cleanup') expect(root.querySelector('[data-action="update"]')).toBeNull();
+    root.querySelector(`[data-archive="${second}"]`).click();
+    await vi.waitFor(() => expect(root.textContent).not.toContain(second.slice(0, 12)));
+    expect(api.uninstall).toHaveBeenCalledExactlyOnceWith(base.kind, next, { archiveSha256: second, cleanupOnly: state === 'cleanup' });
+    expect(api.install).not.toHaveBeenCalled();
+    expect(root.querySelector('[data-action="update"]')).not.toBeNull();
+    dispose();
+});
+
+it('never removes an active corrupt archive or treats it as a switch target', async () => {
+    const root = mount();
+    api.list.mockResolvedValue([{ ...base, activeArchive: second, installedArchives: { [pin]: first, [next]: second },
+        storageIssues: [{ latestTag: next, archiveSha256: second, failure: 'KERNEL_REINSTALL_REQUIRED', repair: 'uninstall-and-reinstall' }] }]);
+    const dispose = initKernelExtensions();
+    await vi.waitFor(() => expect(root.textContent).toContain('kernelExtRepair'));
+    expect(root.querySelector(`[data-tag="${next}"]`)).toBeNull();
+    dispose();
+});
+
 it.each(['supported', 'too-new'])('checks explicitly and restricts installs to a compatible update (%s)', async status => {
     const root = mount();
     const latest = { tag: next, newerThanPin: true, compatibility: { status } };

@@ -1991,7 +1991,7 @@ fn patch_settings_blocking(
     };
     #[cfg(any(windows, target_os = "macos"))]
     if patch.get("tun_enabled").is_some() {
-        kernel::reload::require_ordinary_writer(app, None)?;
+        return Err("TUN reset requires a checked device state".to_owned());
     }
     let state = app.state::<SettingsState>();
     // Poison is recoverable for the same reason as in `save_settings`.
@@ -3669,6 +3669,7 @@ pub fn run() {
             set_tun_enabled,
             core_manager::core::tun_manager::apply_runtime_tun,
             core_manager::core::tun_manager::record_tun_enabled,
+            core_manager::core::tun_manager::reset_hosted_tun,
             kill_all_mihomo_as_root_cmd,
             disable_tun_cmd,
             grant_linux_tun_permission,

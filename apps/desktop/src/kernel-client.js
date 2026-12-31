@@ -338,6 +338,32 @@ export async function switchBundledTun(run, enable, signal) {
     }
 }
 
+/** @param {import('./kernel-client/session.js').RunRef|null} run @param {AbortSignal} signal */
+export async function resetHostedTun(run, signal) {
+    const stale = () => new Error('TUN_RECORD_RETIRED');
+    if (signal.aborted || coreReplacementInProgress()) throw stale();
+    if (!run) {
+        const expectedInstance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION);
+        const session = await refreshKernelSession();
+        if (!Number.isSafeInteger(expectedInstance) || expectedInstance < 0 || !confirmedStopped(session?.info)
+            || signal.aborted || coreReplacementInProgress() || session !== currentKernelSession()) throw stale();
+        await invoke(COMMANDS.RESET_HOSTED_TUN, { run: null, expectedInstance });
+        if (session !== currentKernelSession() || coreReplacementInProgress()) throw stale();
+        return null;
+    }
+    if (!ownsWriteRun(run)) throw stale();
+    const session = await refreshKernelSession();
+    const fact = session?.facts.tunEnabled;
+    if (signal.aborted || !ownsWriteRun(run) || session !== currentKernelSession()
+        || typeof fact?.value !== 'boolean' || fact.source !== (fact.value ? 'observed' : 'kernel')) throw stale();
+    const handoff = fact.value ? await switchBundledTun(run, false, signal) : null;
+    const expected = handoff?.run ?? run;
+    if (signal.aborted || handoff?.actual || !ownsWriteRun(expected)) throw stale();
+    await invoke(COMMANDS.RESET_HOSTED_TUN, { run: expected, expectedInstance: expected.instance });
+    if (!ownsWriteRun(expected)) throw stale();
+    return handoff;
+}
+
 /** A connection attempt can start an installed Windows service. Only call
  * on an explicit request. Inventory and preflight must stay read-only. */
 export function connectTunService() {

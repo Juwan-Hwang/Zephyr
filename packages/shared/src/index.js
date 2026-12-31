@@ -35,6 +35,7 @@ export const CORE = Object.freeze({
     UNDO_KERNEL_SWITCH: "undo_kernel_switch",
     ACTIVATE_KERNEL_PROFILE: "activate_kernel_profile",
     SWITCH_BUNDLED_TUN: "switch_bundled_tun",
+    RESET_HOSTED_TUN: "reset_hosted_tun",
     PREFLIGHT_NATIVE_KERNEL: "preflight_native_kernel",
     ACTIVATE_NATIVE_KERNEL: "activate_native_kernel",
     CANCEL_KERNEL_PREFLIGHT: "cancel_kernel_preflight",

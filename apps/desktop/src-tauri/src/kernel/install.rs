@@ -75,7 +75,15 @@ impl State {
 
     fn storage_issue(&self, key: &Channel, pin: &str) -> Option<InstallIssue> {
         let failure = self.present.get(key)?.as_ref().err()?;
-        Some(InstallIssue::new(*failure, key.1.as_deref(), pin))
+        let mut issue = InstallIssue::new(*failure, key.1.as_deref(), pin);
+        if let Some(tag) = &key.1 {
+            issue.archive_sha256 = self
+                .updates
+                .get(&key.0)
+                .and_then(|updates| updates.get(tag))
+                .map(|update| update.receipt.archive_sha256().to_owned());
+        }
+        Some(issue)
     }
 
     fn check_request(&self, kind: KernelKind, tag: Option<&str>) -> Result<(), &'static str> {
@@ -350,6 +358,9 @@ pub(super) fn selected_build(
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl State {
     fn installed_update(&self, kind: KernelKind, tag: &str, archive: &str) -> Option<BuildReceipt> {
+        if self.present.get(&(kind, Some(tag.to_owned()))) != Some(&Ok(true)) {
+            return None;
+        }
         self.updates
             .get(&kind)?
             .get(tag)
@@ -377,6 +388,8 @@ struct InstallIssue {
     latest_tag: Option<String>,
     failure: &'static str,
     repair: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_sha256: Option<String>,
 }
 
 impl InstallIssue {
@@ -386,6 +399,7 @@ impl InstallIssue {
             latest_tag: tag.map(str::to_owned),
             failure: failure.code(),
             repair: (failure == Failure::Corrupt).then_some("uninstall-and-reinstall"),
+            archive_sha256: None,
         }
     }
 }
@@ -481,7 +495,7 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
         }
         for (tag, update) in state.updates.get(&kind).into_iter().flatten() {
             let key = (kind, Some(tag.clone()));
-            if update.last_present {
+            if update.last_present && state.present.get(&key) == Some(&Ok(true)) {
                 installed_updates.push(tag.clone());
                 installed_archives.insert(tag.clone(), update.receipt.archive_sha256().to_owned());
             }
