@@ -1,9 +1,10 @@
 //! Shared pipeline for executing scripts with config write-back and hot-reload.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use zephyr_kernel::control::RuntimeFacts;
 
 use clash_prism_script::{ScriptContext, ScriptRuntime};
 use serde_json::json;
@@ -13,8 +14,9 @@ use tauri::Manager as _;
 
 use crate::core_manager::core::secure_io::write_file_secure_atomic;
 use crate::core_manager::ensure_app_storage;
+use crate::kernel::state::{AcceptedText, ProfileSource};
 use crate::prism::PrismState;
-use crate::MihomoState;
+use crate::CoreState;
 
 /// Global mutex that serializes all `run_config.yaml` read-modify-write operations.
 /// This prevents "lost update" race conditions when multiple override executions
@@ -191,8 +193,8 @@ fn running_core_endpoint(app: &AppHandle) -> Result<Option<(u16, String)>, Strin
             "Hot reload refused: a core start or configuration reload is in progress".to_owned(),
         );
     }
-    let mihomo_state = app.state::<MihomoState>();
-    let lock = mihomo_state
+    let core_state = app.state::<CoreState>();
+    let lock = core_state
         .0
         .lock()
         .map_err(|e| format!("Lock failed: {e}"))?;
@@ -257,28 +259,57 @@ impl std::fmt::Display for ReloadError {
     }
 }
 
-/// Send `PUT /configs?force=true` on a blocking thread.
+/// Dispatch a checked reload through the adapter on a blocking thread.
 fn send_hot_reload(
     app: &AppHandle,
     port: u16,
     secret: &str,
     run_config_path: &str,
+    revision: u64,
 ) -> Result<(), ReloadError> {
-    let url = format!("http://127.0.0.1:{port}/configs?force=true");
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()
         .build()
         .map_err(|e| ReloadError::not_applied(format!("HTTP client error: {e}")))?;
-    // Mihomo PUT /configs expects {"path": "..."} to reload from file
-    let body = serde_json::json!({ "path": run_config_path });
-    let listener = std::fs::read_to_string(run_config_path)
-        .ok()
-        .map(|config| crate::speed_test::route_from_config(&config))
+    let config = std::fs::read_to_string(run_config_path).ok();
+    #[cfg(any(windows, target_os = "macos"))]
+    let mut listener = {
+        let text = config
+            .as_deref()
+            .ok_or_else(|| ReloadError::not_applied("Cannot read runtime candidate".to_owned()))?;
+        let yaml = serde_yaml::from_str(text).map_err(|_parse| {
+            ReloadError::not_applied("Cannot verify runtime candidate".to_owned())
+        })?;
+        crate::kernel::reload::require_closed_device(&yaml).map_err(ReloadError::not_applied)?;
+        crate::speed_test::route_with_base(&yaml, Some(text))
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut listener = config
+        .as_deref()
+        .map(crate::speed_test::route_from_config)
         .unwrap_or_default();
+    let (checked, report) = crate::kernel::preflight::Preflight::run(
+        zephyr_kernel::ReloadSource::File(std::path::Path::new(run_config_path)),
+        zephyr_kernel::Canonical::Text(config.as_deref().unwrap_or_default()),
+    )
+    .map_err(ReloadError::not_applied)?;
+    attach_rebuild_source(&mut listener, profile_input(app).as_ref());
+    listener.revision = Some(revision);
+    listener.report = report;
+    let executor = crate::kernel::reload::ReloadExecutor::prepare(
+        app,
+        &listener.dns,
+        port,
+        secret,
+        zephyr_kernel::ReloadCause::Prism,
+        &checked,
+    )
+    .map_err(ReloadError::not_applied)?;
+    listener.set_projection(checked.into_projection());
     let diagnostics = crate::speed_test::ReloadGuard::acquire();
     let requested_instance = {
-        let state = app.state::<MihomoState>();
+        let state = app.state::<CoreState>();
         let core = crate::backend_event::lock_best_effort(&state.0);
         (core.last_port() == Some(port) && core.last_secret() == secret)
             .then(|| core.started_at())
@@ -291,11 +322,7 @@ fn send_hot_reload(
         drop(diagnostics);
         return Err(ReloadError::shutdown_skipped());
     }
-    let sent = client
-        .put(&url)
-        .header("Authorization", format!("Bearer {secret}"))
-        .json(&body)
-        .send();
+    let sent = executor.reload_sync(&client);
     let resp = match sent {
         Ok(response) => response,
         Err(error) => {
@@ -335,9 +362,8 @@ fn send_hot_reload(
         Ok(())
     } else {
         Err(ReloadError::not_applied(format!(
-            "Failed: {} - {}",
-            resp.status(),
-            resp.text().unwrap_or_default()
+            "Failed: {}",
+            resp.status()
         )))
     }
 }
@@ -352,7 +378,14 @@ pub fn trigger_hot_reload(state: &PrismState) -> Result<(), String> {
         .map_err(|error| format!("Run config lock poisoned: {error}"))?;
     let _sequence = acquire_reload_reconcile_lock();
     let (port, secret, path) = hot_reload_target(&state.app)?;
-    send_hot_reload(&state.app, port, &secret, &path).map_err(|error| error.message)
+    send_hot_reload(
+        &state.app,
+        port,
+        &secret,
+        &path,
+        crate::config_manager::next_reload_revision(),
+    )
+    .map_err(|error| error.message)
 }
 
 /// Ask the running core which `tun.enable` it has actually applied.
@@ -406,6 +439,7 @@ fn confirmed_core_configs(port: u16, secret: &str) -> Option<serde_json::Value> 
 
 fn core_configs_client(timeout: Duration) -> Option<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .no_proxy()
         .build()
@@ -418,9 +452,8 @@ fn ask_core_configs(
     port: u16,
     secret: &str,
 ) -> Option<serde_json::Value> {
-    let resp = client
-        .get(format!("http://127.0.0.1:{port}/configs"))
-        .header("Authorization", format!("Bearer {secret}"))
+    let resp = crate::kernel::control::ClashApi::new(port, secret)
+        .request_blocking(client, &zephyr_kernel::ClashRequest::get_configs())
         .send()
         .ok()?;
     if !resp.status().is_success() {
@@ -442,8 +475,8 @@ fn record_reloaded_endpoint(
     confirmed: Option<&serde_json::Value>,
     run_config_path: &str,
 ) {
-    if let Some(endpoint) = reloaded_endpoint(confirmed, run_config_path) {
-        crate::config_manager::record_reloaded_endpoint(app, core_instance, revision, endpoint);
+    if let Some(facts) = reloaded_endpoint(confirmed, run_config_path) {
+        crate::config_manager::record_reloaded_endpoint(app, core_instance, revision, facts);
     }
 }
 
@@ -462,13 +495,11 @@ fn record_reported_endpoint(
 ) {
     let reported = core_configs_client(Duration::from_secs(2))
         .and_then(|client| ask_core_configs(&client, port, secret));
-    if let Some(answer) = reported {
-        crate::config_manager::record_reloaded_endpoint(
-            app,
-            core_instance,
-            revision,
-            crate::config_manager::endpoint_from_core_configs(&answer),
-        );
+    if let Some(facts) = reported
+        .as_ref()
+        .and_then(crate::config_manager::reported_facts)
+    {
+        crate::config_manager::record_reloaded_endpoint(app, core_instance, revision, facts);
     }
 }
 
@@ -479,20 +510,20 @@ fn record_reported_endpoint(
 fn reloaded_endpoint(
     confirmed: Option<&serde_json::Value>,
     run_config_path: &str,
-) -> Option<Option<crate::core_manager::core::ProxyEndpoint>> {
+) -> Option<RuntimeFacts> {
     if let Some(answer) = confirmed {
-        return Some(crate::config_manager::endpoint_from_core_configs(answer));
+        return crate::config_manager::reported_facts(answer);
     }
     let text = std::fs::read_to_string(run_config_path).ok()?;
     let yaml = serde_yaml::from_str::<serde_yaml::Value>(&text).ok()?;
-    Some(
+    Some(RuntimeFacts::expected(
         crate::core_manager::core::core_process::extract_configured_proxy_endpoint_from_yaml(&yaml),
-    )
+    ))
 }
 
 /// The start time of the core running now, to tell it from a later one.
 fn running_core_instance(app: &AppHandle) -> Option<std::time::Instant> {
-    crate::backend_event::lock_best_effort(&app.state::<MihomoState>().0).started_at()
+    crate::backend_event::lock_best_effort(&app.state::<CoreState>().0).started_at()
 }
 
 /// Hot-reload, then reconcile the live TUN state with the core.
@@ -574,7 +605,7 @@ pub async fn hot_reload_and_wait(state: &PrismState) -> Result<(), String> {
                 .as_ref()
                 .map_err(|msg| (msg.clone(), false, false))
                 .and_then(|(port, secret, run_config_path)| {
-                    send_hot_reload(&app, *port, secret, run_config_path)
+                    send_hot_reload(&app, *port, secret, run_config_path, revision)
                         .map_err(|error| (error.message, error.shutdown_skipped, !error.rejected))
                 });
             let shutdown_skipped = matches!(&reload_outcome, Err((_, true, _)));
@@ -634,7 +665,7 @@ pub(super) fn reload_prepared_locked(app: &AppHandle) -> Result<bool, ReloadErro
     let (port, secret, path) = hot_reload_target(app).map_err(ReloadError::not_applied)?;
     let core_instance = running_core_instance(app);
     let revision = crate::config_manager::next_reload_revision();
-    if let Err(error) = send_hot_reload(app, port, &secret, &path) {
+    if let Err(error) = send_hot_reload(app, port, &secret, &path, revision) {
         if !error.rejected {
             record_reported_endpoint(app, core_instance, revision, port, &secret);
         }
@@ -658,7 +689,14 @@ pub(super) fn reload_prepared_locked(app: &AppHandle) -> Result<bool, ReloadErro
     Ok(true)
 }
 
-type RuntimeCandidate = std::rc::Rc<std::cell::RefCell<Option<String>>>;
+#[derive(Default)]
+struct TrackedCandidate {
+    content: Option<String>,
+    source: Option<Arc<ProfileSource>>,
+    inherited: Option<Arc<AcceptedText>>,
+}
+
+type RuntimeCandidate = std::rc::Rc<std::cell::RefCell<TrackedCandidate>>;
 
 thread_local! {
     static RUNTIME_WRITE_EPOCH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -718,16 +756,65 @@ pub(crate) fn write_runtime_candidate(path: &std::path::Path, content: &str) -> 
         return Err("Runtime write cancelled because the core was stopped".to_owned());
     }
     write_file_secure_atomic(path, content)?;
-    track_runtime_candidate(Some(content));
+    update_candidate(|candidate| candidate.content = Some(content.to_owned()));
     Ok(())
 }
 
-fn track_runtime_candidate(content: Option<&str>) {
+fn update_candidate(update: impl FnOnce(&mut TrackedCandidate)) {
     RUNTIME_WRITE_CANDIDATE.with(|current| {
         if let Some(candidate) = current.borrow().as_ref() {
-            *candidate.borrow_mut() = content.map(str::to_owned);
+            update(&mut candidate.borrow_mut());
         }
     });
+}
+
+/// A clean rebuild establishes fresh provenance. Its synchronous nested
+/// writers share the same epoch until the final reload or rollback.
+pub(super) fn write_clean_runtime_candidate(
+    path: &std::path::Path,
+    content: &str,
+    source: Option<ProfileSource>,
+) -> Result<(), String> {
+    write_runtime_candidate(path, content)?;
+    update_candidate(|candidate| {
+        candidate.source = source.map(Arc::new);
+        candidate.inherited = None;
+    });
+    Ok(())
+}
+
+/// Only the bytes actually supplied to the script can establish the link.
+/// A later disk read used solely to sanitize output is not such evidence.
+fn track_script_input(input: &str, current: Option<Arc<AcceptedText>>) {
+    update_candidate(|candidate| {
+        if candidate.content.as_deref() == Some(input) {
+            return;
+        }
+        candidate.content = None;
+        candidate.inherited = current.filter(|text| text.base() == input);
+        candidate.source = candidate
+            .inherited
+            .as_ref()
+            .and_then(|text| text.profile.clone());
+    });
+}
+
+pub(super) fn attach_rebuild_source(
+    route: &mut crate::speed_test::DiagnosticRoute,
+    current: Option<&Arc<AcceptedText>>,
+) {
+    if let Some(text) = &mut route.confirmed_config {
+        update_candidate(|candidate| {
+            if candidate.content.as_deref() == Some(text.base())
+                && candidate
+                    .inherited
+                    .as_ref()
+                    .is_none_or(|input| current.is_some_and(|now| Arc::ptr_eq(input, now)))
+            {
+                text.profile.clone_from(&candidate.source);
+            }
+        });
+    }
 }
 
 /// Failed combined builds must not leave a partial candidate for a later reload.
@@ -744,6 +831,8 @@ pub(crate) struct PreparedConfigRollback {
 
 impl PreparedConfigRollback {
     pub(super) fn new(app: &AppHandle) -> Result<Self, String> {
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::kernel::reload::require_ordinary_writer(app, None)?;
         let runtime_epoch = RuntimeWriteEpoch::enter();
         let path = ensure_app_storage(app)?.core_dir.join("run_config.yaml");
         let previous = match std::fs::read_to_string(&path) {
@@ -751,7 +840,7 @@ impl PreparedConfigRollback {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(format!("Failed to preserve running config: {error}")),
         };
-        let state = app.state::<MihomoState>();
+        let state = app.state::<CoreState>();
         let original_instance = crate::backend_event::lock_best_effort(&state.0).started_at();
         Ok(Self {
             app: Some(app.clone()),
@@ -816,7 +905,7 @@ impl PreparedConfigRollback {
             crate::core_manager::core::core_process::user_stopped_since(self.runtime_epoch.epoch);
         let owned_after_stop = stopped
             && self.app.as_ref().is_some_and(|app| {
-                let state = app.state::<MihomoState>();
+                let state = app.state::<CoreState>();
                 let core = crate::backend_event::lock_best_effort(&state.0);
                 let survivor = self.original_instance.is_some()
                     && core.started_at() == self.original_instance
@@ -827,6 +916,7 @@ impl PreparedConfigRollback {
                         .runtime_epoch
                         .candidate
                         .borrow()
+                        .content
                         .as_ref()
                         .is_some_and(|candidate| {
                             std::fs::read_to_string(&self.path)
@@ -849,7 +939,11 @@ impl PreparedConfigRollback {
             },
         };
         if restored.is_ok() && (!stopped || owned_after_stop) {
-            track_runtime_candidate(self.previous.as_deref());
+            update_candidate(|candidate| {
+                candidate.content = self.previous.take();
+                candidate.source = None;
+                candidate.inherited = None;
+            });
         }
         drop(cleanup);
         if let Err(error) = restored {
@@ -880,6 +974,18 @@ impl Drop for PreparedConfigRollback {
     }
 }
 
+pub(super) fn profile_input(app: &AppHandle) -> Option<Arc<AcceptedText>> {
+    let state = app.try_state::<CoreState>()?;
+    let core = state.0.lock().ok()?;
+    core.profile_input()
+}
+
+pub(super) fn record_script_input(app: &AppHandle, input: &str) {
+    if RUNTIME_WRITE_EPOCH.with(std::cell::Cell::get).is_some() {
+        track_script_input(input, profile_input(app));
+    }
+}
+
 /// Read the current running config from `run_config.yaml` and parse as JSON.
 fn read_running_config(state: &PrismState) -> Result<serde_json::Value, String> {
     let config_str = state.with_ext(|_ext| {
@@ -887,6 +993,7 @@ fn read_running_config(state: &PrismState) -> Result<serde_json::Value, String> 
         std::fs::read_to_string(paths.core_dir.join("run_config.yaml"))
             .map_err(|e| format!("Failed to read running config: {e}"))
     })?;
+    record_script_input(&state.app, &config_str);
     serde_yaml::from_str(&config_str)
         .map_err(|e| format!("Failed to parse running config as YAML: {e}"))
 }
@@ -1041,6 +1148,8 @@ fn write_running_config(
     config: &serde_json::Value,
     before: &serde_json::Value,
 ) -> Result<(), String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    crate::kernel::reload::require_ordinary_writer(&state.app, None)?;
     let _runtime_epoch = RuntimeWriteEpoch::enter();
     // A script may add an unauthenticated control surface (such as
     // `external-controller-unix`) to the running config; the strip in
@@ -1086,6 +1195,8 @@ fn write_running_config(
     }
     let mut yaml_val = serde_yaml::to_value(&stripped)
         .map_err(|e| format!("Failed to serialize config to YAML: {e}"))?;
+    #[cfg(any(windows, target_os = "macos"))]
+    crate::kernel::reload::require_closed_device(&yaml_val)?;
     // A script that rewrote `proxy-groups` or `listeners` may have dropped
     // the speed-test group or listener: put back the missing one while a
     // core runs (a no-op when both are there), so the reload is not refused
@@ -1441,11 +1552,25 @@ mod tests {
         let answer = json!({ "mixed-port": 7892 });
         assert_eq!(
             reloaded_endpoint(Some(&answer), &path_text),
-            Some(Some(crate::core_manager::core::ProxyEndpoint::http(7892)))
+            Some(RuntimeFacts {
+                endpoint: zephyr_kernel::control::Fact::Kernel(Some(
+                    crate::core_manager::core::ProxyEndpoint::http(7892)
+                )),
+                ..RuntimeFacts::UNKNOWN
+            })
         );
         assert_eq!(
             reloaded_endpoint(None, &path_text),
-            Some(Some(crate::core_manager::core::ProxyEndpoint::http(7891)))
+            Some(RuntimeFacts::expected(Some(
+                crate::core_manager::core::ProxyEndpoint::http(7891)
+            )))
+        );
+        assert_eq!(
+            reloaded_endpoint(Some(&json!({"mixed-port": 0})), &path_text),
+            Some(RuntimeFacts {
+                endpoint: zephyr_kernel::control::Fact::Kernel(None),
+                ..RuntimeFacts::UNKNOWN
+            })
         );
         let missing = directory.path().join("missing.yaml");
         assert_eq!(reloaded_endpoint(None, &missing.to_string_lossy()), None);
@@ -1463,11 +1588,85 @@ mod tests {
         {
             let nested = RuntimeWriteEpoch::enter();
             write_runtime_candidate(&path, "second").unwrap();
-            assert_eq!(outer.candidate.borrow().as_deref(), Some("second"));
+            assert_eq!(outer.candidate.borrow().content.as_deref(), Some("second"));
             assert!(std::rc::Rc::ptr_eq(&outer.candidate, &nested.candidate));
         }
         write_runtime_candidate(&path, "restored first").unwrap();
-        assert_eq!(outer.candidate.borrow().as_deref(), Some("restored first"));
+        assert_eq!(
+            outer.candidate.borrow().content.as_deref(),
+            Some("restored first")
+        );
+    }
+
+    #[test]
+    fn clean_profile_only_follows_its_own_written_candidate() {
+        let _config = RUN_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("run_config.yaml");
+        let source = ProfileSource {
+            name: "a.yaml".to_owned(),
+            original: "# original\r\nmode: rule\r\n".to_owned(),
+        };
+        let selected = |value: &str| {
+            let mut route = crate::speed_test::route_from_config(value);
+            attach_rebuild_source(&mut route, None);
+            route.confirmed_config.unwrap().profile
+        };
+        let first = "mode: rule";
+        let second = "mode: global";
+        {
+            let _outer = RuntimeWriteEpoch::enter();
+            write_clean_runtime_candidate(&path, first, Some(source)).unwrap();
+            let original = selected(first).unwrap();
+            assert_eq!(original.original, "# original\r\nmode: rule\r\n");
+            assert!(selected(second).is_none());
+            {
+                let _nested = RuntimeWriteEpoch::enter();
+                write_runtime_candidate(&path, second).unwrap();
+                assert!(selected(first).is_none());
+            }
+            assert!(std::sync::Arc::ptr_eq(
+                &original,
+                &selected(second).unwrap()
+            ));
+            assert!(write_clean_runtime_candidate(directory.path(), first, None).is_err());
+            assert!(selected(second).is_some());
+        }
+        assert!(selected(second).is_none());
+        let _next = RuntimeWriteEpoch::enter();
+        write_runtime_candidate(&path, second).unwrap();
+        assert!(selected(second).is_none());
+    }
+
+    #[test]
+    fn script_inherits_only_exact_input_from_the_same_confirmed_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("run_config.yaml");
+        let base = "mode: rule\r\n";
+        let mut accepted = AcceptedText::new(base);
+        accepted.profile = Some(Arc::new(ProfileSource {
+            name: "a.yaml".to_owned(),
+            original: "# original".to_owned(),
+        }));
+        let before = Arc::new(accepted.with_dns("overlay".to_owned(), None));
+        let newer = Arc::new(accepted);
+        for (input, current, expected) in [
+            (base, Some(&before), true),
+            ("mode: rule\n", Some(&before), false),
+            ("overlay", Some(&before), false),
+            (base, Some(&newer), false),
+            (base, None, false),
+        ] {
+            let _epoch = RuntimeWriteEpoch::enter();
+            track_script_input(input, Some(Arc::clone(&before)));
+            let output = "mode: global";
+            write_runtime_candidate(&path, output).unwrap();
+            let mut route = crate::speed_test::route_from_config(output);
+            attach_rebuild_source(&mut route, current);
+            assert_eq!(route.confirmed_config.unwrap().profile.is_some(), expected);
+        }
     }
 
     #[test]
@@ -1547,10 +1746,20 @@ mod tests {
         };
         rollback.preserve_patch(existing.clone()).unwrap();
         rollback.preserve_patch(added.clone()).unwrap();
-        std::fs::write(&config, "partial runtime").unwrap();
+        let candidate = std::rc::Rc::clone(&rollback.runtime_epoch.candidate);
+        write_clean_runtime_candidate(
+            &config,
+            "partial runtime",
+            Some(ProfileSource {
+                name: "a.yaml".to_owned(),
+                original: "mode: global".to_owned(),
+            }),
+        )
+        .unwrap();
         std::fs::write(&existing, "changed patch").unwrap();
         std::fs::write(&added, "new patch").unwrap();
         drop(rollback);
+        assert!(candidate.borrow().source.is_none());
         assert_eq!(std::fs::read_to_string(config).unwrap(), "old runtime");
         assert_eq!(std::fs::read_to_string(existing).unwrap(), "old patch");
         assert!(!added.exists());

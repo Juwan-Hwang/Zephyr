@@ -1,5 +1,17 @@
 {
+  "bundle": {
+    "linux": {
+      "deb": {
+        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libayatana-appindicator3-1", "nftables", "pkexec | policykit-1"],
+        "files": {"/usr/libexec/zephyr-service": "bundled/zephyr-service.bin"}
+      },
+      "rpm": {
+        "depends": ["webkit2gtk4.1", "gtk3", "libayatana-appindicator-gtk3", "nftables", "polkit"],
+        "files": {"/usr/libexec/zephyr-service": "bundled/zephyr-service.bin"}
+      }
+    }
+  },
   "build": {
-    "beforeBundleCommand": "mkdir -p \"${XDG_CACHE_HOME:-$HOME/.cache}/tauri\" && cp ../../scripts/linuxdeploy-plugin-gtk.sh \"${XDG_CACHE_HOME:-$HOME/.cache}/tauri/linuxdeploy-plugin-gtk.sh\" && chmod +x \"${XDG_CACHE_HOME:-$HOME/.cache}/tauri/linuxdeploy-plugin-gtk.sh\""
+    "beforeBundleCommand": "node scripts/bundle-linux.mjs"
   }
 }

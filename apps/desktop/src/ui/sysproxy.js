@@ -4,7 +4,8 @@
  * Extracted from ui.js for modularity.
  */
 
-import { getConfig, invoke } from '../api.js';
+import { invoke } from '../api.js';
+import { getConfig } from '../kernel-client.js';
 import { sysproxyLogger } from '../utils/logger.js';
 import { showNotification } from './notifications.js';
 import { translations, currentLang, t } from '../i18n.js';

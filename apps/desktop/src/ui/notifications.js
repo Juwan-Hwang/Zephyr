@@ -66,7 +66,7 @@ export function showNotification(message, type = 'info', title = null, { log = t
         const victim = oldestOfLowestTier(container);
         if (!victim) break;
         if (Number(victim.dataset.priority) < incomingPriority) {
-            if (log) _forwardNotification(type, title, message);
+            if (log) _forwardNotification(type);
             return;
         }
         victim.remove();
@@ -180,7 +180,7 @@ export function showNotification(message, type = 'info', title = null, { log = t
         notif.addEventListener('focusout', release);
     }
 
-    if (log) _forwardNotification(type, title, message);
+    if (log) _forwardNotification(type);
 }
 
 /**
@@ -200,15 +200,12 @@ function _tr(key, fallback) {
  * Extracted from showNotification to keep its cognitive complexity
  * below the SonarCloud threshold (15).
  * @param {string} type
- * @param {string|null} title
- * @param {string} message
  */
-function _forwardNotification(type, title, message) {
+function _forwardNotification(type) {
     const level = /** @type {'error'|'warn'|'info'} */ (
         { error: 'error', warning: 'warn' }[type] ?? 'info'
     );
-    const msg = title ? `[${title}] ${message}` : message;
-    forwardToBackend(level, 'notification', msg);
+    forwardToBackend(level, 'notification');
 }
 
 /**

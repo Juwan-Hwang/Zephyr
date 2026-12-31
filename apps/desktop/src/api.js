@@ -1,8 +1,12 @@
 // @ts-check
-import { DEFAULT_LATENCY_TEST_URL, normalizeLatencyTestUrl } from './latency-defaults.js';
-import { setWsBaseUrl, setWsSecret } from './websocket.js';
+import { supportsRead } from './kernel-client/capabilities.js';
+import { DEFAULT_LATENCY_TEST_URL, normalizeLatencyTestUrl, effectiveLatencyUrl } from './latency-defaults.js';
+import { replaceTrafficSession } from './websocket.js';
 import { COMMANDS } from '@zephyr/shared';
 import { apiLogger } from './utils/logger.js';
+import { appStore } from './ui/state.js';
+import { hasGlobalSelector, normalize } from './kernel-client/normalize.js';
+import { covers, routedMenu, validController, validRun, validSession } from './kernel-client/session.js';
 import { Bus, Events } from './ui/events.js';
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -13,7 +17,16 @@ import { Bus, Events } from './ui/events.js';
 let BASE_URL = 'http://127.0.0.1:9090';
 
 /** 运行时状态（sealed，防止意外扩展） */
-const _state = Object.seal({ secret: '' });
+const _state = Object.seal({ secret: '', readOnly: false });
+// A configuration refresh may retry within one process. A handoff, even on
+// the same port, retires every request through its last response byte.
+let requests = new AbortController();
+let sessionRead = 0;
+let pendingSessionRead = 0;
+/** @type {import('./kernel-client/session.js').RunRef|null} */
+let latestRun = null;
+/** @type {{info: any, facts: any, activeConfig: string|null, routedMenu?: import('./kernel-client/session.js').RoutedMenu}|null} Controller credentials stay private. */
+let published = null;
 
 /** @type {boolean} 内核是否可达（连接未被拒绝） */
 let _coreReachable = true;
@@ -72,19 +85,20 @@ const DEFAULT_TIMEOUT = 10_000;
  * - 网络异常 / 超时同样抛出 {@link ApiError}
  *
  * @param {string} endpoint  - 相对于 BASE_URL 的路径，如 `/proxies`
- * @param {RequestInit & { timeout?: number, abortAfterHeaders?: boolean }} [init]
- *   `abortAfterHeaders`: the caller's `signal` keeps aborting the request
- *   after the response is returned (while its body is read); otherwise it is
- *   detached.
- * @returns {Promise<Response>}
+ * @param {RequestInit & { timeout?: number, json?: boolean }} [init]
+ * @returns {Promise<any>} Parsed JSON for reads, the response for writes.
  * @throws {ApiError}
  */
 async function apiFetch(endpoint, init = {}) {
-  const { timeout = DEFAULT_TIMEOUT, signal: externalSignal, abortAfterHeaders = false, headers, ...rest } = init;
+  const { timeout = DEFAULT_TIMEOUT, signal: externalSignal, json = false, headers, ...rest } = init;
   // Query values can contain signed test URLs. Diagnostics only need the route.
   const diagnosticEndpoint = endpoint.split('?')[0];
   const safeTimeout = Math.max(1000, Math.min(timeout, 300000));
 
+  if (!BASE_URL || (_state.readOnly && rest.method)) {
+    throw new ApiError('Controller operation unavailable', { endpoint: diagnosticEndpoint });
+  }
+  const session = requests.signal;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), safeTimeout);
 
@@ -95,19 +109,22 @@ async function apiFetch(endpoint, init = {}) {
   }
   const onExternalAbort = () => controller.abort();
   externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
-  const detachExternal = () => externalSignal?.removeEventListener('abort', onExternalAbort);
+  session.addEventListener('abort', onExternalAbort, { once: true });
 
   try {
-    const res = await fetch(`${BASE_URL}${endpoint}`, {
+    const res = await abortableRead(fetch(`${BASE_URL}${endpoint}`, {
       ...rest,
+      redirect: 'error',
+      cache: 'no-store',
       signal: controller.signal,
       headers: { ...getHeaders(), ...headers },
-    });
+    }), controller.signal);
+    if (session.aborted) throw new ProxyConfigurationPending();
 
     if (!res.ok) {
       /** @type {string|undefined} */
       let body;
-      try { body = (await res.text()).slice(0, 2000); } catch { /* unreadable body */ }
+      try { body = (await abortableRead(res.text(), controller.signal)).slice(0, 2000); } catch { /* unreadable body */ }
       throw new ApiError(`HTTP ${res.status}: ${res.statusText}`, {
         status: res.status,
         endpoint: diagnosticEndpoint,
@@ -122,10 +139,13 @@ async function apiFetch(endpoint, init = {}) {
       apiLogger.info('core connection restored');
     }
 
-    if (!abortAfterHeaders) detachExternal();
-    return res;
+    if (!json) return res;
+    const data = await abortableRead(res.json(), controller.signal);
+    if (session.aborted) throw new ProxyConfigurationPending();
+    return data;
   } catch (err) {
-    detachExternal();
+    if (session.aborted) throw new ProxyConfigurationPending();
+    if (json && externalSignal?.aborted) throw new DOMException('Request cancelled', 'AbortError');
     if (err instanceof ApiError) throw err;
 
     const error = /** @type {Error} */ (err);
@@ -151,6 +171,8 @@ async function apiFetch(endpoint, init = {}) {
     );
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+    session.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -169,7 +191,95 @@ const _t = typeof window !== 'undefined' ? window.__TAURI_INTERNALS__ : undefine
  */
 function invoke(cmd, args) {
   if (!_t?.invoke) throw new Error('[API] Tauri IPC not available');
-  return _t.invoke(cmd, args);
+  if (!reloadCommands.has(cmd)) return _t.invoke(cmd, args);
+  const run = bundledWriteRun();
+  if (cmd === COMMANDS.UPDATE_CONFIG) {
+    // A queued edit may already carry the run visible when the user edited.
+    // Never upgrade a retired edit to the session at the head of the queue.
+    if (!run || published?.info.federated || (args && hasOwn(args, 'run')
+        && (!validRun(args.run) || !ownsWriteRun(args.run)))) {
+      return Promise.reject(new ApiError('Configuration update unavailable for this session'));
+    }
+    args = { ...args, run, expectProfile: args?.expectProfile ?? published?.activeConfig ?? '' };
+  }
+  const result = _t.invoke(cmd, args);
+  if (!run && cmd !== COMMANDS.APPLY_RUNTIME_DNS) return result;
+  // A subsequent selection restore must target the confirmed PUT. A missed
+  // event or the heartbeat can arrive after that restore would have run.
+  return result.then(async (/** @type {any} */ reply) => {
+    const outcome = reloadOutcome(cmd, reply);
+    if (run && outcome !== 'unchanged' && ownsWriteRun(run)) {
+      await refreshKernelSession({ invalidate: outcome === 'uncertain', notify: true });
+    }
+    return reply;
+  }, async (/** @type {any} */ failure) => {
+    if (cmd !== COMMANDS.APPLY_RUNTIME_DNS) throw failure;
+    // A lost IPC reply can also hide an applied PUT. Retire the submitting
+    // generation before the read, even if no invalidation event arrived.
+    if (run && ownsWriteRun(run) && failure?.delivery !== 'unsent' && failure?.delivery !== 'rejected') {
+      await refreshKernelSession({ invalidate: true, notify: true });
+    }
+    if (typeof failure?.message === 'string' && typeof failure?.delivery === 'string') {
+      throw new Error(failure.message);
+    }
+    throw failure;
+  });
+}
+
+/** Interpret the Rust result for each command. An uncertain PUT in a batch
+ * invalidates the prior session even if another entry reports success.
+ * @param {string} cmd @param {any} reply
+ * @returns {'changed'|'uncertain'|'unchanged'}
+ */
+function reloadOutcome(cmd, reply) {
+  switch (cmd) {
+    case COMMANDS.APPLY_RUNTIME_DNS:
+      return reply === 'unchanged' ? 'unchanged' : 'changed';
+    case COMMANDS.UPDATE_CONFIG:
+      if (reply?.reload_unconfirmed === true) return 'uncertain';
+      return reply?.hot_reload_success === true ? 'changed' : 'unchanged';
+    case COMMANDS.PRISM.REBUILD:
+    case COMMANDS.PRISM.APPLY:
+      if (reply?.hot_reload_uncertain === true) return 'uncertain';
+      return (reply?.status?.hot_reload_success ?? reply?.hot_reload_success) === true ? 'changed' : 'unchanged';
+    default: {
+      // OverrideLog uses camelCase. A dry run or stopped-core save may
+      // modify the document without delivering it to the active process.
+      const logs = Array.isArray(reply) ? reply : [reply];
+      if (logs.some(log => log?.reloadUncertain === true)) return 'uncertain';
+      return logs.some(log => log?.reloaded === true) ? 'changed' : 'unchanged';
+    }
+  }
+}
+
+/** @type {Set<string>} */
+const reloadCommands = new Set([
+  COMMANDS.UPDATE_CONFIG, COMMANDS.APPLY_RUNTIME_DNS, COMMANDS.PRISM.REBUILD, COMMANDS.PRISM.APPLY,
+  COMMANDS.OVERRIDE.SET_CONTENT, COMMANDS.OVERRIDE.REFRESH_REMOTE, COMMANDS.OVERRIDE.APPLY_ALL,
+]);
+
+/** A Tauri Channel<String> with exactly one start ticket. The end frame
+ * can precede the message. Release the callback even on an IPC error.
+ * @param {string} command
+ * @param {object} args
+ * @param {(ticket: string) => void} onTicket
+ */
+export async function invokeWithStartTicket(command, args, onTicket) {
+  if (!_t?.transformCallback || !_t.unregisterCallback) throw new Error('[API] Tauri channel unavailable');
+  let listening = true;
+  /** @param {{index: number, message?: unknown, end?: boolean}} frame */
+  function handle(frame) {
+    if (!listening || frame?.index !== 0 || frame.end || typeof frame.message !== 'string' || !frame.message) return;
+    listening = false;
+    onTicket(frame.message);
+  }
+  const id = _t.transformCallback(handle);
+  try {
+    return await invoke(command, { ...args, onStarted: '__CHANNEL__:' + id });
+  } finally {
+    listening = false;
+    _t.unregisterCallback(id);
+  }
 }
 
 /**
@@ -330,6 +440,141 @@ export { invoke, listen, openUrl, getCurrentWindow };
 //  Helpers
 // ═══════════════════════════════════════════════════════════════════════════════
 
+/** Replace the whole transport before allowing any more controller work.
+ * @param {{port: number, secret: string} | null} controller
+ * @param {boolean} [readOnly] Until the host admits writes for this dialect.
+ */
+export function replaceControllerSession(controller, readOnly = false) {
+  sessionRead++;
+  published = null;
+  const valid = validController(controller);
+  replaceTransport(valid ? controller : null, readOnly);
+  appStore.set({ kernelInfo: null, kernelControl: valid && !readOnly ? 'ClashMihomo' : null });
+}
+
+/** @param {import('./kernel-client/session.js').Controller|null} controller @param {boolean} readOnly
+ * @param {boolean} [sameProcess] */
+function replaceTransport(controller, readOnly, sameProcess = false) {
+  const retired = requests;
+  requests = new AbortController();
+  BASE_URL = controller ? 'http://127.0.0.1:' + controller.port : '';
+  _state.secret = controller?.secret ?? '';
+  _state.readOnly = !controller || readOnly;
+  // A profile recovery owns its process across its own Prism and DNS PUTs.
+  // Each PUT still retires requests, streams, provider reads and queued writes.
+  if (!sameProcess) noteCoreReplaced();
+  setCoreReachable(!!controller);
+  clearProviderCache();
+  replaceTrafficSession(controller);
+  retired.abort();
+}
+
+/** Only return metadata. The controller is never carried by the store or bus. */
+export function currentKernelSession() {
+  return published;
+}
+
+/** Capture at user intent, before waiting for a queue or reading a profile.
+ * @returns {import('./kernel-client/session.js').RunRef|null}
+ */
+export function bundledWriteRun() {
+  const info = published?.info;
+  return !_state.readOnly && !coreReplacementInProgress() && info?.caps?.control === 'ClashMihomo'
+    && validRun(info.run) ? info.run : null;
+}
+
+/** @param {import('./kernel-client/session.js').RunRef} expected */
+export function ownsWriteRun(expected) {
+  const run = bundledWriteRun();
+  return !!run && covers(run, expected) && covers(expected, run);
+}
+
+export function readingKernelSession() {
+  return pendingSessionRead === sessionRead && pendingSessionRead !== 0;
+}
+
+/** A launch receipt advances the floor even while its controller is parked.
+ * A delayed notification for the retired process must not cancel that read.
+ * @param {import('./kernel-client/session.js').RunRef} run
+ */
+export function canFollowRun(run) {
+  return !latestRun || covers(run, latestRun);
+}
+
+function dialect() {
+  return published?.info.caps?.control ?? 'ClashMihomo';
+}
+
+/** Read the authoritative session after invalidation or window reattachment.
+ * A receipt can advance the minimum generation but cannot authorize a controller.
+ * @param {{invalidate?: boolean, receipt?: import('./kernel-client/session.js').RunRef, notify?: boolean, preferenceOnly?: boolean}} [options]
+ */
+export async function refreshKernelSession({ invalidate = false, receipt, notify = false, preferenceOnly = false } = {}) {
+  if (validRun(receipt)) {
+    if (!canFollowRun(receipt)) return null;
+    latestRun = Object.freeze({ ...receipt });
+  }
+  const previous = published?.info;
+  if (invalidate) replaceControllerSession(null);
+  const read = ++sessionRead;
+  pendingSessionRead = read;
+  try {
+    return await readKernelSession(read, invalidate, notify, previous, preferenceOnly);
+  } finally {
+    if (pendingSessionRead === read) pendingSessionRead = 0;
+  }
+}
+
+/** @param {number} read @param {boolean} invalidate @param {boolean} notify @param {any} previous @param {boolean} preferenceOnly */
+async function readKernelSession(read, invalidate, notify, previous, preferenceOnly) {
+  for (const delay of [0, 50, 150, 450]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (read !== sessionRead) return null;
+    let response;
+    try {
+      response = await diagnosticInvoke(COMMANDS.GET_KERNEL_SESSION);
+    } catch (error) {
+      if (error === 'busy') continue;
+      break;
+    }
+    if (read !== sessionRead) return null;
+    if (!validSession(response)) break;
+    const { info, facts, controller } = response;
+    const run = info.run;
+    if (run && latestRun && !covers(run, latestRun)) break;
+    const control = run ? info.caps?.control ?? null : null;
+    // The first heartbeat after an ordinary startup can fill in the run
+    // metadata without interrupting a stream opened with the same credentials.
+    const sameTransport = controller ? BASE_URL === 'http://127.0.0.1:' + controller.port
+      && _state.secret === controller.secret && _state.readOnly === (control !== 'ClashMihomo') : !BASE_URL;
+    const unchanged = !invalidate && sameTransport && (previous
+      ? previous.kind === info.kind && previous.native === info.native
+        && (run ? previous.run && covers(previous.run, run) : !previous.run)
+      : control === 'ClashMihomo');
+    if (run) latestRun = Object.freeze(run);
+    const activeConfig = typeof response.activeConfig === 'string' ? response.activeConfig : null;
+    const menu = routedMenu(response);
+    published = Object.freeze({ info: Object.freeze(info), facts: Object.freeze(facts), activeConfig, ...(menu && { routedMenu: menu }) });
+    const sameProcess = !invalidate && sameTransport && control === 'ClashMihomo'
+      && previous?.run?.instance === run?.instance;
+    if (!unchanged && (controller || BASE_URL)) replaceTransport(controller, control !== 'ClashMihomo', sameProcess);
+    appStore.set({ kernel: info.kind, kernelControl: control, kernelInfo: published.info });
+    if (notify && !unchanged) {
+      if (run && previous?.run?.instance !== run.instance) {
+        const dnsOverlay = control === 'ClashMihomo' && typeof response.dnsOverlay === 'boolean' ? response.dnsOverlay : null;
+        Bus.emit(Events.CORE_RESTARTED, { activeConfig, trafficUpdated: true, prepared: true, dnsOverlay });
+      } else {
+        Bus.emit(Events.DIAGNOSTICS_INVALIDATED);
+      }
+    }
+    return published;
+  }
+  // A sidecar write cannot replace a controller. Failure to refresh its
+  // attribution alone is no reason to interrupt streams on the live run.
+  if (read === sessionRead && !invalidate && !preferenceOnly) replaceControllerSession(null);
+  return null;
+}
+
 /**
  * 设置 API 基地址
  * @param {string} url - 完整的 HTTP 基地址，如 `http://127.0.0.1:9090`
@@ -409,6 +654,7 @@ function getHeaders() {
  * @throws {ApiError} 请求失败时抛出
  */
 export async function getProxies() {
+  const session = requests.signal;
   const desktop = isIpcAvailable();
   // Ready-generation reads reject active transitions, including a reload
   // whose start and finish both surround this HTTP snapshot. A reload (a
@@ -422,13 +668,16 @@ export async function getProxies() {
       await new Promise((resolve) => setTimeout(resolve, Math.min(_proxyReadSettle.stepMs, Math.max(0, deadline - performance.now()))));
       if (performance.now() >= deadline) break;
     }
+    if (session.aborted || !BASE_URL) throw new ProxyConfigurationPending();
     const generation = _providerGen;
     const nativeBefore = desktop ? await speedTestReadyGeneration().catch(() => null) : null;
+    if (session.aborted) throw new ProxyConfigurationPending();
     if (desktop && nativeBefore === null) continue;
     let data;
     try {
-      data = await apiJson('/proxies');
+      data = normalize(await apiJson('/proxies'), dialect(), 'proxies');
     } catch (error) {
+      if (session.aborted) throw new ProxyConfigurationPending();
       const nativeAfter = desktop ? await speedTestReadyGeneration().catch(() => null) : null;
       const changed = generation !== _providerGen
         || (desktop && nativeAfter === null)
@@ -500,6 +749,7 @@ export function stripSpeedTestGroup(data, owned = false) {
  * @throws {ApiError}
  */
 export async function getProxyProviders() {
+  if (!supportsRead(published?.info, 'proxyProvidersApi')) return { providers: {} };
   return apiJson('/providers/proxies');
 }
 
@@ -583,6 +833,7 @@ function loadNodeProviders() {
  * @returns {Promise<string | null>}
  */
 async function providerOfNode(name, refresh = false, verify = false) {
+  if (!supportsRead(published?.info, 'proxyProvidersApi')) return null;
   const generation = _providerGen;
   const current = () => (_nodeProviders && _nodeProviders.gen === _providerGen ? _nodeProviders : null);
   const age = () => performance.now() - (current()?.ts ?? 0);
@@ -822,7 +1073,7 @@ function providerFlight(gen) {
           _providerInFlight = null;
         }
         return providerProxies;
-      }).catch(err => {
+      }).catch(() => {
         if (current()) {
           // Preserve previous cache if it had valid data; only set failed flag
           // so we don't wipe good nodes on a transient failure. A failure
@@ -835,7 +1086,7 @@ function providerFlight(gen) {
           }
           _providerInFlight = null;
         }
-        apiLogger.warn('[getProxiesMerged] /providers/proxies fetch failed, using raw /proxies data', err);
+        if (current()) apiLogger.warn('[getProxiesMerged] provider read failed, using proxy data');
         return null;
       }),
     };
@@ -852,8 +1103,10 @@ function providerFlight(gen) {
  * @throws {ApiError}
  */
 export async function getProxiesMerged(existingData) {
+  const session = requests.signal;
   const data = existingData || await getProxies();
-  if (!data?.proxies) return data;
+  if (session.aborted) throw new ProxyConfigurationPending();
+  if (!data?.proxies || !supportsRead(published?.info, 'proxyProvidersApi')) return data;
 
   const allNames = collectAllProxyNames(data.proxies);
   const missingNames = [...allNames].filter(
@@ -879,22 +1132,16 @@ export async function getProxiesMerged(existingData) {
 
   const gen = _providerGen;
   let providerProxies = null;
-  // A snapshot expired while this caller waited (a retest finished) carries
-  // the history it replaced: read again rather than merge it.
+  // Retests can expire the provider snapshot without changing the session.
   for (let attempt = 0; attempt < 3; attempt++) {
     const flight = providerFlight(gen);
     providerProxies = await flight.promise;
+    if (session.aborted) throw new ProxyConfigurationPending();
     if (gen !== _providerGen || flight.snapshot === _providerSnapshot) break;
     providerProxies = null;
     const fresher = tryProviderCache(missingNames, mergedProxies, performance.now(), data);
     if (fresher) return fresher;
   }
-  // A failed request keeps the last-known-good nodes in the cache: hand them
-  // to this caller too, not only to the next read. So do the retries running
-  // out while retests kept expiring the snapshot (a download test expires it
-  // after each node): those nodes may be old, but the cache marks them as
-  // cached (freshProxyRecords), and dropping them would read as "providers
-  // loading".
   if (!providerProxies && gen === _providerGen) {
     const fallback = tryProviderCache(missingNames, mergedProxies, performance.now(), data, true);
     if (fallback) return fallback;
@@ -948,13 +1195,16 @@ export async function switchProxyResult(group, name, options = {}) {
   // generation is the one at the time it was made, also when `prepare`
   // still runs.
   const generation = coreGeneration;
-  const desktopOrdinary = group !== 'GLOBAL' && isIpcAvailable();
+  const desktop = isIpcAvailable();
+  const run = bundledWriteRun();
+  const desktopOrdinary = desktop && !!run && group !== 'GLOBAL';
   const nativeGenerationAtClick = desktopOrdinary ? speedTestReadyGeneration().catch(() => null) : Promise.resolve(null);
   // A hot reload can replace same-named groups without replacing the process.
   // Capture its invalidation before waiting for this group's earlier switches.
   const providersGeneration = _providerGen;
   const selectionGeneration = _selectionGen;
-  const outdated = () => generation !== coreGeneration || providersGeneration !== _providerGen || restartsRunning > 0;
+  const outdated = () => _state.readOnly || (desktop && (!run || !ownsWriteRun(run))) || generation !== coreGeneration
+    || providersGeneration !== _providerGen || restartsRunning > 0;
   // Whether the request went out: one that failed after that (no answer)
   // may still have been applied by the core.
   let sent = false;
@@ -964,7 +1214,7 @@ export async function switchProxyResult(group, name, options = {}) {
     if (outdated() || (desktopOrdinary && nativeGeneration === null)) return { ok: false, reason: SWITCH_BUSY };
     if (!options.prepare && !options.canSend && !options.skipIfCurrent && !options.beforeSend) {
       sent = true;
-      return sendProxySwitch(group, name, nativeGeneration);
+      return sendProxySwitch(group, name, run, nativeGeneration);
     }
     const prepared = options.prepare ? await options.prepare() : undefined;
     if (outdated()) return { ok: false, reason: SWITCH_BUSY, prepared };
@@ -992,7 +1242,7 @@ export async function switchProxyResult(group, name, options = {}) {
     }
     options.beforeSend?.();
     sent = true;
-    return { ...(await sendProxySwitch(group, name, nativeGeneration)), prepared };
+    return { ...(await sendProxySwitch(group, name, run, nativeGeneration)), prepared };
   });
   /** @type {Promise<unknown>} */
   const settled = mine.catch(() => undefined);
@@ -1018,6 +1268,9 @@ export async function switchProxyResult(group, name, options = {}) {
     // a sent switch with no answer does above.
     if (sent && (result.ok || ('maybeApplied' in result && result.maybeApplied))) noteAcceptedSwitch(group, seq, generation, selectionGeneration);
     else noteRefusedSwitch(seq);
+    if (desktop && result.ok && outdated()) {
+      return { ok: false, reason: SWITCH_BUSY, maybeApplied: sent, seq };
+    }
     return { ...result, seq };
   } finally {
     proxySwitchesInFlight -= 1;
@@ -1280,10 +1533,11 @@ const GLOBAL_SWITCH_UNCONFIRMED = 'Failed to switch GLOBAL proxy group';
 /**
  * @param {string} group
  * @param {string} name
+ * @param {import('./kernel-client/session.js').RunRef|null} run
  * @param {number|null} [generation] captured before an ordinary desktop switch queued
  * @returns {Promise<{ ok: boolean, reason: unknown, error?: ApiError, maybeApplied?: boolean, selectionUnchanged?: boolean }>}
  */
-async function sendProxySwitch(group, name, generation = null) {
+async function sendProxySwitch(group, name, run, generation = null) {
   try {
     // GLOBAL switches go through the backend so the user-change generation is
     // bumped under the restore lock; otherwise an in-flight fallback restore
@@ -1291,11 +1545,11 @@ async function sendProxySwitch(group, name, generation = null) {
     // group (exact name) uses this path. Other desktop groups share the
     // runtime config lock with DNS reloads so selections survive an overlay.
     if (group === 'GLOBAL') {
-      const alreadyCurrent = await invoke(COMMANDS.SWITCH_GLOBAL_NODE, { name });
+      const alreadyCurrent = await invoke(COMMANDS.SWITCH_GLOBAL_NODE, { name, run });
       return { ok: true, reason: null, selectionUnchanged: alreadyCurrent === true };
     }
     if (isIpcAvailable()) {
-      await invoke(COMMANDS.SWITCH_PROXY_NODE, { group, name, generation });
+      await invoke(COMMANDS.SWITCH_PROXY_NODE, { group, name, generation, run });
       return { ok: true, reason: null };
     }
     await apiFetch(`/proxies/${controllerPathSegment(group)}`, {
@@ -1328,7 +1582,7 @@ async function sendProxySwitch(group, name, generation = null) {
     // The backend rejects with a plain Error carrying the real reason (e.g.
     // "Subscription update in progress, please try again", "GLOBAL proxy group
     // no longer contains node '<name>'").
-    apiLogger.warn(`switchProxy('${group}', '${name}') rejected:`, err);
+    apiLogger.warn('Controller selection rejected');
     // The backend says when a request reached the core but got no answer (a
     // timeout, a lost reply): the core may have switched, so the switch is
     // reported failed but not filed as refused. No core, a failed
@@ -1371,41 +1625,10 @@ export async function switchProxy(group, name) {
  * @throws {ApiError} 请求失败时抛出
  */
 export async function getConfig() {
-  return apiJson('/configs');
-}
-
-/**
- * 动态修改核心配置 (PATCH)
- * @param {Object} payload - 要合并的配置片段
- * @param {{ signal?: AbortSignal }} [options]
- * @returns {Promise<boolean>} 是否成功
- * @throws {ApiError}
- */
-export async function patchConfig(payload, { signal } = {}) {
-  await apiFetch('/configs', {
-    method: 'PATCH',
-    signal,
-    body: JSON.stringify(payload),
-  });
-  return true;
-}
-
-/**
- * 从磁盘热重载核心配置文件
- * @param {string} [_path='run_config.yaml'] - 配置文件名（仅用于语义，实际由 core 决定）
- * @returns {Promise<boolean>} 是否成功
- */
-export async function reloadConfig(_path = 'run_config.yaml') {
-  try {
-    const res = await apiFetch('/configs?force=true', {
-      method: 'PUT',
-      body: JSON.stringify({ path: '', payload: '' }),
-    });
-    return res.ok;
-  } catch (err) {
-    apiLogger.debug('reloadConfig failed:', err);
-    return false;
-  }
+  const session = requests.signal;
+  const data = await apiJson('/configs');
+  if (session.aborted) throw new ProxyConfigurationPending();
+  return normalize(data, dialect(), 'configs');
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1426,42 +1649,7 @@ export async function closeAllConnections() {
  * @throws {ApiError}
  */
 export async function getConnections() {
-  // apiFetch's timeout ends with the headers: a body that never completes
-  // would leave this pending (and the page's refresh waiting on it) forever.
-  // The request stays tied to this controller until the body is read, so a
-  // body timeout aborts the fetch itself rather than only giving up on it.
-  const request = new AbortController();
-  const res = await apiFetch('/connections', { signal: request.signal, abortAfterHeaders: true });
-  return readJsonWithin(res, DEFAULT_TIMEOUT, '/connections', () => request.abort());
-}
-
-/**
- * `res.json()`, failing with an {@link ApiError} when the body has not
- * arrived within `ms`. `abort` then aborts the request the body belongs to
- * (a body that `res.json()` is reading is locked and cannot be cancelled).
- * @param {Response} res
- * @param {number} ms
- * @param {string} endpoint
- * @param {() => void} abort
- * @param {AbortSignal} [signal]
- * @returns {Promise<any>}
- */
-async function readJsonWithin(res, ms, endpoint, abort, signal = undefined) {
-  /** @type {ReturnType<typeof setTimeout>|undefined} */
-  let timer;
-  const body = res.json();
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      body.catch(() => { /* aborted below */ });
-      abort();
-      reject(new ApiError(`Request timeout (${ms}ms): ${endpoint}`, { endpoint }));
-    }, ms);
-  });
-  try {
-    return await abortableRead(Promise.race([body, timeout]), signal);
-  } finally {
-    clearTimeout(timer);
-  }
+  return apiJson('/connections');
 }
 
 /** Stop one caller waiting for shared work without cancelling the other callers.
@@ -1483,23 +1671,13 @@ async function abortableRead(pending, signal) {
   finally { signal.removeEventListener('abort', onAbort); }
 }
 
-/** JSON reads used during startup and serialized actions must bound the body too.
+/** Keep the timeout and both cancellation sources through the body read.
  * @param {string} endpoint
  * @param {AbortSignal} [signal]
- * @returns {Promise<any>}
+ * @param {number} [timeout]
  */
-async function apiJson(endpoint, signal) {
-  const request = new AbortController();
-  const onAbort = () => request.abort();
-  if (signal?.aborted) throw new DOMException('Request cancelled', 'AbortError');
-  signal?.addEventListener('abort', onAbort, { once: true });
-  try {
-    const response = await apiFetch(endpoint, { signal: request.signal, abortAfterHeaders: true });
-    return await readJsonWithin(response, DEFAULT_TIMEOUT, endpoint, () => request.abort(), signal);
-  } finally {
-    signal?.removeEventListener('abort', onAbort);
-    request.abort();
-  }
+function apiJson(endpoint, signal, timeout) {
+  return apiFetch(endpoint, { signal, timeout, json: true });
 }
 
 /**
@@ -1569,7 +1747,7 @@ export function setLatencyTestUrl(url) {
 
 /** @returns {string} */
 export function getLatencyTestUrl() {
-  return _latencyTestUrl;
+  return effectiveLatencyUrl(_latencyTestUrl, published?.info);
 }
 
 /**
@@ -1586,7 +1764,12 @@ export function getLatencyTestUrl() {
  *   signal; a node switch on Home must not skip its nodes)
  * @returns {Promise<number>} 延迟（ms），失败或中止时返回 -1
  */
-export async function testProxy(name, customTimeout = 5000, signal = undefined, { shared = true, url = _latencyTestUrl } = {}) {
+export async function testProxy(name, customTimeout = 5000, signal = undefined, { shared = true, url = getLatencyTestUrl() } = {}) {
+  // The primary resolves bridge servers while dialing. A controller delay
+  // request would look identical to real traffic at the activation socket.
+  if (published?.info?.federated) return -1;
+  // Ignoring a user-specified HTTP destination would measure a different URL.
+  if (!supportsRead(published?.info, 'delayAcceptsHttpUrl') && !url.toLowerCase().startsWith('https://')) return -1;
   const generation = _providerGen;
   const localController = new AbortController();
   const timeout = setTimeout(() => localController.abort(), customTimeout + 1000);
@@ -1610,37 +1793,29 @@ export async function testProxy(name, customTimeout = 5000, signal = undefined, 
     // The test's own timeout and Stop keep aborting the request while the
     // body is read: a body that stalls after the headers would otherwise
     // leave the test pending.
-    const fetchOpts = {
-      signal: localController.signal,
-      timeout: customTimeout + 2000,
-      abortAfterHeaders: true,
-    };
-    let res;
+    const read = (/** @type {string} */ path) => apiJson(path, localController.signal, customTimeout + 2000);
+    let data;
     try {
-      res = await apiFetch(apiUrl, fetchOpts);
+      data = await read(apiUrl);
     } catch (err) {
       // A proxy-provider's node: `/proxies/:name` does not know it.
       // Stop and the test's deadline end this wait too.
-      let provider = !localController.signal.aborted && isNotFound(err) && generation === _providerGen
+      let provider = supportsRead(published?.info, 'providerHealthcheck')
+        && !localController.signal.aborted && isNotFound(err) && generation === _providerGen
         ? await Promise.race([providerOfNode(name, false, true), whenAborted(localController.signal)]) : null;
       if (!provider || localController.signal.aborted || generation !== _providerGen) throw err;
-      const providerRequest = (/** @type {string} */ owner) => apiFetch(`/providers/proxies/${controllerPathSegment(owner)}/${controllerPathSegment(name)}/healthcheck?timeout=${customTimeout}&url=${encodeURIComponent(testUrl)}`, fetchOpts);
+      const providerRequest = (/** @type {string} */ owner) => read(`/providers/proxies/${controllerPathSegment(owner)}/${controllerPathSegment(name)}/healthcheck?timeout=${customTimeout}&url=${encodeURIComponent(testUrl)}`);
       try {
-        res = await providerRequest(provider);
+        data = await providerRequest(provider);
       } catch (routeError) {
         if (!isNotFound(routeError) || generation !== _providerGen || localController.signal.aborted) throw routeError;
         provider = await Promise.race([providerOfNode(name, true), whenAborted(localController.signal)]);
         if (!provider || localController.signal.aborted || generation !== _providerGen) throw routeError;
-        res = await providerRequest(provider);
+        data = await providerRequest(provider);
       }
     }
 
-    if (res.ok) {
-      const data = await res.json();
     return !localController.signal.aborted && generation === _providerGen ? data.delay : -1;
-    }
-
-    return -1;
   } catch (err) {
     if (err instanceof ApiError && err.status != null) {
       // HTTP 错误（如 404/503/504）— 延迟测试中的正常情况
@@ -1748,59 +1923,70 @@ export async function openPrismFolder() {
   return invoke(COMMANDS.RULE.OPEN_PRISM_FOLDER);
 }
 
+/** A successful launch can be superseded before its IPC response arrives.
+ * Reacquire both profile and controller from the same authorized run. Only
+ * this metadata may be returned to recovery and profile selection callers.
+ * @param {any} receipt
+ */
+export async function attachStartedCore(receipt) {
+  const expected = receipt?.run;
+  const session = await refreshKernelSession({ invalidate: true, receipt: expected });
+  const run = session?.info.run;
+  if (!session || session !== published || !validRun(expected) || !validRun(run)
+      || !covers(expected, run) || !covers(run, expected)
+      || (receipt.managed === true
+        ? !session.activeConfig || session.info.native || !['managed_ready', 'routed_ready'].includes(session.info.evidence?.level)
+        : session.info.caps?.control !== 'ClashMihomo')) {
+    throw new Error('Core start no longer confirmed');
+  }
+  return {
+    run, kernel: session.info.kind, active_config: session.activeConfig,
+    ...(receipt.managed === true && { managed: true }),
+    already_running: receipt.already_running === true,
+    prism_already_applied: receipt.prism_already_applied === true,
+  };
+}
+
 /**
- * 重启 mihomo 核心，并同步更新本模块及 websocket 模块的连接参数。
+ * 重启主核，并同步更新本模块及流订阅的连接参数。
  *
  * @param {string}   configPath        - 配置文件路径
  * @param {string[]} [customArgs=[]]   - 传递给核心的额外命令行参数
- * @returns {Promise<{ port: number, secret: string, active_config: string | null }>} 核心启动结果（含 port、secret、active_config 等）
+ * @param {{run: import('./kernel-client/session.js').RunRef, stops: number}} [tunRetry] - Linux 授权前的运行代及停止计数
+ * @param {boolean} [explicitStart] - Only the user's Start/Restart action may supersede a stop.
  * @throws {Error}
  */
-export async function restartCore(configPath, customArgs = []) {
-  // eslint-disable-next-line no-console
-  console.log(`[API] restartCore called (config=${configPath})`);
+export async function restartCore(configPath, customArgs = [], tunRetry, explicitStart = false) {
   // Counted when the restart begins too: a switch queued before it and sent
   // while it runs would reach the core being replaced (or the address it
   // had), and one made while it runs was made for that core.
   coreGeneration += 1;
   restartsRunning += 1;
+  const previous = published;
   let coreResult;
   try {
-    coreResult = await invoke(COMMANDS.START_CORE, {
-      configPath,
-      customArgs,
-      force: true,
-    });
+    let receipt;
+    try {
+      receipt = await invoke(COMMANDS.START_CORE, tunRetry
+        ? { configPath: '', customArgs: [], force: true, tunRetry }
+        : { configPath, customArgs, force: true, ...(explicitStart && { explicitStart }) });
+    } catch (error) {
+      // A refusal can leave the previous process untouched. A later failure
+      // can leave it stopped even when the exit notification was lost. Read
+      // back before unblocking writes, preserving streams on the same run.
+      if (restartsRunning === 1 && !readingKernelSession() && (!published || published === previous)) {
+        await refreshKernelSession({ notify: true });
+      }
+      throw error;
+    }
+    coreResult = await attachStartedCore(receipt);
   } finally {
     restartsRunning -= 1;
     coreGeneration += 1;
   }
-  setBaseUrl(`http://127.0.0.1:${coreResult.port}`);
-  setSecret(coreResult.secret);
-  setWsBaseUrl(`ws://127.0.0.1:${coreResult.port}`);
-  setWsSecret(coreResult.secret);
-  setCoreReachable(true);
-  clearProviderCache();
-  Bus.emit(Events.CORE_RESTARTED, { activeConfig: coreResult.active_config });
+  Bus.emit(Events.CORE_RESTARTED, { activeConfig: coreResult.active_config, trafficUpdated: true });
   return coreResult;
 }
-
-/**
- * Switch to a different subscription config with full lifecycle management.
- * Shared by UI subscription switch and tray subscription switch.
- *
- * Steps:
- *   1. Abort any ongoing latency tests (user-invisible)
- *   2. Save current proxy selection
- *   3. Restart core with new config
- *   4. Update settings, close connections, rebuild prism, restore proxy selection
- *
- * @param {string} configName - Target config file name
- * @param {string[]} [customArgs=[]] - Custom core arguments
- * @returns {Promise<Object>} coreResult from restartCore
- */
-// Note: switchToConfig has been moved to ui/lifecycle.js to avoid layering violations.
-// Import it from there instead of from api.js.
 
 /**
  * Read mihomo core log (incremental)
@@ -1977,6 +2163,7 @@ function controllerPathSegment(name) {
 
 /** @param {string} name @param {AbortSignal} [signal] */
 async function providerRecordFromCollection(name, signal) {
+  if (!supportsRead(published?.info, 'proxyProvidersApi')) throw new ApiError('Proxy not found', { status: 404 });
   const data = await apiJson('/providers/proxies', signal);
   const matches = Object.values(data?.providers || {}).flatMap((/** @type {any} */ provider) =>
     Array.isArray(provider?.proxies) ? provider.proxies.filter((/** @type {any} */ proxy) => proxy?.name === name) : []);
@@ -1994,7 +2181,7 @@ export async function getProxyRecord(name, signal) {
   if (!isIpcAvailable()) return readProxyRecord(name, signal);
   const generation = _providerGen;
   const before = await abortableRead(speedTestReadyGeneration().catch(() => null), signal);
-  if (before === null) throw new ProxyConfigurationPending();
+  if (before === null || generation !== _providerGen) throw new ProxyConfigurationPending();
   let data;
   let readError;
   let failed = false;
@@ -2026,6 +2213,9 @@ async function readProxyRecord(name, signal) {
     }
     const data = await apiJson(`/proxies/${controllerPathSegment(name)}`, signal);
     requireCurrent();
+    if (dialect() === 'ClashSingBox' && name === 'GLOBAL' && !hasGlobalSelector(data)) {
+      throw new ApiError('No manual GLOBAL selector', { status: 404 });
+    }
     return data;
   } catch (err) {
     // `/proxies/:name` only knows the profile's own nodes and groups; a node

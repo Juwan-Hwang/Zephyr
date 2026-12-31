@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/desktop/src-tauri", "crates/core", "crates/core-ffi", "crates/service", "crates/unlock"]
+members = ["apps/desktop/src-tauri", "crates/core", "crates/core-ffi", "crates/kernel", "crates/kernel-install", "crates/service", "crates/unlock"]
 resolver = "2"
 
 # 性能优先（默认）
@@ -15,6 +15,10 @@ split-debuginfo = "packed"
 [profile.release-small]
 inherits = "release"
 opt-level = "z"
+
+# Keep both full image checks inside the production first-request deadline.
+[profile.test.package."sha2@0.11.3"]
+opt-level = 3
 
 # =====================================================================
 # Workspace 统一 Lint 配置

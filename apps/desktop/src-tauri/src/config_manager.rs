@@ -4,16 +4,19 @@
 //! This module only contains Tauri-specific glue ([`AppHandle`], [`State`], reqwest hot-reload).
 
 use crate::core_manager::ensure_app_storage;
-use crate::core_manager::MihomoState;
+use crate::core_manager::CoreState;
 #[allow(unused_imports)]
 use crate::emit_warn;
+use crate::kernel::state::{AcceptedText, ProfileSource};
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tauri::{AppHandle, State};
 use zephyr_core::config::sanitizer::remove_dangerous_keys_internal_pub as remove_dangerous_keys;
+use zephyr_kernel::control::{ClashDialect, RuntimeFacts};
 
 // Re-export pure functions from core crate
 use zephyr_core::config::merge::{
@@ -90,18 +93,95 @@ fn update_runtime_config_with_io<I: ConfigIo>(
     update_config_core(io, path, patch)
 }
 
+/// Record the exact bytes consumed by the merge and passed to the writer.
+/// A draft is still editable, but cannot establish a recovery source.
+struct SettingsIo {
+    real: RealConfigIo,
+    pool_root: std::path::PathBuf,
+    accepted: Option<Arc<AcceptedText>>,
+    matched: std::cell::Cell<bool>,
+    written: std::cell::OnceCell<Arc<str>>,
+}
+
+impl SettingsIo {
+    const fn new(
+        held: Option<u16>,
+        accepted: Option<Arc<AcceptedText>>,
+        pool_root: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            real: RealConfigIo(held),
+            pool_root,
+            accepted,
+            matched: std::cell::Cell::new(false),
+            written: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn into_text(
+        self,
+        source: Option<ProfileSource>,
+        current: Option<&Arc<AcceptedText>>,
+    ) -> Option<AcceptedText> {
+        let mut text = AcceptedText::new(self.written.into_inner()?);
+        if self.matched.get()
+            && self
+                .accepted
+                .as_ref()
+                .zip(current)
+                .is_some_and(|(before, now)| Arc::ptr_eq(before, now))
+        {
+            text.profile = source.map(Arc::new);
+        }
+        Some(text)
+    }
+
+    fn input(&self) -> Option<&ProfileSource> {
+        self.accepted
+            .as_ref()
+            .filter(|_| self.matched.get())?
+            .profile
+            .as_deref()
+    }
+}
+
+impl ConfigIo for SettingsIo {
+    fn read_to_string(&self, path: &Path) -> Result<String, String> {
+        let text = self.real.read_to_string(path)?;
+        self.matched
+            .set(self.accepted.as_ref().is_some_and(|old| old.base() == text));
+        Ok(text)
+    }
+
+    fn write_file(&self, path: &Path, content: &str) -> Result<(), String> {
+        if self.written.get().is_some() {
+            return Err("Duplicate settings write".to_owned());
+        }
+        let yaml = serde_yaml::from_str(content).map_err(|_parse| "Cannot verify DNS settings")?;
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::kernel::reload::require_closed_device(&yaml)?;
+        crate::kernel::state::EffectiveDns::read(&yaml, false).checked_pool(
+            &self.pool_root,
+            path.parent().ok_or("Missing runtime directory")?,
+        )?;
+        self.real.write_file(path, content)?;
+        self.written
+            .set(Arc::from(content))
+            .map_err(|_duplicate| "Duplicate settings write".to_owned())
+    }
+
+    fn path_exists(&self, path: &Path) -> bool {
+        self.real.path_exists(path)
+    }
+}
+
 fn update_runtime_config_with_webrtc(
     path: &Path,
     patch: &JsonValue,
-    held_port: Option<u16>,
+    io: &impl ConfigIo,
     webrtc_leak_protection: bool,
 ) -> Result<(YamlValue, String), String> {
-    let saved = update_runtime_config_with_io(
-        &RealConfigIo(held_port),
-        path,
-        patch,
-        webrtc_leak_protection,
-    )?;
+    let saved = update_runtime_config_with_io(io, path, patch, webrtc_leak_protection)?;
     // Insertion republishes the dependency's whole compiled configuration,
     // which no longer contains the just-saved settings.
     crate::prism::host::invalidate_rule_insert_cache();
@@ -114,7 +194,7 @@ fn update_runtime_config(
     patch: &JsonValue,
     held_port: Option<u16>,
 ) -> Result<(YamlValue, String), String> {
-    update_runtime_config_with_webrtc(path, patch, held_port, false)
+    update_runtime_config_with_webrtc(path, patch, &RealConfigIo(held_port), false)
 }
 
 #[tauri::command]
@@ -262,6 +342,18 @@ pub fn profile_target(last_config_path: Option<&str>, profiles_dir: &Path) -> Pr
     }
 }
 
+fn edited_source(
+    accepted: Option<&ProfileSource>,
+    content: &str,
+    updated: &str,
+) -> Option<ProfileSource> {
+    let profile = accepted.filter(|prior| prior.original == content)?;
+    Some(ProfileSource {
+        name: profile.name.clone(),
+        original: updated.to_owned(),
+    })
+}
+
 /// Merge `patch` into the profile `profile_name` (at `profile_path` when the
 /// update read the recorded profile), under the profile-transform guard.
 /// Blocking: it runs on the blocking pool, with the run-config lock held.
@@ -272,7 +364,8 @@ fn save_patch_to_profile(
     profile_path: std::path::PathBuf,
     patch: &JsonValue,
     transform_guard: Option<std::sync::MutexGuard<'static, ()>>,
-) -> Result<ProfileSave, String> {
+    accepted: Option<&ProfileSource>,
+) -> Result<(ProfileSave, Option<ProfileSource>), String> {
     let patch_yaml: YamlValue = serde_yaml::to_value(patch)
         .map_err(|e| format!("Failed to convert JSON patch to YAML: {e}"))?;
     // One read-modify-write under the profile-transform guard, so a
@@ -285,8 +378,21 @@ fn save_patch_to_profile(
     // as a failed save.
     let resolve_app = app.clone();
     let owned_profiles_dir = profiles_dir.to_path_buf();
-    let resolve = move || renamed_profile_path(&resolve_app, &owned_profiles_dir, profile_path);
-    let edit = |profile_content: &str| merge_patch_into_profile(profile_content, &patch_yaml);
+    let mut resolved_name = None;
+    let resolve = || {
+        let path = renamed_profile_path(&resolve_app, &owned_profiles_dir, profile_path)?;
+        resolved_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
+        Ok(path)
+    };
+    let mut edited_profile = None;
+    let edit = |profile_content: &str| {
+        let updated = merge_patch_into_profile(profile_content, &patch_yaml)?;
+        edited_profile = edited_source(accepted, profile_content, &updated);
+        Some(updated)
+    };
     let edited = if let Some(guard) = transform_guard {
         resolve().and_then(|path| {
             crate::core_manager::core::crypto::edit_profile_file_locked(app, &path, edit, guard)
@@ -299,8 +405,11 @@ fn save_patch_to_profile(
             edit,
         )
     };
-    Ok(match edited {
-        Ok(true) => ProfileSave::Saved,
+    let outcome = match edited {
+        Ok(true) => {
+            let source = edited_profile.filter(|p| Some(&p.name) == resolved_name.as_ref());
+            return Ok((ProfileSave::Saved, source));
+        }
         Ok(false) => {
             emit_warn!(
                 Config,
@@ -323,7 +432,8 @@ fn save_patch_to_profile(
                 reason: e,
             }
         }
-    })
+    };
+    Ok((outcome, None))
 }
 
 /// The profile file an update edits, named again under the
@@ -337,7 +447,7 @@ fn renamed_profile_path(
 ) -> Result<std::path::PathBuf, String> {
     // A poisoned state lock still holds the recorded profile: a panic
     // elsewhere does not block every later save.
-    let recorded = tauri::Manager::state::<MihomoState>(app)
+    let recorded = tauri::Manager::state::<CoreState>(app)
         .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -708,47 +818,45 @@ pub(crate) fn lock_run_config_within(
     }
 }
 
-/// The proxy listener a core reports in its `GET /configs` answer (the
-/// first of mixed, HTTP and SOCKS port set, as a run config is read).
-#[must_use]
-pub fn endpoint_from_core_configs(
-    configs: &JsonValue,
-) -> Option<crate::core_manager::core::ProxyEndpoint> {
-    let yaml = serde_yaml::to_value(configs).ok()?;
-    crate::core_manager::core::core_process::extract_configured_proxy_endpoint_from_yaml(&yaml)
+/// Read a single controller sample for the bundled kernel. A malformed
+/// port cannot authorize a retry through the managed proxy.
+pub(crate) fn reported_facts(configs: &JsonValue) -> Option<RuntimeFacts> {
+    let facts = RuntimeFacts::UNKNOWN.read_configs(ClashDialect::Mihomo, configs);
+    facts.endpoint.confirmed().map(|_reported| facts)
 }
 
 /// The proxy listener the core on `port` runs now, asked within 3 s:
 /// `Some(None)` when it answers with no listener, `None` when it does not
 /// answer.
-async fn core_reported_endpoint(
+pub(crate) async fn core_reported_endpoint(
     port: u16,
     secret: &str,
 ) -> Option<Option<crate::core_manager::core::ProxyEndpoint>> {
+    core_reported_facts(port, secret)
+        .await?
+        .endpoint
+        .confirmed()
+}
+
+async fn core_reported_facts(port: u16, secret: &str) -> Option<RuntimeFacts> {
     let client = reload_client(std::time::Duration::from_secs(3)).ok()?;
-    let mut req = client.get(format!("http://127.0.0.1:{port}/configs"));
-    if !secret.is_empty() {
-        req = req.bearer_auth(secret);
-    }
-    let res = req.send().await.ok()?;
+    let res = crate::kernel::control::ClashApi::new(port, secret)
+        .request(&client, &zephyr_kernel::ClashRequest::get_configs())
+        .send()
+        .await
+        .ok()?;
     if !res.status().is_success() {
         return None;
     }
-    Some(endpoint_from_core_configs(
-        &res.json::<JsonValue>().await.ok()?,
-    ))
+    reported_facts(&res.json::<JsonValue>().await.ok()?)
 }
 
-/// [`core_reported_endpoint`], asked again a few times while the core does
-/// not answer (busy right after a reload).
-async fn core_reported_endpoint_retrying(
-    port: u16,
-    secret: &str,
-) -> Option<Option<crate::core_manager::core::ProxyEndpoint>> {
+/// Retry briefly while the controller is busy after a reload.
+async fn core_reported_facts_retrying(port: u16, secret: &str) -> Option<RuntimeFacts> {
     const ATTEMPTS: u32 = 3;
     for attempt in 1..=ATTEMPTS {
-        if let Some(endpoint) = core_reported_endpoint(port, secret).await {
-            return Some(endpoint);
+        if let Some(facts) = core_reported_facts(port, secret).await {
+            return Some(facts);
         }
         if attempt < ATTEMPTS {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -776,19 +884,20 @@ pub fn next_reload_revision() -> u64 {
 /// Record the listener a reloaded core reports: only for the core the
 /// reload went to (`core_instance`, its start time then), and not over the
 /// record of a newer reload.
-pub fn record_reloaded_endpoint(
+pub(crate) fn record_reloaded_endpoint(
     app: &AppHandle,
     core_instance: Option<std::time::Instant>,
     revision: u64,
-    endpoint: Option<crate::core_manager::core::ProxyEndpoint>,
+    facts: RuntimeFacts,
 ) {
-    let state = tauri::Manager::state::<MihomoState>(app);
+    let state = tauri::Manager::state::<CoreState>(app);
     let mut guard = crate::backend_event::lock_best_effort(&state.0);
-    if same_core_instance(core_instance, guard.started_at())
+    if guard.kernel() == zephyr_kernel::KernelKind::Mihomo
+        && same_core_instance(core_instance, guard.started_at())
         && ENDPOINT_REVISION.load(Ordering::SeqCst) <= revision
     {
         ENDPOINT_REVISION.store(revision, Ordering::SeqCst);
-        guard.set_last_proxy_endpoint(endpoint);
+        guard.set_runtime_facts(facts);
     }
 }
 
@@ -829,6 +938,7 @@ pub const fn reload_error_message(may_still_land: bool) -> &'static str {
 /// after `timeout` (connecting after at most 3 seconds of it).
 pub fn reload_client(timeout: std::time::Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(timeout.min(std::time::Duration::from_secs(3)))
         .timeout(timeout)
@@ -837,13 +947,22 @@ pub fn reload_client(timeout: std::time::Duration) -> Result<reqwest::Client, St
 }
 
 #[tauri::command]
-pub async fn update_config(
+pub(crate) async fn update_config(
     app: AppHandle,
-    state: State<'_, MihomoState>,
+    window: tauri::WebviewWindow,
+    run: crate::kernel::commands::ExpectedRun,
+    state: State<'_, CoreState>,
     patch: JsonValue,
     expect_profile: Option<String>,
     expect_rules: Option<JsonValue>,
 ) -> Result<ConfigUpdateResult, String> {
+    let receipt = crate::kernel::commands::BundledWrite::capture(
+        &window,
+        run,
+        #[cfg(target_os = "macos")]
+        &state,
+    )
+    .await?;
     if !patch.is_object() {
         return Err("Config patch must be an object of config keys".to_owned());
     }
@@ -868,6 +987,7 @@ pub async fn update_config(
         return Err(crate::core_manager::CORE_ALREADY_STARTING.to_owned());
     };
 
+    let mode_guard = crate::core_manager::core::subscription::lock_mode_for_user().await?;
     // A patch checked against one profile (rules validated in it) is not
     // saved once a start brought up another: checked here, under the lock,
     // so no start can land between this check and the writes.
@@ -875,6 +995,9 @@ pub async fn update_config(
     // block every later save.
     let (recorded_profile, checked_instance) = {
         let core = crate::backend_event::lock_best_effort(&state.0);
+        if !receipt.current(&core) {
+            return Err(PROFILE_CHANGED_MEANWHILE.to_owned());
+        }
         (core.last_config_path().map(String::from), core.started_at())
     };
     if profile_changed_meanwhile(expect_profile.as_deref(), recorded_profile.as_deref()) {
@@ -895,6 +1018,10 @@ pub async fn update_config(
     let profile_at_check = recorded_profile.clone();
     let saved = tokio::task::spawn_blocking(move || {
         let _run_config = lock_run_config_within(RUN_CONFIG_WAIT)?;
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        crate::kernel::supervisor::federation::require_standalone(&blocking_app)?;
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::kernel::reload::require_ordinary_writer(&blocking_app, None)?;
         // Numbered under the run-config lock, as a Prism reload numbers its
         // own: the revisions follow the order the run config is written, so
         // the reload of the last written file keeps its listener recorded
@@ -926,8 +1053,19 @@ pub async fn update_config(
         let cleanup = crate::core_manager::core::core_process::RUN_CONFIG_CLEANUP_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let core_state = tauri::Manager::state::<MihomoState>(&blocking_app);
-        let current_instance = crate::backend_event::lock_best_effort(&core_state.0).started_at();
+        let core_state = tauri::Manager::state::<CoreState>(&blocking_app);
+        let (current_instance, accepted) = {
+            let core = crate::backend_event::lock_best_effort(&core_state.0);
+            if !receipt.current(&core) || core.last_config_path() != profile_at_check.as_deref() {
+                return Err(PROFILE_CHANGED_MEANWHILE.to_owned());
+            }
+            (core.started_at(), core.profile_input())
+        };
+        let io = SettingsIo::new(
+            crate::speed_test::held_port(&blocking_app),
+            accepted,
+            crate::kernel::install::root(&blocking_app)?,
+        );
         let previous_rules = fs::read_to_string(&blocking_run_config_path)
             .ok()
             .and_then(|content| serde_yaml::from_str(&content).ok())
@@ -944,7 +1082,7 @@ pub async fn update_config(
                 update_runtime_config_with_webrtc(
                     &blocking_run_config_path,
                     &blocking_patch,
-                    crate::speed_test::held_port(&blocking_app),
+                    &io,
                     webrtc_leak_protection,
                 )?
                 .0,
@@ -969,7 +1107,7 @@ pub async fn update_config(
 
         // 5. Update the original profile too
         let (last_config_path, port, secret) = {
-            let state = tauri::Manager::state::<MihomoState>(&blocking_app);
+            let state = tauri::Manager::state::<CoreState>(&blocking_app);
             // Not fallible: the run config is already written, so an error
             // here would hide that from the caller instead of reporting a
             // partial save.
@@ -993,8 +1131,9 @@ pub async fn update_config(
         // this patch was checked against and that the user edits. It takes
         // the patch, so the save is neither lost nor reported as not needed.
         let target_profile = profile_or_checked(last_config_path, profile_at_check);
-        let profile_save = match profile_target(target_profile.as_deref(), &profiles_dir) {
-            ProfileTarget::NoProfile => ProfileSave::NotNeeded,
+        let (profile_save, source) = match profile_target(target_profile.as_deref(), &profiles_dir)
+        {
+            ProfileTarget::NoProfile => (ProfileSave::NotNeeded, None),
             ProfileTarget::Missing(profile_name) => {
                 let profile_path = profiles_dir.join(&profile_name);
                 save_patch_to_profile(
@@ -1004,6 +1143,7 @@ pub async fn update_config(
                     profile_path,
                     &blocking_patch,
                     profile_guard,
+                    io.input(),
                 )?
             }
             ProfileTarget::Present {
@@ -1016,9 +1156,12 @@ pub async fn update_config(
                 profile_path,
                 &blocking_patch,
                 profile_guard,
+                io.input(),
             )?,
         };
         Ok::<_, String>((
+            (start_guard, mode_guard),
+            (io, source),
             current_yaml,
             profile_save,
             port,
@@ -1029,9 +1172,19 @@ pub async fn update_config(
     })
     .await
     .map_err(|e| format!("Config update task failed: {e}"))??;
-    let (saved_yaml, profile_save, port, secret, config_guard, reload_revision) = saved;
+    let (
+        (start_guard, mode_guard),
+        (io, source),
+        saved_yaml,
+        profile_save,
+        port,
+        secret,
+        config_guard,
+        reload_revision,
+    ) = saved;
     let Some(current_yaml) = saved_yaml else {
         drop(config_guard);
+        drop(mode_guard);
         drop(start_guard);
         let mut result = stopped_config_update_result(&profile_save);
         result.reload_revision = Some(reload_revision);
@@ -1059,14 +1212,18 @@ pub async fn update_config(
         port
     };
 
-    let url = format!("http://127.0.0.1:{actual_port}/configs?force=true");
-    let mut req = client.put(&url).json(&serde_json::json!({
-        "path": run_config_path.to_string_lossy()
-    }));
-
-    if !secret.is_empty() {
-        req = req.bearer_auth(&secret);
-    }
+    let (checked, report) = crate::kernel::preflight::Preflight::run(
+        zephyr_kernel::ReloadSource::File(&run_config_path),
+        zephyr_kernel::Canonical::Parsed(&current_yaml),
+    )?;
+    let executor = crate::kernel::reload::ReloadExecutor::prepare(
+        &app,
+        &crate::kernel::state::EffectiveDns::read(&current_yaml, false),
+        actual_port,
+        &secret,
+        zephyr_kernel::ReloadCause::ConfigSave,
+        &checked,
+    )?;
 
     let mut hot_reload_success = false;
     let mut hot_reload_message = String::new();
@@ -1081,28 +1238,37 @@ pub async fn update_config(
     // answers may come back out of order once the start lock is let go.
     let core_instance = crate::backend_event::lock_best_effort(&state.0).started_at();
     // The same guard Prism reloads record through, so both keep one order.
-    let record_endpoint = |endpoint| {
-        record_reloaded_endpoint(&app, core_instance, reload_revision, endpoint);
+    let record_endpoint = |facts| {
+        record_reloaded_endpoint(&app, core_instance, reload_revision, facts);
     };
 
-    let sent = req.send().await;
+    let sent = executor.reload(&client).await;
     let reloaded = sent
         .as_ref()
         .is_ok_and(|response| response.status().is_success());
     if reloaded {
-        let candidate = crate::speed_test::injected_route(&current_yaml);
+        let current = crate::backend_event::lock_best_effort(&state.0).profile_input();
+        let mut candidate = crate::speed_test::route_with_accepted(
+            &current_yaml,
+            io.into_text(source, current.as_ref()),
+        );
+        candidate.revision = Some(reload_revision);
+        candidate.report = report;
+        candidate.set_projection(checked.into_projection());
         let app_for_confirmation = app.clone();
         let confirmation_secret = secret.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = crate::speed_test::confirm_listener(
+        let accepted = tokio::task::spawn_blocking(move || {
+            crate::speed_test::confirm_listener(
                 &app_for_confirmation,
                 candidate,
                 actual_port,
                 &confirmation_secret,
                 core_instance,
-            );
+            )
         })
-        .await;
+        .await
+        .unwrap_or(false);
+        reload_unconfirmed = !accepted;
     }
     let unknown = sent.as_ref().is_err_and(reload_may_still_land);
     if unknown {
@@ -1121,7 +1287,7 @@ pub async fn update_config(
     if reloaded || unknown {
         crate::speed_test::notify_reloaded(&app);
     }
-    if reloaded {
+    if reloaded && !reload_unconfirmed {
         crate::prism::spawn_runtime_dns_restore(&app);
     }
     // The core has answered the reload (or the request ended): a start may
@@ -1130,11 +1296,15 @@ pub async fn update_config(
     // the file. The core is asked for its listener below without the lock
     // (a few seconds more would push a waiting start past its timeout); the
     // endpoint is recorded only for the core the reload went to.
+    drop(mode_guard);
     drop(start_guard);
     match sent {
         Ok(res) => {
             let status = res.status();
-            if status.is_success() {
+            if reload_unconfirmed {
+                "Reload confirmation failed; restart the core before retrying"
+                    .clone_into(&mut hot_reload_message);
+            } else if status.is_success() {
                 hot_reload_success = true;
                 // The listener the core reports after the reload: the run
                 // config can change after the transition guard is released
@@ -1142,22 +1312,17 @@ pub async fn update_config(
                 // only its answer says what it loaded. When it never answers,
                 // this update's candidate is the fallback, since a later
                 // save-only Prism write may already have changed the disk.
-                let endpoint = if let Some(endpoint) =
-                    core_reported_endpoint_retrying(actual_port, &secret).await
-                {
-                    endpoint
-                } else {
-                    crate::core_manager::core::core_process::extract_configured_proxy_endpoint_from_yaml(
+                let facts = core_reported_facts_retrying(actual_port, &secret).await.unwrap_or_else(|| {
+                    RuntimeFacts::expected(crate::core_manager::core::core_process::extract_configured_proxy_endpoint_from_yaml(
                         &current_yaml,
-                    )
-                };
-                record_endpoint(endpoint);
+                    ))
+                });
+                record_endpoint(facts);
             } else {
-                let text = res.text().await.unwrap_or_default();
                 emit_warn!(
                     Core,
                     CORE_RELOAD_FAILED,
-                    "Core reload API returned non-success: {text}"
+                    "Core reload API returned non-success: {status}"
                 );
                 hot_reload_message = format!("Hot reload returned status {status}");
             }
@@ -1176,8 +1341,8 @@ pub async fn update_config(
             let may_still_land = reload_may_still_land(&e);
             reload_unconfirmed = may_still_land;
             if may_still_land {
-                if let Some(endpoint) = core_reported_endpoint(actual_port, &secret).await {
-                    record_endpoint(endpoint);
+                if let Some(facts) = core_reported_facts(actual_port, &secret).await {
+                    record_endpoint(facts);
                 }
             }
             reload_error_message(may_still_land).clone_into(&mut hot_reload_message);
@@ -1217,6 +1382,68 @@ pub async fn update_config(
 )]
 mod tests {
     use super::*;
+
+    fn settings_input() -> Arc<AcceptedText> {
+        let mut input = AcceptedText::new("mixed-port: 7890\r\n");
+        input.profile = Some(Arc::new(ProfileSource {
+            name: "profile.yaml".to_owned(),
+            original: "mode: rule\n".to_owned(),
+        }));
+        Arc::new(input)
+    }
+
+    #[test]
+    fn settings_keep_exact_written_bytes_only_with_the_same_confirmed_source() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("run_config.yaml");
+        let input = settings_input();
+        let patch = serde_json::json!({"mixed-port": 7891});
+        let save = |base: &str, profile: &str, current: &Arc<AcceptedText>| {
+            fs::write(&path, base).unwrap();
+            let io = SettingsIo::new(None, Some(Arc::clone(&input)), dir.path().join("kernels"));
+            update_config_core(&io, &path, &patch).unwrap();
+            assert!(io.write_file(&path, "other").is_err());
+            let source = edited_source(io.input(), profile, "mode: rule\nmixed-port: 7891\n");
+            let text = io.into_text(source, Some(current)).unwrap();
+            assert_eq!(text.base(), fs::read_to_string(&path).unwrap());
+            assert!(text.base().contains("7891"));
+            text.profile
+        };
+        let saved = save(input.base(), "mode: rule\n", &input).unwrap();
+        assert_eq!(saved.name, "profile.yaml");
+        assert_eq!(saved.original, "mode: rule\nmixed-port: 7891\n");
+        assert!(save("mixed-port: 7890\n", "mode: rule\n", &input).is_none());
+        assert!(save(input.base(), "mode: rule \n", &input).is_none());
+        assert!(save(input.base(), "mode: rule\n", &settings_input()).is_none());
+    }
+
+    #[test]
+    fn bundled_pool_drafts_and_failed_writes_leave_overlapping_ranges_available() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("kernels");
+        let io = SettingsIo::new(None, None, root.clone());
+        let config = "dns: {enable: true, enhanced-mode: fake-ip}";
+        assert!(io.write_file(dir.path(), config).is_err());
+        let shorter =
+            zephyr_kernel_install::BundledPool::new(&root, dir.path(), [198, 18, 0, 1, 17], false);
+        shorter.check().unwrap();
+        io.write_file(&dir.path().join("run_config.yaml"), config)
+            .unwrap();
+        assert!(!root.exists());
+        shorter.reserve().unwrap().unsent().unwrap();
+    }
+
+    #[test]
+    fn settings_failed_write_cannot_supply_a_recovery_base() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let input = settings_input();
+        let io = SettingsIo::new(None, Some(Arc::clone(&input)), dir.path().join("kernels"));
+        let path = dir.path().join("run_config.yaml");
+        fs::write(&path, input.base()).unwrap();
+        io.read_to_string(&path).unwrap();
+        assert!(io.write_file(dir.path(), input.base()).is_err());
+        assert!(io.into_text(None, Some(&input)).is_none());
+    }
 
     #[test]
     fn stopped_save_reports_profile_persistence_without_runtime_publication() {
@@ -1745,6 +1972,12 @@ mod tests {
         assert_eq!(value["mode"], YamlValue::from("global"));
     }
 
+    fn test_reload(client: &reqwest::Client, port: u16) -> reqwest::RequestBuilder {
+        let source = zephyr_kernel::ReloadSource::File(Path::new("run_config.yaml"));
+        let request = ClashDialect::Mihomo.put_configs(source).unwrap();
+        crate::kernel::control::ClashApi::new(port, "").request(client, &request)
+    }
+
     #[tokio::test]
     async fn reload_gives_up_on_a_core_that_never_answers() {
         // The OS accepts the connection, but nothing ever reads or answers it:
@@ -1753,12 +1986,7 @@ mod tests {
         let port = silent.local_addr().unwrap().port();
         let client = reload_client(std::time::Duration::from_millis(200)).unwrap();
         let started = std::time::Instant::now();
-        let err = client
-            .put(format!("http://127.0.0.1:{port}/configs?force=true"))
-            .json(&serde_json::json!({ "path": "run_config.yaml" }))
-            .send()
-            .await
-            .unwrap_err();
+        let err = test_reload(&client, port).send().await.unwrap_err();
         assert!(err.is_timeout(), "{err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         // Reported as not confirmed, not as an unreachable core.
@@ -1781,12 +2009,7 @@ mod tests {
             drop(socket);
         });
         let client = reload_client(std::time::Duration::from_secs(10)).unwrap();
-        let err = client
-            .put(format!("http://127.0.0.1:{port}/configs?force=true"))
-            .json(&serde_json::json!({ "path": "run_config.yaml" }))
-            .send()
-            .await
-            .unwrap_err();
+        let err = test_reload(&client, port).send().await.unwrap_err();
         assert!(!err.is_timeout(), "{err:?}");
         assert!(reload_may_still_land(&err), "{err:?}");
         server.await.unwrap();
@@ -1801,11 +2024,7 @@ mod tests {
         // retries (about 2 s): refused or timed out while connecting, the
         // request never reached a core either way.
         let client = reload_client(std::time::Duration::from_secs(10)).unwrap();
-        let err = client
-            .put(format!("http://127.0.0.1:{port}/configs?force=true"))
-            .send()
-            .await
-            .unwrap_err();
+        let err = test_reload(&client, port).send().await.unwrap_err();
         assert!(!reload_may_still_land(&err), "{err:?}");
         assert_eq!(
             reload_error_message(reload_may_still_land(&err)),
@@ -1839,7 +2058,10 @@ mod tests {
 
     #[test]
     fn core_configs_answer_gives_the_proxy_listener() {
-        let port = |json: serde_json::Value| endpoint_from_core_configs(&json).map(|e| e.port);
+        let port =
+            |json: serde_json::Value| reported_facts(&json)?.endpoint.confirmed()?.map(|e| e.port);
+        assert_eq!(reported_facts(&serde_json::json!({"mode":"rule"})), None);
+        assert_eq!(reported_facts(&serde_json::json!({"port":-1})), None);
         assert_eq!(
             port(serde_json::json!({ "port": 0, "socks-port": 7891, "mixed-port": 0 })),
             Some(7891)

@@ -63,9 +63,14 @@ lockfiles, the bundled components maintained by hand in
 
 | Asset | Version | License | Homepage |
 |-------|---------|---------|----------|
-| mihomo proxy core binary (bundled unmodified; latest upstream release at build time) | — | GPL-3.0 (per upstream repository) | https://github.com/MetaCubeX/mihomo |
+| mihomo proxy core binary (Full only, unmodified) | Pinned in kernels.toml | GPL-3.0 (per upstream repository) | https://github.com/MetaCubeX/mihomo |
 | Geo data files `geoip.dat`, `geosite.dat`, `Country.mmdb` (MetaCubeX/meta-rules-dat, bundled unmodified) | — | GPL-3.0 (per upstream repository) | https://github.com/MetaCubeX/meta-rules-dat |
 | Zephyr Country Flags font (`apps/desktop/src/fonts/ZephyrCountryFlags.woff2`), subset of Catrinity Flags | 1.110 | SIL OFL 1.1 | https://catrinity-font.de |
+
+Optional sing-box (https://github.com/SagerNet/sing-box) and Xray
+(https://github.com/XTLS/Xray-core) binaries are downloaded separately and
+run as independent processes. They are not bundled or linked into Zephyr.
+Settings > Kernels links to the source for each pinned release.
 
 Flag artwork from Catrinity Flags by Alexander Lange (https://catrinity-font.de).
 Only the country flags (regional-indicator pairs) and England / Scotland / Wales

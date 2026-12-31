@@ -330,8 +330,8 @@ fn atomic_rename(src: &Path, dst: &Path) -> Result<(), String> {
             let temp_path = dst_dir.join(format!(".tmp-atomic-{}", uuid::Uuid::new_v4()));
 
             if let Err(e) = fs::copy(src, &temp_path) {
-                if let Err(rm_err) = fs::remove_file(&temp_path) {
-                    eprintln!("[Backup] Failed to clean up temp file {temp_path:?}: {rm_err}");
+                if fs::remove_file(&temp_path).is_err() {
+                    eprintln!("[Backup] Failed to clean up temporary file");
                 }
                 return Err(format!(
                     "Failed to move {src:?} to {dst:?}: \
@@ -339,8 +339,8 @@ fn atomic_rename(src: &Path, dst: &Path) -> Result<(), String> {
                 ));
             }
             if let Err(e) = fs::rename(&temp_path, dst) {
-                if let Err(rm_err) = fs::remove_file(&temp_path) {
-                    eprintln!("[Backup] Failed to clean up temp file {temp_path:?}: {rm_err}");
+                if fs::remove_file(&temp_path).is_err() {
+                    eprintln!("[Backup] Failed to clean up temporary file");
                 }
                 return Err(format!(
                     "Failed to move {src:?} to {dst:?}: \
@@ -717,6 +717,17 @@ pub async fn import_backup(app: AppHandle) -> Result<String, String> {
         let mut settings_guard = commit_settings_arc
             .as_ref()
             .map(|arc| arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        // Host policy stays local, including a strict requirement that this
+        // platform cannot enforce. Never infer permission from the archive.
+        let mut validated_settings = validated_settings;
+        if let Some(imported) = &mut validated_settings {
+            if settings_guard.as_deref().is_none_or(|local| {
+                keep_local_kernel_policy(&staging_dir, imported, local).is_err()
+            }) {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err("Failed to preserve local kernel authorization".to_owned());
+            }
+        }
         // Hold the metadata lock across the commit too: the import
         // installs a new metadata.json, and a metadata writer (the
         // listing cleanup, a subscription save) that lands mid-commit
@@ -830,7 +841,7 @@ pub async fn import_backup(app: AppHandle) -> Result<String, String> {
                     // Rollback partially failed — preserve backup_dir
                     // so the user can manually recover their files.
                     eprintln!(
-                        "[Backup] {e}. Rollback also failed: {rollback_err}. Backup preserved at {backup_dir:?}"
+                        "[Backup] Restore and rollback failed. Original files retained."
                     );
                     return Err(format!(
                         "{e}. Rollback also failed: {rollback_err}. Original files preserved in {backup_dir:?}"
@@ -1055,6 +1066,24 @@ pub async fn import_backup(app: AppHandle) -> Result<String, String> {
     })
 }
 
+fn keep_local_kernel_policy(
+    staging: &std::path::Path,
+    imported: &mut crate::Settings,
+    local: &crate::Settings,
+) -> std::io::Result<()> {
+    if imported.node_federation != local.node_federation
+        || imported.protect_during_disconnect != local.protect_during_disconnect
+    {
+        imported.node_federation = local.node_federation;
+        imported.protect_during_disconnect = local.protect_during_disconnect;
+        fs::write(
+            staging.join("settings.json"),
+            serde_json::to_vec_pretty(imported)?,
+        )?;
+    }
+    Ok(())
+}
+
 /// Drop an invalid `subscription_user_agent` from imported settings.
 /// The backend rejects it on every sync (`validate_user_agent`: over 512
 /// bytes, or control characters) and the HTTP client builder replaces it
@@ -1194,10 +1223,10 @@ fn restore_rollback(backup_dir: &Path, paths: &AppPaths) -> Result<(), String> {
                     if let Some(dest) = map_rel_to_dest(rel, paths) {
                         files.push((path, dest));
                     } else {
-                        eprintln!("[Backup] Unknown path in rollback: {rel:?}");
+                        eprintln!("[Backup] Unknown rollback entry");
                     }
                 } else {
-                    eprintln!("[Backup] Failed to strip prefix for {path:?}");
+                    eprintln!("[Backup] Invalid rollback entry");
                 }
             }
         }
@@ -1220,7 +1249,7 @@ fn restore_rollback(backup_dir: &Path, paths: &AppPaths) -> Result<(), String> {
         }
         if let Err(e) = atomic_rename(src, dest) {
             let rel = src.strip_prefix(backup_dir).unwrap_or(src);
-            eprintln!("[Backup] Rollback failed for {rel:?}: {e}");
+            eprintln!("[Backup] Could not restore an entry");
             errors.push(format!("{rel:?}: {e}"));
         }
     }
@@ -1367,6 +1396,49 @@ fn quarantine_unsanitized(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_cannot_transfer_or_revoke_helper_authority() -> std::io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        for grant in [None, Some(false), Some(true)] {
+            let local = crate::Settings {
+                node_federation: grant,
+                ..Default::default()
+            };
+            let mut imported = crate::Settings {
+                node_federation: Some(grant != Some(true)),
+                ..Default::default()
+            };
+            keep_local_kernel_policy(folder.path(), &mut imported, &local)?;
+            let stored: crate::Settings =
+                serde_json::from_slice(&fs::read(folder.path().join("settings.json"))?)?;
+            assert_eq!(stored.node_federation, grant);
+            assert_eq!(imported.node_federation, grant);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backup_cannot_change_disconnect_protection_even_with_matching_grants() -> std::io::Result<()>
+    {
+        for strict in [None, Some(false), Some(true)] {
+            let folder = tempfile::tempdir()?;
+            let local = crate::Settings {
+                protect_during_disconnect: strict,
+                ..Default::default()
+            };
+            let mut imported = crate::Settings {
+                protect_during_disconnect: Some(strict != Some(true)),
+                ..Default::default()
+            };
+            keep_local_kernel_policy(folder.path(), &mut imported, &local)?;
+            let stored: crate::Settings =
+                serde_json::from_slice(&fs::read(folder.path().join("settings.json"))?)?;
+            assert_eq!(stored.protect_during_disconnect, strict);
+            assert_eq!(imported.protect_during_disconnect, strict);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_strip_invalid_subscription_user_agent() {

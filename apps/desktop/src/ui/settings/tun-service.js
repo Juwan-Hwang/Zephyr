@@ -6,18 +6,13 @@
  * row follows it through `Events.TUN_SERVICE_CHANGED`.
  */
 
-import { invoke, setSecret } from '../../api.js';
-import { setWsSecret } from '../../websocket.js';
-import { COMMANDS } from '@zephyr/shared';
+import { inspectTunService, installTunService, uninstallTunService } from '../../kernel-client.js';
 import { translations } from '../../i18n.js';
 import { appStore } from '../state.js';
 import { Bus, Events } from '../events.js';
 import { showNotification, showConfirmModal } from '../notifications.js';
-import { INSTALLABLE_SERVICE_STATES, CORE_STOPPED_PREFIX } from '../tun-privilege.js';
-import { restartOnCurrentProfile } from '../tun.js';
+import { INSTALLABLE_SERVICE_STATES } from '../tun-privilege.js';
 import { settingsLogger } from '../../utils/logger.js';
-
-export { CORE_STOPPED_PREFIX };
 
 /** The i18n key describing each service state. */
 const STATE_KEYS = /** @type {Record<string, string>} */ ({
@@ -86,7 +81,7 @@ export function initTunServiceSetting() {
         const seq = ++renderSeq;
         // A failed probe reads as unavailable, which keeps Install and Remove
         // offered (as for a service that does not answer).
-        const status = await invoke(COMMANDS.GET_TUN_SERVICE_STATUS).catch(() => ({ state: 'unavailable' }));
+        const status = await inspectTunService().catch(() => ({ state: 'unavailable' }));
         if (seq === renderSeq) render(status);
     };
     /** @param {{ state?: string, version?: string | null } | null} status */
@@ -95,34 +90,8 @@ export function initTunServiceSetting() {
         render(status);
     };
     /**
-     * Start the core again after the service it ran in stopped, then show
-     * the TUN state the new core actually has (without administrator rights
-     * it runs without TUN), as every other sync does.
-     * @param {string} failedNotice
-     */
-    const restartAfterServiceChange = async (failedNotice) => {
-        try {
-            const coreResult = await restartOnCurrentProfile();
-            if (coreResult?.secret) {
-                setSecret(coreResult.secret);
-                setWsSecret(coreResult.secret);
-            }
-        } catch (err) {
-            settingsLogger.error('Core restart after a TUN service change failed', err);
-            showNotification(failedNotice, 'error');
-        }
-        try {
-            const { syncCoreConfig } = await import('../proxies.js');
-            // This change holds the network lock, so the sync must say it
-            // owns it, or the TUN state read under the lock is ignored.
-            await syncCoreConfig(undefined, { owningNetworkChange: true });
-        } catch (err) {
-            settingsLogger.warn('TUN state sync after a TUN service change failed', err);
-        }
-    };
-    /**
-     * Run a service change. It can stop the core and start it again, so it
-     * holds the network lock as every other core change does, and waits for
+     * Service maintenance cannot transfer a running device. Hold the network
+     * lock as every other core change does, and wait for
      * none: while a profile switch or another network change runs, it says so
      * and does nothing.
      * @param {() => Promise<void>} action
@@ -147,29 +116,14 @@ export function initTunServiceSetting() {
             uninstallBtn.disabled = false;
         }
     };
-    /**
-     * A change that failed after the service had already stopped the core it
-     * ran (an update that failed half way): start the core again, now
-     * without the service.
-     * @param {unknown} err
-     */
-    const recoverStoppedCore = async (err) => {
-        if (typeof err !== 'string' || !err.startsWith(CORE_STOPPED_PREFIX)) return;
-        const t = strings();
-        await restartAfterServiceChange(t.tunServiceChangeRestartFailed || 'The TUN service change failed and the core stopped; it could not be restarted');
-    };
 
     installBtn.onclick = () => run(async () => {
         const t = strings();
         try {
-            const status = await invoke(COMMANDS.INSTALL_TUN_SERVICE);
+            const status = await installTunService();
+            if (status?.state !== 'ready') throw new Error('Service unavailable');
             show(status);
             showNotification(t.tunServiceInstalledNotice || 'TUN service installed', 'success');
-            // An update stops the service, and the core it ran with it: start
-            // it again, through the new service.
-            if (status?.coreStopped) {
-                await restartAfterServiceChange(t.tunServiceInstallRestartFailed || 'The TUN service was installed, but the core failed to restart');
-            }
         } catch (err) {
             settingsLogger.error('TUN service install failed', err);
             if (err === 'canceled') {
@@ -177,10 +131,9 @@ export function initTunServiceSetting() {
             } else if (err === 'not_admin_user') {
                 showNotification(t.tunWindowsNotAdmin || 'TUN mode needs administrator rights, and this Windows account is not an administrator', 'error');
             } else {
-                showNotification(t.tunServiceInstallFailed || 'Could not install the TUN service', 'error');
+                showNotification(t.tunWindowsServiceFailed || 'Could not install the TUN service', 'error');
             }
             await refresh();
-            await recoverStoppedCore(err);
         }
     });
 
@@ -189,15 +142,13 @@ export function initTunServiceSetting() {
         const t = strings();
         const confirmed = await showConfirmModal(
             t.tunServiceTitle || 'TUN service',
-            t.tunServiceUninstallConfirm || 'Remove the TUN service? Windows asks for permission. Afterwards TUN mode needs Zephyr to run as administrator.',
+            t.tunServiceUninstallConfirm || 'Remove the TUN service? Windows will ask for permission. To use TUN again, reinstall the service.',
             { danger: true, confirmText: t.tunServiceUninstallAction || 'Remove' },
         );
         if (!confirmed) return;
         await run(async () => {
-            /** @type {boolean} */
-            let coreRanInService;
             try {
-                coreRanInService = await invoke(COMMANDS.UNINSTALL_TUN_SERVICE);
+                await uninstallTunService();
             } catch (err) {
                 settingsLogger.error('TUN service removal failed', err);
                 showNotification(
@@ -205,15 +156,10 @@ export function initTunServiceSetting() {
                     'error',
                 );
                 await refresh();
-                await recoverStoppedCore(err);
                 return;
             }
             showNotification(t.tunServiceUninstalled || 'TUN service removed', 'success');
             await refresh();
-            if (!coreRanInService) return;
-            // The core stopped with the service: start it again, now without
-            // administrator rights (and so without TUN).
-            await restartAfterServiceChange(t.tunServiceRestartFailed || 'The TUN service was removed, but the core failed to restart');
         });
     };
 

@@ -1,0 +1,4 @@
+{
+    "intent": { "action": "check", "kind": "sing-box" },
+    "onStarted": "__CHANNEL__:17"
+}

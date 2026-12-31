@@ -708,6 +708,60 @@
                         </div>
                     </section>
 
+                    <section id="settings-sec-kernels">
+                        <h3 class="settings-section-title" data-i18n="kernelHeading">Kernels</h3>
+                        <div class="glass-card p-5 space-y-4">
+                            <dl id="kernel-status" class="flex flex-wrap gap-4 justify-between" aria-live="polite" aria-atomic="true">
+                                <div>
+                                    <dt class="text-2xs text-[var(--text-muted)]" data-i18n="kernelRunning">Running</dt>
+                                    <dd class="text-sm font-semibold text-[var(--text-primary)]"><bdi data-kernel-status="current">—</bdi></dd>
+                                    <dd class="text-2xs text-[var(--text-secondary)]" data-kernel-status="evidence"></dd>
+                                </div>
+                                <div>
+                                    <dt class="text-2xs text-[var(--text-muted)]" data-i18n="kernelProfile">Profile override</dt>
+                                    <dd class="text-sm font-semibold text-[var(--text-primary)]"><bdi data-kernel-status="profile">—</bdi></dd>
+                                </div>
+                                <div>
+                                    <dt class="text-2xs text-[var(--text-muted)]" data-i18n="kernelGlobal">Global default</dt>
+                                    <dd class="text-sm font-semibold text-[var(--text-primary)]"><bdi data-kernel-status="fallback">—</bdi></dd>
+                                </div>
+                                <div class="w-full">
+                                    <dt class="text-2xs text-[var(--text-muted)]" data-i18n="kernelProtection">TUN disconnect protection</dt>
+                                    <dd class="flex flex-wrap items-center gap-3 text-sm text-[var(--text-primary)]">
+                                        <span data-kernel-status="protection"></span>
+                                        <button type="button" class="btn btn-secondary" id="kernel-release-guard" data-i18n="kernelProtectionRelease" hidden>Continue without protection</button>
+                                    </dd>
+                                </div>
+                            </dl>
+                            <div id="kernel-refresh" hidden aria-live="polite">
+                                <div class="flex flex-wrap items-center gap-3">
+                                    <p class="text-sm text-[var(--text-primary)] grow"></p>
+                                    <button type="button" class="btn btn-secondary" data-i18n="kernelRefreshDefer">Defer for this session</button>
+                                    <button type="button" class="btn btn-primary" data-i18n="kernelRefreshApply">Apply now</button>
+                                </div>
+                            </div>
+                            <div id="kernel-preferences" hidden></div>
+                            <div id="kernel-routed" class="flex flex-wrap items-center gap-3" hidden></div>
+                            <button id="kernel-run-native" class="btn btn-secondary" type="button" data-i18n="kernelRunNative">Run native configuration</button>
+                            <div id="kernel-extensions" class="space-y-2" aria-live="polite"></div>
+                            <details id="kernel-diagnostics" class="text-sm text-[var(--text-primary)]">
+                                <summary class="cursor-pointer font-semibold" data-i18n="kernelTimeline">Switch diagnostics</summary>
+                                <button type="button" class="btn btn-secondary mt-2" data-i18n="refresh">Refresh</button>
+                                <ol class="mt-2 space-y-3 text-xs" aria-live="polite"></ol>
+                            </details>
+                            <div id="kernel-federation" hidden>
+                                <label class="flex items-start gap-3">
+                                    <input type="checkbox" class="mt-1" disabled aria-describedby="kernel-federation-details">
+                                    <span>
+                                        <span class="block text-sm font-semibold text-[var(--text-primary)]" data-i18n="kernelFederation">On-demand node helper</span>
+                                        <span id="kernel-federation-details" class="block text-xs text-[var(--text-muted)]" data-i18n="kernelFederationDetails">Takes effect on the next mihomo start for eligible TCP profiles. Turning it off stops helper connections immediately.</span>
+                                    </span>
+                                </label>
+                                <p id="kernel-node-assignments" class="mt-2 text-xs text-[var(--text-secondary)]" role="status" hidden></p>
+                            </div>
+                        </div>
+                    </section>
+
                     <!-- 3. Proxy -->
                     <section id="settings-sec-proxy">
                         <h3 class="settings-section-title" data-i18n="settingsProxyBehavior">Proxy</h3>

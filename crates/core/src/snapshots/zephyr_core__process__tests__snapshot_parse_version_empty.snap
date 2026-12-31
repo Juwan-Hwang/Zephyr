@@ -1,5 +1,0 @@
----
-source: crates/core/src/process.rs
-expression: "parse_version_output(\"\".to_owned())"
----
-

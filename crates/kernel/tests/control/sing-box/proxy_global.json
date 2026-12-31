@@ -1,0 +1,11 @@
+{
+  "type": "Selector",
+  "name": "GLOBAL",
+  "udp": true,
+  "history": [],
+  "now": "Proxy",
+  "all": [
+    "Proxy",
+    "DIRECT"
+  ]
+}

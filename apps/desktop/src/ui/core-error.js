@@ -10,8 +10,8 @@
 
 import { t } from '../i18n.js';
 import { invoke, readCoreLog } from '../api.js';
-import { appStore } from './state.js';
 import { dropSavedReservedArgs, reservedCoreArgOf } from './core-args.js';
+import { appStore } from './state.js';
 import { reserveLabelWidth, setReservedLabel } from './reserve-width.js';
 import { stopSmoothScrollAround } from './smooth-scroll.js';
 
@@ -21,6 +21,29 @@ const LOG_TAIL_LINES = 40;
 const LOG_TAIL_BYTES = 16 * 1024;
 
 const CARD_ID = 'core-error-state';
+export const PROTECTION_UNAVAILABLE = 'KERNEL_PROTECTION_UNAVAILABLE';
+export const PUBLICATION_BLOCKED = 'KERNEL_PUBLICATION_BLOCKED';
+export const TUN_CHOICE = 'KERNEL_TUN_CHOICE_REQUIRED';
+export const HOST_REQUIRED = 'KERNEL_TUN_AUTH_REQUIRED';
+const HELPER_REQUIRED = 'KERNEL_FEDERATION_HELPER_REQUIRED';
+const PROFILE_UNSUPPORTED = 'KERNEL_FEDERATION_PROFILE_UNSUPPORTED';
+/** @type {(() => void) | undefined} */
+let disposeRepair;
+
+/** @param {unknown} message */
+export function startupDecision(message) {
+    return message === PROTECTION_UNAVAILABLE || message === PUBLICATION_BLOCKED
+        || message === HOST_REQUIRED || message === TUN_CHOICE
+        || message === HELPER_REQUIRED || message === PROFILE_UNSUPPORTED;
+}
+const descriptions = new Map([
+    [PROTECTION_UNAVAILABLE, 'kernelProtectionBlocked'],
+    [TUN_CHOICE, 'kernelTunChoice'],
+    [HELPER_REQUIRED, 'kernelExtInstall'],
+    [PROFILE_UNSUPPORTED, 'kernelCatalogBlocked'],
+    [HOST_REQUIRED, 'kernelTunRecovery'],
+    [PUBLICATION_BLOCKED, 'kernelPublicationBlocked'],
+]);
 const DOWN_CLASS = 'core-down';
 
 /** The dimmed sections behind the card (matches the `.core-down` rules in styles.css). */
@@ -101,7 +124,6 @@ function placeCard(card) {
     if (page) {
         if (card.parentElement !== page || page.firstElementChild !== card) {
             page.prepend(card);
-            // A wheel glide on the page would carry on over the scroll below.
             stopSmoothScrollAround(card);
             card.scrollIntoView?.({ block: 'nearest' });
         }
@@ -127,10 +149,17 @@ export function relocateCoreStartError() {
 /**
  * Show the error card and resolve when the user presses Retry.
  * @param {string} message - raw error from start_core
+ * @param {() => Promise<boolean>} [requestRelease]
+ * @param {boolean} [protectedStart]
+ * @param {(repair: HTMLElement) => () => void} [mountRepair]
  * @returns {Promise<void>}
  */
-export function showCoreStartError(message) {
+export function showCoreStartError(message, requestRelease, protectedStart = false, mountRepair) {
     hideCoreStartError();
+    const blocked = message === PROTECTION_UNAVAILABLE;
+    const choice = message === TUN_CHOICE && !protectedStart;
+    const federation = message === HELPER_REQUIRED || message === PROFILE_UNSUPPORTED;
+    const description = descriptions.get(message) ?? 'coreStartFailedSub';
     // The banner opens the home page that is showing (minimal or console);
     // on any other page it floats so its Retry is still reachable.
     const card = document.createElement('div');
@@ -144,24 +173,24 @@ export function showCoreStartError(message) {
 
     const title = document.createElement('h3');
     title.className = 'core-error-title';
-    title.textContent = t('coreStartFailedTitle');
+    const defaultTitle = federation ? 'kernelFederation' : 'coreStartFailedTitle';
+    title.textContent = t(blocked ? 'kernelProtection' : defaultTitle);
 
     const sub = document.createElement('p');
     sub.className = 'core-error-sub';
-    // A saved custom argument the app reserves: say which, and where to
-    // remove it, instead of the generic advice.
-    const reservedArg = reservedCoreArgOf(message);
-    sub.textContent = reservedArg ? t('coreStartReservedArg', { arg: reservedArg }) : t('coreStartFailedSub');
+    sub.textContent = t(description);
 
     const detail = document.createElement('code');
     detail.className = 'core-error-detail';
-    detail.textContent = message;
-    detail.title = message;
+    const reserved = reservedCoreArgOf(message);
+    detail.textContent = reserved ? t('coreStartReservedArg', { arg: reserved }) : message;
+    detail.title = detail.textContent;
 
     const retry = document.createElement('button');
     retry.type = 'button';
     retry.className = 'btn-accent core-error-retry';
-    retry.textContent = t('retry');
+    const action = t(message === HOST_REQUIRED ? 'kernelAuthorizeTun' : 'retry');
+    retry.textContent = action;
 
     const logsBtn = document.createElement('button');
     logsBtn.type = 'button';
@@ -171,7 +200,16 @@ export function showCoreStartError(message) {
 
     const actions = document.createElement('div');
     actions.className = 'core-error-actions';
-    actions.append(retry, logsBtn);
+    actions.append(retry);
+    const release = document.createElement('button');
+    if ((blocked || protectedStart || choice) && requestRelease) {
+        release.type = 'button';
+        release.className = 'btn-ghost core-error-retry is-secondary';
+        release.textContent = t(choice ? 'kernelTunOff' : 'kernelProtectionRelease');
+        actions.append(release);
+    } else if (!blocked) {
+        actions.append(logsBtn);
+    }
 
     const log = document.createElement('pre');
     log.className = 'core-error-log custom-scrollbar';
@@ -198,11 +236,18 @@ export function showCoreStartError(message) {
 
     const text = document.createElement('div');
     text.className = 'core-error-text';
-    text.append(title, sub, detail);
+    text.append(title, sub);
+    if (!startupDecision(message)) text.append(detail);
     card.append(icon, text, actions, log);
     placeCard(card);
+    if (federation && mountRepair) {
+        const repair = document.createElement('div');
+        repair.className = 'col-span-full w-full min-w-0 text-start text-sm';
+        card.append(repair);
+        disposeRepair = mountRepair(repair);
+    }
     // Retry → Loading… at one width from the start, not from the first press.
-    reserveLabelWidth(retry, [t('retry'), t('loading')]);
+    reserveLabelWidth(retry, [action, t('loading')]);
     const mainEl = document.getElementById('app-main-container');
     mainEl?.classList.add(DOWN_CLASS);
     // The dimming blocks the mouse only; inert keeps keyboard users out as well.
@@ -234,20 +279,50 @@ export function showCoreStartError(message) {
     }
 
     return new Promise((resolve) => {
-        retry.addEventListener('click', async () => {
+        const resume = () => {
+            disposeRepair?.();
+            disposeRepair = undefined;
+            release.disabled = true;
             retry.disabled = true;
             retry.setAttribute('aria-busy', 'true');
-            setReservedLabel(retry, t('loading'), [t('retry')]);
-            // The reserved argument goes before the retry (the banner says
-            // so): otherwise every retry fails the same way.
-            if (reservedArg) await dropSavedReservedArgs(invoke).catch(() => {});
+            setReservedLabel(retry, t('loading'), [action]);
             resolve();
-        }, { once: true });
+        };
+        retry.addEventListener('click', async () => {
+            if (reserved) {
+                retry.disabled = release.disabled = true;
+                try {
+                    await dropSavedReservedArgs(invoke);
+                } catch {
+                    sub.textContent = t('kernelExtOperationError');
+                    retry.disabled = release.disabled = false;
+                    return;
+                }
+            }
+            resume();
+        });
+        release.addEventListener('click', async () => {
+            if (!requestRelease || release.disabled) return;
+            retry.disabled = release.disabled = true;
+            release.setAttribute('aria-busy', 'true');
+            try {
+                if (await requestRelease() && card.isConnected) {
+                    resume();
+                    return;
+                }
+            } catch {
+                sub.textContent = `${t(description)} ${t('kernelExtOperationError')}`;
+            }
+            release.removeAttribute('aria-busy');
+            retry.disabled = release.disabled = false;
+        });
     });
 }
 
 /** Remove the error card (after a successful retry). */
 export function hideCoreStartError() {
+    disposeRepair?.();
+    disposeRepair = undefined;
     document.getElementById(CARD_ID)?.remove();
     restoreInert();
     document.getElementById('home-hero')?.classList.remove('is-core-error');

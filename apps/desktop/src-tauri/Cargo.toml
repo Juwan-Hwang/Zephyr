@@ -26,10 +26,9 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 zephyr-core = { path = "../../../crates/core", version = "0.1.0" }
+zephyr-kernel = { path = "../../../crates/kernel", version = "0.1.0", features = ["singbox", "xray"] }
+zephyr-kernel-install = { path = "../../../crates/kernel-install", version = "0.1.0", features = ["singbox", "xray"] }
 zephyr-unlock = { path = "../../../crates/unlock", version = "0.1.0" }
-# The TUN service's protocol and pipe client (service_mode, Windows), and the
-# rule for custom core arguments the app shares with it (every platform; its
-# Windows-only dependencies stay behind its own `cfg(windows)` table).
 zephyr-service = { path = "../../../crates/service", version = "0.1.0" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-autostart = "2"
@@ -41,8 +40,15 @@ serde_json = { version = "1", features = ["preserve_order"] }
 reqwest = { version = "0.13", features = ["json", "stream", "gzip", "brotli", "deflate", "blocking", "socks"] }
 zip = "9.0"
 flate2 = "1"
-tar = "0.4"
 futures-util = "0.3"
+# The readiness client must use the exact socket verified by the supervisor.
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-proxy"] }
+# Establish download tunnels over the exact socket verified by the supervisor.
+tower = { version = "0.5", features = ["util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+rustls-platform-verifier = "0.7"
 tempfile = "3"
 rand = { version = "0.10.1", features = ["thread_rng", "alloc"] }
 base64 = "0.23"
@@ -53,7 +59,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-window-state = "2"
 regex = "1"
-tokio = { version = "1", features = ["rt", "macros", "time", "sync", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "fs", "io-util", "net"] }
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 aes-gcm = "0.11"
@@ -70,6 +76,10 @@ dashmap = "6.0"
 minisign = "0.11"
 arboard = "3.3"
 unicode-normalization = "0.1"
+
+# Native recovery before Tauri starts its event loop or creates a webview.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
 
 [target.'cfg(unix)'.dependencies]
 # Force upgrade glib to address known vulnerability (indirect dep via webkit2gtk/gtk on Linux/macOS)
@@ -90,6 +100,9 @@ windows-sys = { version = "0.101", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
     "Win32_System_LibraryLoader",
     "Win32_System_DataExchange",
     "Win32_System_JobObjects",
@@ -117,14 +130,21 @@ winreg = "0.56"
 webview2-com = "=0.39.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSString"] }
+system-configuration = "0.7"
 # process_icon: reads CFBundleIconFile from XML and binary Info.plist files
 # (already in the tree via tauri, so no new crate).
 plist = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Keep the recovery dialog on the GTK thread initialized by Tao.
+gtk = "0.19"
 # Enable Wayland clipboard support via wlr-data-control protocol
 arboard = { version = "3.3", features = ["wayland-data-control"] }
-# Linux specific dependencies will be added as needed
 # Note: System proxy uses gsettings for GNOME and kwriteconfig5/6 for KDE
 
 [dev-dependencies]

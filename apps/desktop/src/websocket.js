@@ -86,6 +86,16 @@ export function setWsBaseUrl(url) {
   wsBaseUrl = url;
 }
 
+/** Replace both fields before starting any new request. A native or stopped
+ * session parks the existing subscription until a controller is available.
+ * @param {{port: number, secret: string} | null} controller
+ */
+export function replaceTrafficSession(controller) {
+  wsBaseUrl = controller ? 'ws://127.0.0.1:' + controller.port : '';
+  _wsState.secret = controller?.secret ?? '';
+  globalConnectionHandle?.reconnect();
+}
+
 /** @alias setWsBaseUrl — kept for backward compatibility with main.js */
 export { setWsBaseUrl as setBaseUrl };
 
@@ -126,6 +136,7 @@ export function forceReconnect() {
  */
 export function isTrafficConnected() {
   return (
+    !!wsBaseUrl &&
     globalConnectionHandle !== null &&
     !globalConnectionHandle.isMaxRetriesReached()
   );
@@ -229,10 +240,13 @@ export function connectTraffic(callback) {
   /** Reset the heartbeat countdown. */
   const touchHeartbeat = () => {
     if (heartbeatTimer) clearTimeout(heartbeatTimer);
-    heartbeatTimer = setTimeout(() => {
+    const gen = _generation;
+    const timer = setTimeout(() => {
+      if (isClosed || gen !== _generation || timer !== heartbeatTimer) return;
       log.warn('heartbeat timeout — no data for 30 s, reconnecting');
       abortController.abort(); // triggers catch => handleClose
     }, HEARTBEAT_TIMEOUT);
+    heartbeatTimer = timer;
   };
 
   /** Stop the heartbeat timer. */
@@ -252,9 +266,13 @@ export function connectTraffic(callback) {
   const connect = async () => {
     if (retryTimer) clearTimeout(retryTimer);
     if (isClosed) return;
+    if (!wsBaseUrl) {
+      setState(ConnectionState.DISCONNECTED);
+      return;
+    }
 
     // Capture generation so stale callbacks from aborted streams can be ignored.
-    const gen = _generation;
+    const gen = ++_generation;
 
     setState(
       retryCount > 0
@@ -277,9 +295,11 @@ export function connectTraffic(callback) {
         headers['Authorization'] = `Bearer ${_wsState.secret}`;
       }
 
-      log.debug(`fetching ${streamUrl} ...`);
+      log.debug('opening traffic stream');
 
       const response = await fetch(streamUrl, {
+        redirect: 'error',
+        cache: 'no-store',
         headers,
         signal: abortController.signal,
       });
@@ -331,7 +351,7 @@ export function connectTraffic(callback) {
         }
       }
 
-      while (true) {
+      while (gen === _generation) {
         const { done, value } = await reader.read();
         if (done) break;
         // Stop processing if a newer generation has replaced this stream.
@@ -344,6 +364,8 @@ export function connectTraffic(callback) {
         buffer = /** @type {string} */ (lines.pop()); // keep incomplete tail
 
         for (const line of lines) {
+          // A callback can synchronously replace or park this session.
+          if (gen !== _generation) return;
           const trimmed = line.trim();
           if (!trimmed) continue;
 
@@ -387,7 +409,7 @@ export function connectTraffic(callback) {
           log.debug(`stream error: core unreachable (retry #${retryCount})`);
         }
       } else {
-        log.error('stream error:', error.message || error);
+        log.error('traffic stream failed');
       }
       handleClose();
     }
@@ -418,7 +440,11 @@ export function connectTraffic(callback) {
         log.warn(`reconnect #${retryCount} in ${delay} ms`);
       }
       setState(ConnectionState.RECONNECTING);
-      retryTimer = setTimeout(connect, delay);
+      const gen = _generation;
+      retryTimer = setTimeout(() => {
+        if (isClosed || gen !== _generation) return;
+        void connect();
+      }, delay);
     } else {
       if (isConnectionRefused) {
         log.warn('core unreachable — traffic stream stopped, restart core to reconnect');
@@ -451,6 +477,7 @@ export function connectTraffic(callback) {
      * Permanently close the connection and release resources.
      */
     close() {
+      if (isClosed) return;
       isClosed = true;
       _generation++;  // Invalidate any in-flight fetch callbacks
       maxRetriesReached = false;

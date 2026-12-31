@@ -6,6 +6,9 @@ use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
 use tauri::{Emitter as _, Manager as _};
 use zephyr_core::config::sanitizer::{merged_mapping_get, remove_keys_resolved};
+use zephyr_kernel::ClashRequest;
+
+use crate::kernel::control::ClashApi;
 
 const PROXY_SWITCH_UNCONFIRMED: &str = "Proxy switch outcome is unconfirmed";
 const PROXY_SWITCH_REJECTED: &str = "Core rejected proxy switch with HTTP";
@@ -221,10 +224,7 @@ fn changed_selector_choices_inner<'a>(
 }
 
 pub(crate) fn controller_name_requires_collection(name: &str) -> bool {
-    matches!(name, "." | "..")
-        || name.as_bytes().windows(3).any(|part| {
-            matches!(part, [b'%', first, second] if first.is_ascii_hexdigit() && second.is_ascii_hexdigit())
-        })
+    matches!(name, "." | "..") || ClashRequest::try_select(name, "").is_none()
 }
 
 fn validate_selection_group_name(group: &str) -> Result<(), String> {
@@ -236,16 +236,11 @@ fn validate_selection_group_name(group: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn proxy_group_url(port: u16, group: &str) -> Result<url::Url, String> {
     validate_selection_group_name(group)?;
-    let mut target = url::Url::parse(&format!("http://127.0.0.1:{port}/proxies/"))
-        .map_err(|error| error.to_string())?;
-    target
-        .path_segments_mut()
-        .map_err(|()| "Invalid proxy controller URL".to_owned())?
-        .pop_if_empty()
-        .push(group);
-    Ok(target)
+    url::Url::parse(&ClashApi::new(port, "").url(&ClashRequest::proxy(group)))
+        .map_err(|error| error.to_string())
 }
 
 fn proxy_rejection_message(status: reqwest::StatusCode, body: &[u8]) -> String {
@@ -262,42 +257,6 @@ fn proxy_rejection_message(status: reqwest::StatusCode, body: &[u8]) -> String {
         format!("{PROXY_SWITCH_REJECTED} {status}")
     } else {
         format!("{PROXY_SWITCH_REJECTED} {status}: {suffix}")
-    }
-}
-
-fn send_proxy_selection(
-    client: &reqwest::blocking::Client,
-    port: u16,
-    secret: &str,
-    group: &str,
-    name: &str,
-    timeout: Duration,
-) -> Result<(), String> {
-    match client
-        .put(proxy_group_url(port, group)?)
-        .bearer_auth(secret)
-        .json(&serde_json::json!({ "name": name }))
-        .timeout(timeout)
-        .send()
-    {
-        Ok(response) if response.status().is_success() => Ok(()),
-        Ok(response) => {
-            use std::io::Read as _;
-            let status = response.status();
-            let mut bytes = Vec::new();
-            // A body failure cannot turn a definite HTTP rejection into an
-            // uncertain write. Preserve the status and only bounded detail.
-            let _ = response.take(4096).read_to_end(&mut bytes);
-            Err(proxy_rejection_message(status, &bytes))
-        }
-        Err(error) if crate::config_manager::reload_may_still_land(&error) => Err(format!(
-            "{PROXY_SWITCH_UNCONFIRMED}: {}",
-            error.without_url()
-        )),
-        Err(error) => Err(format!(
-            "Proxy switch did not reach the core: {}",
-            error.without_url()
-        )),
     }
 }
 
@@ -371,9 +330,8 @@ async fn restore_selector_choices_async(
         .connect_timeout(Duration::from_secs(1))
         .build()
         .map_err(|error| error.to_string())?;
-    let mut response = client
-        .get(format!("http://127.0.0.1:{port}/proxies"))
-        .bearer_auth(secret)
+    let mut response = ClashApi::new(port, secret)
+        .request(&client, &ClashRequest::proxies())
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
@@ -410,17 +368,12 @@ async fn restore_selector_choices_async(
         if Instant::now() >= deadline {
             return Err("Proxy selection restoration timed out".to_owned());
         }
-        let target = match proxy_group_url(port, group) {
-            Ok(target) => target,
-            Err(error) => {
-                rejected.push(format!("{group}: {error}"));
-                continue;
-            }
-        };
-        let result = client
-            .put(target)
-            .bearer_auth(secret)
-            .json(&serde_json::json!({ "name": selected }))
+        if let Err(error) = validate_selection_group_name(group) {
+            rejected.push(format!("{group}: {error}"));
+            continue;
+        }
+        let result = ClashApi::new(port, secret)
+            .request(&client, &ClashRequest::select(group, selected))
             .send()
             .await;
         match result {
@@ -466,7 +419,7 @@ pub(crate) struct RebuildSelections {
 
 impl RebuildSelections {
     pub(crate) fn capture(app: &tauri::AppHandle) -> Result<Option<Self>, String> {
-        let state = app.state::<crate::core_manager::MihomoState>();
+        let state = app.state::<crate::core_manager::CoreState>();
         let (port, secret, instance) = {
             let core = crate::backend_event::lock_best_effort(&state.0);
             let Some(port) = core.last_port() else {
@@ -480,9 +433,8 @@ impl RebuildSelections {
             .timeout(Duration::from_secs(5))
             .build()
             .map_err(|error| error.to_string())?;
-        let response = client
-            .get(format!("http://127.0.0.1:{port}/proxies"))
-            .bearer_auth(&secret)
+        let response = ClashApi::new(port, &secret)
+            .request_blocking(&client, &ClashRequest::proxies())
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
             .map_err(|error| error.without_url().to_string())?;
@@ -500,7 +452,7 @@ impl RebuildSelections {
     }
 
     fn same_core(&self, app: &tauri::AppHandle) -> bool {
-        let state = app.state::<crate::core_manager::MihomoState>();
+        let state = app.state::<crate::core_manager::CoreState>();
         let core = crate::backend_event::lock_best_effort(&state.0);
         core.last_port() == Some(self.port)
             && core.last_secret() == self.secret
@@ -554,8 +506,10 @@ impl RebuildSelections {
 /// Keep ordinary user selections ordered with full runtime overlays. GLOBAL
 /// uses its existing mode lock and user-change generation through its command.
 #[tauri::command]
-pub async fn switch_proxy_node(
+pub(crate) async fn switch_proxy_node(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    run: crate::kernel::commands::ExpectedRun,
     group: String,
     name: String,
     generation: u64,
@@ -564,74 +518,54 @@ pub async fn switch_proxy_node(
         return Err("GLOBAL switches require the global selection command".to_owned());
     }
     if crate::speed_test::speed_test_ready_generation()? != generation {
-        return Err("Core configuration changed before the proxy switch".to_owned());
+        return Err(crate::kernel::commands::STALE_WRITE.to_owned());
     }
-    tokio::task::spawn_blocking(move || {
-        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))?;
-        if crate::speed_test::speed_test_ready_generation()? != generation {
-            return Err("Core configuration changed before the proxy switch".to_owned());
-        }
-        let state = app.state::<crate::core_manager::MihomoState>();
-        let (port, secret, instance) = {
-            let core = crate::backend_event::lock_best_effort(&state.0);
-            if core.runtime_reload_unconfirmed() {
-                return Err(format!(
-                    "{PROXY_SWITCH_UNCONFIRMED}: restart the core before another switch"
-                ));
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    let selection = crate::kernel::supervisor::federation::Selection::prepare(
+        &app, &window, &run, &group, &name,
+    )
+    .await?;
+    crate::kernel::commands::write_bundled(
+        app,
+        window,
+        run,
+        PROXY_SWITCH_UNCONFIRMED,
+        move |owner, controller| {
+            use crate::kernel::control::DispatchError;
+            if crate::speed_test::speed_test_ready_generation()? != generation
+                || !controller.current()
+            {
+                return Err(crate::kernel::commands::STALE_WRITE.to_owned());
             }
-            (
-                core.last_port().ok_or("Core is stopped")?,
-                core.last_secret().to_owned(),
-                core.started_at(),
-            )
-        };
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(1))
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|error| error.to_string())?;
-        let switched = send_proxy_selection(
-            &client,
-            port,
-            &secret,
-            &group,
-            &name,
-            Duration::from_secs(5),
-        );
-        if let Err(error) = switched {
-            if error.starts_with(PROXY_SWITCH_UNCONFIRMED) {
-                let mut core = crate::backend_event::lock_best_effort(&state.0);
-                let same_instance = core.last_port() == Some(port)
-                    && core.last_secret() == secret
-                    && core.started_at() == instance;
-                if same_instance {
-                    core.mark_runtime_reload_unconfirmed();
-                }
-                drop(core);
-                if same_instance {
-                    crate::speed_test::speed_test_cancel(None);
-                    crate::speed_test::lookup_exit_ip_cancel();
-                    crate::speed_test::notify_reloaded(&app);
-                }
+            validate_selection_group_name(&group)?;
+            crate::speed_test::check_user_selection(owner, &group, &name)?;
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            if let Some(guard) = &selection {
+                guard.confirm(controller, &group, &name)?;
             }
-            return Err(error);
-        }
-        let core = crate::backend_event::lock_best_effort(&state.0);
-        if core.last_port() != Some(port)
-            || core.last_secret() != secret
-            || core.started_at() != instance
-            || crate::prism::pipeline::core_start_in_progress()
-        {
-            return Err(format!(
-                "{PROXY_SWITCH_UNCONFIRMED}: core changed during the switch"
-            ));
-        }
-        drop(core);
-        Ok(())
-    })
+            let switched = match controller
+                .send(&ClashRequest::select(&group, &name), Duration::from_secs(5))
+            {
+                Ok((status, _)) if status.is_success() => Ok(()),
+                Ok((status, _)) => Err(proxy_rejection_message(status, &[])),
+                Err(DispatchError::Unsent) => Err(crate::kernel::commands::STALE_WRITE.to_owned()),
+                Err(DispatchError::Unconfirmed) => Err(PROXY_SWITCH_UNCONFIRMED.to_owned()),
+            };
+            if switched
+                .as_ref()
+                .is_err_and(|error| error.starts_with(PROXY_SWITCH_UNCONFIRMED))
+                && controller.current()
+            {
+                let state = owner.state::<crate::core_manager::CoreState>();
+                crate::backend_event::lock_best_effort(&state.0).mark_runtime_reload_unconfirmed();
+                crate::speed_test::speed_test_cancel(None);
+                crate::speed_test::lookup_exit_ip_cancel();
+                crate::speed_test::notify_reloaded(owner);
+            }
+            switched
+        },
+    )
     .await
-    .map_err(|error| format!("{PROXY_SWITCH_UNCONFIRMED}: {error}"))?
 }
 
 #[cfg(test)]
@@ -2153,7 +2087,7 @@ fn keep_profile_dns_routing(
 #[allow(clippy::needless_pass_by_value)] // Tauri hands commands the handle by value.
 pub fn runtime_dns_ready(app: tauri::AppHandle) -> Result<bool, String> {
     let generation = crate::speed_test::speed_test_ready_generation()?;
-    let state = app.state::<crate::core_manager::MihomoState>();
+    let state = app.state::<crate::core_manager::CoreState>();
     let ready = {
         let core = crate::backend_event::lock_best_effort(&state.0);
         core.last_port().is_some_and(|port| port != 0) && core.confirmed_runtime_config().is_some()
@@ -2189,7 +2123,7 @@ pub async fn read_confirmed_tunnels(app: tauri::AppHandle) -> Result<JsonValue, 
 
 fn read_confirmed_tunnels_inner(app: &tauri::AppHandle) -> Result<JsonValue, String> {
     let generation = crate::speed_test::speed_test_ready_generation()?;
-    let state = app.state::<crate::core_manager::MihomoState>();
+    let state = app.state::<crate::core_manager::CoreState>();
     let core = crate::backend_event::lock_best_effort(&state.0);
     if core.last_port().is_none() || core.runtime_reload_unconfirmed() {
         return Err("Tunnels require a running core with a confirmed configuration".to_owned());
@@ -2216,13 +2150,42 @@ fn read_confirmed_tunnels_inner(app: &tauri::AppHandle) -> Result<JsonValue, Str
     Ok(result)
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DnsApplied {
+    Unchanged,
+    Confirmed,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "delivery", content = "message", rename_all = "camelCase")]
+pub enum DnsFailure {
+    Unsent(String),
+    Rejected(String),
+    Unknown(String),
+}
+
+// Only preparation uses implicit error conversion. All failures after the
+// PUT must explicitly distinguish rejection from a possibly applied write.
+impl From<String> for DnsFailure {
+    fn from(message: String) -> Self {
+        Self::Unsent(message)
+    }
+}
+
+impl From<&str> for DnsFailure {
+    fn from(message: &str) -> Self {
+        Self::Unsent(message.to_owned())
+    }
+}
+
 #[tauri::command]
 pub async fn apply_runtime_dns(
     app: tauri::AppHandle,
     enabled: bool,
     dns: Option<JsonValue>,
     generation: Option<u64>,
-) -> Result<(), String> {
+) -> Result<DnsApplied, DnsFailure> {
     apply_runtime_dns_inner(app, enabled, dns, false, generation).await
 }
 
@@ -2271,7 +2234,14 @@ async fn restore_saved_dns_once(app: tauri::AppHandle) -> Result<(), String> {
     if app.get_webview_window("main").is_some() {
         return Ok(());
     }
-    apply_runtime_dns_inner(app, true, None, true, None).await
+    apply_runtime_dns_inner(app, true, None, true, None)
+        .await
+        .map(drop)
+        .map_err(|error| match error {
+            DnsFailure::Unsent(message)
+            | DnsFailure::Rejected(message)
+            | DnsFailure::Unknown(message) => message,
+        })
 }
 
 // Keep these defaults identical to buildDnsRewritePayload in dns-shared.js.
@@ -2306,9 +2276,11 @@ async fn apply_runtime_dns_inner(
     dns: Option<JsonValue>,
     background_only: bool,
     generation: Option<u64>,
-) -> Result<(), String> {
+) -> Result<DnsApplied, DnsFailure> {
     let admitted_generation = generation.unwrap_or_else(crate::speed_test::speed_test_generation);
-    let mode_guard = crate::core_manager::core::subscription::lock_mode_for_overlay(&app).await?;
+    let mode_guard = crate::core_manager::core::subscription::lock_mode_for_overlay(&app)
+        .await
+        .map_err(String::from)?;
     tokio::task::spawn_blocking(move || {
         // Mode lock precedes the config lock, as on combined rebuilds and
         // override removal. Keep both until live reads and reload finish.
@@ -2319,16 +2291,16 @@ async fn apply_runtime_dns_inner(
                 .is_some_and(|c| c.is_shutdown())
         };
         if crate::speed_test::speed_test_generation() != admitted_generation {
-            return Err(if background_only {
+            return Err(DnsFailure::Unsent(if background_only {
                 "DNS_READ_RETRY: core changed before DNS admission".to_owned()
             } else {
                 DNS_UPDATE_RETIRED.to_owned()
-            });
+            }));
         }
         // A newly opened page owns current/unsaved choices. It performs its
         // startup restoration; a previously queued background restore yields.
         if background_only && (app.get_webview_window("main").is_some() || is_shutting_down()) {
-            return Ok(());
+            return Ok(DnsApplied::Unchanged);
         }
         // Read saved intent only after admission. A page may have opened,
         // saved another preference and closed while this worker waited.
@@ -2338,7 +2310,7 @@ async fn apply_runtime_dns_inner(
             let Some(saved_enabled) = settings.dns_rewrite_enabled else {
                 // A returning page may still hold the legacy local-storage
                 // choice. Wait for migration instead of inventing an on value.
-                return Ok(());
+                return Ok(DnsApplied::Unchanged);
             };
             (
                 saved_enabled,
@@ -2351,34 +2323,34 @@ async fn apply_runtime_dns_inner(
             (enabled, dns)
         };
         if crate::prism::pipeline::core_start_in_progress() {
-            return Err("DNS update unavailable during core startup or reload".to_owned());
+            return Err("DNS update unavailable during core startup or reload".into());
         }
-        let state = app.state::<crate::core_manager::MihomoState>();
+        let state = app.state::<crate::core_manager::CoreState>();
         let (port, secret, instance, source) = {
             let core = crate::backend_event::lock_best_effort(&state.0);
             let port = core.last_port().ok_or("Core is stopped")?;
             if core.runtime_reload_unconfirmed() {
-                return Err(
+                return Err(DnsFailure::Unknown(
                     "DNS update requires a confirmed core configuration; restart the core first"
                         .to_owned(),
-                );
+                ));
             }
-            let source = core.confirmed_runtime_config().ok_or(
+            let source = core.applied().ok_or(
                 "DNS update requires a confirmed core configuration; reload or restart first",
             )?;
             // A recreated page confirms its saved-off preference through this
             // command too. A fresh confirmed core needs no disabling reload.
             if !requested_enabled && !core.dns_overlay_applied() {
-                return Ok(());
+                return Ok(DnsApplied::Unchanged);
             }
             if port == 0 {
-                return Err("DNS update requires an enabled core controller".to_owned());
+                return Err("DNS update requires an enabled core controller".into());
             }
             (
                 port,
                 core.last_secret().to_owned(),
                 core.started_at(),
-                source.to_owned(),
+                std::sync::Arc::clone(&source.text),
             )
         };
         let client = reqwest::blocking::Client::builder()
@@ -2413,20 +2385,18 @@ async fn apply_runtime_dns_inner(
                 message
             })
         };
-        let general_response = client
-            .get(format!("http://127.0.0.1:{port}/configs"))
-            .bearer_auth(&secret)
+        let general_response = ClashApi::new(port, &secret)
+            .request_blocking(&client, &ClashRequest::get_configs())
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
             .map_err(read_error)?;
         let live = read_controller_json(general_response, "live general config", background_only)
             .map_err(current_error)?;
         if background_only && (app.get_webview_window("main").is_some() || is_shutting_down()) {
-            return Ok(());
+            return Ok(DnsApplied::Unchanged);
         }
-        let proxy_response = client
-            .get(format!("http://127.0.0.1:{port}/proxies"))
-            .bearer_auth(&secret)
+        let proxy_response = ClashApi::new(port, &secret)
+            .request_blocking(&client, &ClashRequest::proxies())
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
             .map_err(read_error)?;
@@ -2436,7 +2406,7 @@ async fn apply_runtime_dns_inner(
             .ok()
             .is_some_and(|paths| core_has_geosite(&paths.core_dir));
         let mut candidate = dns_candidate_with_context(
-            &source,
+            source.base(),
             &live,
             requested_enabled,
             requested_dns.as_ref(),
@@ -2446,6 +2416,8 @@ async fn apply_runtime_dns_inner(
         .map_err(current_error)?;
         let selections =
             preserve_selector_choices(&mut candidate, &proxies).map_err(current_error)?;
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::kernel::reload::require_closed_device(&candidate).map_err(current_error)?;
         let payload = serde_yaml::to_string(&candidate)
             .map_err(|error| current_error(error.to_string()))?;
         crate::speed_test::validate_diagnostic_ports_with_held(
@@ -2454,24 +2426,40 @@ async fn apply_runtime_dns_inner(
         )
         .map_err(current_error)?;
         if !same_core() {
-            return Err(current_error("Core changed during DNS update".to_owned()));
+            return Err(current_error("Core changed during DNS update".to_owned()).into());
         }
-        let mut route = crate::speed_test::injected_route(&candidate);
         // DNS is an overlay. Preserve its pre-overlay base for disable/reapply;
         // a save-only disk candidate must never become this reload's source.
-        route.confirmed_config = Some(source);
+        let mut route = crate::speed_test::route_with_base(&candidate, None);
+        route.dns.overlay = requested_enabled;
         if background_only && (app.get_webview_window("main").is_some() || is_shutting_down()) {
-            return Ok(());
+            return Ok(DnsApplied::Unchanged);
         }
-        let sent = client
-            .put(format!("http://127.0.0.1:{port}/configs?force=true"))
-            .bearer_auth(&secret)
-            .json(&serde_json::json!({ "payload": payload }))
-            .send();
+        let (checked, report) = crate::kernel::preflight::Preflight::run(
+            zephyr_kernel::ReloadSource::Inline(&payload),
+            zephyr_kernel::Canonical::Parsed(&candidate),
+        )
+        .map_err(current_error)?;
+        let revision = crate::config_manager::next_reload_revision();
+        route.revision = Some(revision);
+        route.report = report;
+        let sent = crate::kernel::reload::ReloadExecutor::prepare(
+            &app,
+            &route.dns,
+            port,
+            &secret,
+            zephyr_kernel::ReloadCause::DnsOverlay,
+            &checked,
+        )
+        .map_err(current_error)?
+        .reload_sync(&client);
+        let projection = checked.into_projection();
+        route.confirmed_config = Some(source.with_dns(payload, projection));
+        let unknown = |message| DnsFailure::Unknown(current_error(message));
         match sent {
             Ok(reload_response) if reload_response.status().is_success() => {
                 if !same_core() {
-                    return Err(current_error(
+                    return Err(unknown(
                         "DNS update outcome is unconfirmed; core changed during update".to_owned(),
                     ));
                 }
@@ -2488,38 +2476,40 @@ async fn apply_runtime_dns_inner(
                             }
                             drop(diagnostics);
                             crate::speed_test::notify_reloaded(&app);
-                            return Err(current_error(format!(
+                            return Err(unknown(format!(
                                 "DNS update outcome is unconfirmed; proxy selections could not be restored: {error}"
                             )));
                         }
                     };
                 if !same_core() {
-                    return Err(current_error(
+                    return Err(unknown(
                         "DNS update outcome is unconfirmed; core changed during selection restore"
                             .to_owned(),
                     ));
                 }
                 if !crate::speed_test::confirm_listener(&app, route, port, &secret, instance) {
-                    return Err(current_error(
+                    return Err(unknown(
                         "DNS update outcome is unconfirmed; runtime confirmation was not accepted"
                             .to_owned(),
                     ));
                 }
                 {
-                    let mut core = crate::backend_event::lock_best_effort(&state.0);
-                    let retired = core.last_port() != Some(port)
+                    let core = crate::backend_event::lock_best_effort(&state.0);
+                    let retired = core.run_ref().is_none_or(|run| run.apply != revision)
+                        || core.last_port() != Some(port)
                         || core.last_secret() != secret
                         || core.started_at() != instance;
+                    let starting = crate::prism::pipeline::core_start_in_progress();
+                    drop(core);
                     if retired {
-                        return Err(DNS_UPDATE_RETIRED.to_owned());
+                        return Err(DnsFailure::Unknown(DNS_UPDATE_RETIRED.to_owned()));
                     }
-                    if crate::prism::pipeline::core_start_in_progress() {
-                        return Err(
+                    if starting {
+                        return Err(DnsFailure::Unknown(
                             "DNS update outcome is unconfirmed; core changed during confirmation"
                                 .to_owned(),
-                        );
+                        ));
                     }
-                    core.set_dns_overlay_applied(requested_enabled);
                 }
                 if let Some((previous_generation, generation)) = diagnostics.finish_preserving() {
                     let _ = app.emit(
@@ -2534,15 +2524,15 @@ async fn apply_runtime_dns_inner(
                 } else {
                     crate::speed_test::notify_reloaded(&app);
                 }
-                Ok(())
+                Ok(DnsApplied::Confirmed)
             }
-            Ok(reload_response) => Err(current_error(format!(
+            Ok(reload_response) => Err(DnsFailure::Rejected(current_error(format!(
                 "Core rejected DNS update with HTTP {}",
                 reload_response.status()
-            ))),
+            )))),
             Err(error) => {
                 if !same_instance() {
-                    return Err(DNS_UPDATE_RETIRED.to_owned());
+                    return Err(DnsFailure::Unknown(DNS_UPDATE_RETIRED.to_owned()));
                 }
                 if crate::config_manager::reload_may_still_land(&error) {
                     if same_core() {
@@ -2554,25 +2544,47 @@ async fn apply_runtime_dns_inner(
                     }
                     drop(diagnostics);
                     crate::speed_test::notify_reloaded(&app);
-                    return Err(current_error(
+                    return Err(unknown(
                         "DNS update outcome is unconfirmed; restart the core, then retry"
                             .to_owned(),
                     ));
                 }
-                Err(current_error(format!(
+                Err(DnsFailure::Unsent(current_error(format!(
                     "DNS update did not reach the core: {}",
                     error.without_url()
-                )))
+                ))))
             }
         }
     })
     .await
-    .map_err(|error| format!("DNS update task failed: {error}"))?
+    .map_err(|_join| DnsFailure::Unknown("DNS update outcome is unconfirmed after task interruption".to_owned()))?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_delivery_errors_distinguish_failed_preparation_rejection_and_unknown() {
+        for (failure, delivery) in [
+            (DnsFailure::from("fixture"), "unsent"),
+            (DnsFailure::Rejected("fixture".to_owned()), "rejected"),
+            (DnsFailure::Unknown("fixture".to_owned()), "unknown"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(failure).unwrap(),
+                serde_json::json!({"delivery": delivery, "message": "fixture"})
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(DnsApplied::Unchanged).unwrap(),
+            "unchanged"
+        );
+        assert_eq!(
+            serde_json::to_value(DnsApplied::Confirmed).unwrap(),
+            "confirmed"
+        );
+    }
 
     #[test]
     fn confirmed_tunnels_default_only_when_the_field_is_absent() {
@@ -3402,16 +3414,20 @@ dns:
     fn dns_overlay_tracking_does_not_survive_a_replacement_or_unknown_base() {
         let mut core = crate::core_manager::core::CoreData::new();
         core.set_last_port(Some(9090));
-        core.set_confirmed_runtime_config(Some("dns: {enable: true}".to_owned()));
-        core.set_dns_overlay_applied(true);
+        let overlay = |core: &mut crate::core_manager::core::CoreData| {
+            let mut route = crate::speed_test::route_from_config("dns: {enable: true}");
+            route.dns.overlay = true;
+            core.record_applied(route.confirmed_config, None, route.report, route.dns);
+        };
+        overlay(&mut core);
         assert!(core.dns_overlay_applied());
         core.set_confirmed_runtime_config(Some("dns: {enable: false}".to_owned()));
         assert!(!core.dns_overlay_applied());
-        core.set_dns_overlay_applied(true);
+        overlay(&mut core);
         core.set_confirmed_runtime_config(None);
         assert!(!core.dns_overlay_applied());
         assert!(core.confirmed_runtime_config().is_none());
-        core.set_dns_overlay_applied(true);
+        overlay(&mut core);
         core.set_last_port(None);
         assert!(!core.dns_overlay_applied());
     }

@@ -123,6 +123,24 @@ pnpm --filter @zephyr/desktop tauri build
 pnpm --filter @zephyr/desktop tauri build --target x86_64-pc-windows-msvc
 ```
 
+### Upgrading an early multi-kernel development build
+
+Before commit `01d88e5`, development builds stored sing-box under
+`kernels/sing-box/versions/<sha256>` in the app data directory. Current builds
+use `versions/v<version>_<sha256>`. The installer ignores the older directories,
+so uninstalling a current build leaves those files on disk.
+
+To reclaim space, quit all Zephyr instances using that data directory and
+verify that their kernel processes have exited. Inspect only immediate child
+directories of `versions` named with exactly 64 lowercase hexadecimal digits.
+Check the archive digest against the old checkout's `kernels.toml` or your
+verified download record and confirm the contents belong to that build.
+Leave unknown entries, links, junctions, `.leases`, `.retired` and versioned
+directories alone. Move each confirmed old directory outside the app data
+directory. Start Zephyr, install the pinned extension if needed and verify
+that it works before deleting the moved copy. Never rename old files into an
+active version slot.
+
 ## Reporting Issues
 
 - **Bug reports**: Use [GitHub Issues](https://github.com/Juwan-Hwang/Zephyr/issues) with the bug label

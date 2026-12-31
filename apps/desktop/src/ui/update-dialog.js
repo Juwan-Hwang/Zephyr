@@ -36,7 +36,7 @@ export { releaseNoteHref } from './dialog-notes.js';
  * @typedef {{
  *   phase: UpdatePhase,
  *   app: string, core: string, portable: boolean, flatpak: boolean,
- *   coreLatest: { version: string, url: string } | null,
+ *   coreLatest: { version: string, url: string, allowed: boolean } | null,
  *   clientLatest: { version: string, notes: string } | null,
  *   target: 'core'|'client'|null, coreDone: boolean, clientCurrent: boolean,
  *   clientVariant: 'full'|'lite'|null,
@@ -190,11 +190,10 @@ async function runCheck() {
     // invoke() throws synchronously without IPC: an async wrapper turns that
     // into a failed lookup instead of leaving "checking" up.
     const call = async (/** @type {string} */ cmd) => invoke(cmd);
-    const [coreRes, clientRes, appRes, localCoreRes, portableRes, flatpakRes] = await Promise.allSettled([
+    const [coreRes, clientRes, appRes, portableRes, flatpakRes] = await Promise.allSettled([
         call(COMMANDS.GET_LATEST_VERSION),
         call(COMMANDS.GET_LATEST_CLIENT_VERSION),
         call(COMMANDS.GET_APP_VERSION),
-        call(COMMANDS.GET_CORE_VERSION),
         call(COMMANDS.GET_PORTABLE_MODE),
         call(COMMANDS.GET_FLATPAK_MODE),
     ]);
@@ -208,13 +207,13 @@ async function runCheck() {
     /** @type {any} */
     const client = flatpak ? null : settledValue(clientRes);
     state.app = String(settledValue(appRes) || '');
-    state.core = String(settledValue(localCoreRes) || '');
+    state.core = String(core?.current_version || '');
     // Unknown portable mode is treated as portable: the releases page always
     // works, while the installer path fails on a portable build.
     state.portable = portableRes.status === 'rejected' || !!settledValue(portableRes);
 
-    if (isCoreTag(String(core?.version ?? '')) && isNewer(core.version, state.core)) {
-        state.coreLatest = { version: String(core.version), url: String(core.download_url || '') };
+    if (isCoreTag(String(core?.version ?? '')) && isVersion(state.core) && core.update_available === true) {
+        state.coreLatest = { version: String(core.version), url: String(core.download_url || ''), allowed: core.install_allowed !== false };
     }
     if (isNewer(client?.version, state.app)) {
         state.clientLatest = { version: String(client.version), notes: String(client.release_notes || '') };
@@ -222,7 +221,7 @@ async function runCheck() {
     // A source that could not be read is not "up to date". With an update
     // found the problem is still shown, so the other row isn't taken as current.
     // Portable mode only matters for installing an app update.
-    const lookups = flatpak ? [coreRes, appRes, localCoreRes] : [coreRes, clientRes, appRes, localCoreRes];
+    const lookups = flatpak ? [coreRes, appRes] : [coreRes, clientRes, appRes];
     if (state.clientLatest) lookups.push(portableRes);
     state.error = checkProblem(lookups, core, client);
     state.checkError = state.error;
@@ -239,7 +238,7 @@ async function runCheck() {
 function pickTargets() {
     /** @type {('core'|'client')[]} */
     const targets = [];
-    if (state.coreLatest) targets.push('core');
+    if (state.coreLatest?.allowed) targets.push('core');
     if (state.clientLatest && !state.portable) targets.push('client');
     return targets;
 }
@@ -263,7 +262,7 @@ async function installCore() {
             : t('updRefreshWarn', 'The core is updated, but the app couldn’t refresh its state. Restart Zephyr if something looks off.');
     }
     try {
-        state.core = String(await invoke(COMMANDS.GET_CORE_VERSION) || state.coreLatest?.version || '');
+        state.core = String(await invoke(COMMANDS.GET_CORE_VERSION, { fresh: true }) || state.coreLatest?.version || '');
     } catch {
         state.core = state.coreLatest?.version || state.core;
     }
@@ -494,7 +493,7 @@ async function runInstall() {
     // would never see that both had updates. With both, the recommended
     // package is Full unless the user picked Lite; a retry keeps the choice
     // the first run made.
-    if (!state.clientVariant && targets.includes('core') && targets.includes('client')) {
+    if (!state.clientVariant && state.coreLatest && targets.includes('client')) {
         state.clientVariant = 'full';
     }
     // A retry after the app installer failed installs only the app: keep the
@@ -551,12 +550,19 @@ function stageLabel() {
     }
 }
 
+function blockedCoreHint() {
+    return t('updCoreBlocked', 'This core update is unavailable with the current TUN policy. Update Zephyr first.');
+}
+
 function availableBody() {
     let sub = '';
     if (state.clientLatest && state.portable) sub = t('updPortableHint', 'The portable version can’t update itself. Download the new version from the releases page.');
-    else if (state.coreLatest && state.clientLatest) sub = t('updBothHint', 'The core updates first, then the new app package downloads.');
+    else if (state.coreLatest?.allowed && state.clientLatest) sub = t('updBothHint', 'The core updates first, then the new app package downloads.');
     else if (state.clientLatest) sub = t('updClientHint', 'Zephyr downloads and verifies the installer, then opens it.');
-    else sub = t('updCoreHint', 'The core restarts once, so connections drop for a moment.');
+    else if (state.coreLatest?.allowed) sub = t('updCoreHint', 'The core restarts once, so connections drop for a moment.');
+    if (state.coreLatest?.allowed === false) {
+        sub = [sub, blockedCoreHint()].filter(Boolean).join(' ');
+    }
     const partial = state.error
         ? `<p class="upd-error">${escapeHtml(t('updPartialCheck', 'Not every version could be checked:'))} ${escapeHtml(state.error)}</p>`
         : '';
@@ -590,9 +596,9 @@ function doneText() {
     }
     if (state.clientCurrent) {
         if (state.coreDone) return { title: t('updCoreDone', 'Core updated'), desc: t('updCoreDoneDesc', 'The new core is running.') };
-        // With a version unread, only the app is known to be current; the
-        // warning below names what couldn't be checked.
-        if (state.checkError) return { title: t('updAppUpToDate', 'The app is up to date'), desc: '' };
+        if (state.checkError || state.coreLatest) {
+            return { title: t('updAppUpToDate', 'The app is up to date'), desc: state.coreLatest ? blockedCoreHint() : '' };
+        }
         return { title: t('updUpToDate', 'You’re up to date'), desc: t('updUpToDateDesc', 'Zephyr and its core are on the latest versions.') };
     }
     const desc = state.coreDone
@@ -659,9 +665,10 @@ function availableActions() {
     const later = { id: 'upd-later', label: t('updLater', 'Later'), kind: /** @type {const} */ ('ghost') };
     const releases = { id: 'upd-releases', label: t('updOpenReleases', 'Open releases page') };
     if (state.clientLatest && state.portable) {
-        if (!state.coreLatest) return [later, { ...releases, kind: 'primary' }];
+        if (!state.coreLatest?.allowed) return [later, { ...releases, kind: 'primary' }];
         return [later, { ...releases, kind: 'ghost' }, { id: 'upd-install', label: t('updInstallCore', 'Update core only'), kind: 'primary' }];
     }
+    if (!state.clientLatest && !state.coreLatest?.allowed) return [later];
     const install = { id: 'upd-install', label: t('updInstall', 'Download and update'), kind: /** @type {const} */ ('primary') };
     if (state.coreLatest && state.clientLatest) {
         // Both updates: the recommended download is the Full package, but

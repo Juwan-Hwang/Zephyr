@@ -1,5 +1,5 @@
 // @ts-check
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { trayTestApi as api, trayTestCache } from './tray-mocks.js';
 
 const { updateTrayMenu } = await import('./tray.js');
@@ -14,6 +14,64 @@ function deferred() {
 }
 
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+
+describe('tray session ownership', () => {
+    const run = { session: 'host', instance: 2, apply: 1 };
+    const routed = { kind: 'xray', native: false, caps: { control: 'LocalRpc' }, run };
+    const bundled = { kind: 'mihomo', native: false, caps: { control: 'ClashMihomo' }, run: { ...run, instance: 1 } };
+    beforeEach(() => {
+        vi.clearAllMocks();
+        trayTestCache.ttl = 5000;
+        api.invoke.mockImplementation(async cmd => cmd === 'list_configs' ? [{ name: 'old.yaml' }] : null);
+        api.getConfig.mockResolvedValue({ mode: 'global' });
+        api.getProxies.mockResolvedValue({ proxies: { old: { type: 'selector', all: ['node'] } } });
+    });
+    afterEach(() => {
+        appStore.set('kernelInfo', null);
+        trayTestCache.ttl = 0;
+        vi.useRealTimers();
+    });
+
+    it.each(['cold', 'expired', 'fresh', 'pending'])('publishes only host actions on Xray (%s)', async scenario => {
+        const old = deferred();
+        let pending;
+        if (scenario !== 'cold') {
+            appStore.set('kernelInfo', bundled);
+            await updateTrayMenu(true);
+            expect(trayMenuCache.proxyGroups).toHaveLength(1);
+            if (scenario === 'expired') trayMenuCache.lastUpdate = 0;
+            if (scenario === 'pending') {
+                api.getProxies.mockReturnValueOnce(old.promise);
+                pending = updateTrayMenu(true);
+            }
+        }
+        vi.clearAllMocks();
+        appStore.set('kernelInfo', routed);
+        await updateTrayMenu();
+        old.resolve({ proxies: {} });
+        await pending;
+        expect(api.getConfig).not.toHaveBeenCalled();
+        expect(api.getProxies).not.toHaveBeenCalled();
+        expect(api.invoke.mock.calls).toEqual([['update_tray_full_menu', { params: expect.objectContaining({
+            expectedRun: run, configs: [], proxyGroups: [], currentMode: '',
+        }) }]]);
+        expect(trayMenuCache).toMatchObject({ lastUpdate: 0, config: null, configs: null, proxyGroups: null });
+    });
+
+    it('retires a failed read retry and refreshes on same-process reapply', async () => {
+        vi.useFakeTimers();
+        appStore.set('kernelInfo', bundled);
+        await updateTrayMenu(true);
+        appStore.set('kernelInfo', { ...bundled, run: { ...bundled.run, apply: 2 } });
+        api.getProxies.mockRejectedValueOnce(new Error('replacing'));
+        await expect(updateTrayMenu()).rejects.toThrow('replacing');
+        appStore.set('kernelInfo', routed);
+        await updateTrayMenu();
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(api.getProxies).toHaveBeenCalledTimes(2);
+        expect(api.invoke.mock.calls.filter(([cmd]) => cmd === 'update_tray_full_menu')).toHaveLength(2);
+    });
+});
 
 describe('tray menu refresh ordering', () => {
     it('keeps the actual-read retry when a later call only uses an older cached result', async () => {

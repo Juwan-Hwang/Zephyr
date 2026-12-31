@@ -7,7 +7,26 @@
  */
 
 import { decideGroupMismatch } from './group-mismatch.js';
-import { switchProxyResult, SWITCH_BUSY, testProxy, canProbeProxyName, abortLatencyTests, closeAllConnections, getConfig, invoke, getLatencyTestSignal, resetLatencyTestController, restartCore, getProxies, getProxiesMerged, SPECIAL_PROXY_NAMES, proxySwitchMark, proxySwitchedSince, isLatestSwitch, coreReplacements, clearProviderCache, providerGeneration, freshProxyRecords, cachedProxyRecords, expireProviderSnapshot, providerSnapshot } from '../api.js';
+import {
+    SWITCH_BUSY,
+    canProbeProxyName,
+    abortLatencyTests,
+    invoke,
+    getLatencyTestSignal,
+    resetLatencyTestController,
+    SPECIAL_PROXY_NAMES,
+    proxySwitchMark,
+    proxySwitchedSince,
+    isLatestSwitch,
+    coreReplacements,
+    clearProviderCache,
+    providerGeneration,
+    freshProxyRecords,
+    cachedProxyRecords,
+    expireProviderSnapshot,
+    providerSnapshot,
+} from '../api.js';
+import { switchProxyResult, testProxy, closeAllConnections, getConfig, restartCore, getProxies, getProxiesMerged } from '../kernel-client.js';
 import { noNetworkChangeSince, networkChangesBegun } from './network-change.js';
 import { proxyLogger } from '../utils/logger.js';
 import { getDelayColorClass } from '../utils/format.js';
@@ -3559,7 +3578,8 @@ async function handleCoreRestart(btn, context) {
             const settings = await invoke(COMMANDS.GET_SETTINGS);
             const configPath = currentProfile(settings, 'config.yaml');
             const customArgs = settings?.custom_args || [];
-            const coreResult = await restartCore(configPath, customArgs);
+            const coreResult = await restartCore(configPath, customArgs, undefined, true);
+            if (coreResult.managed) return undefined;
             // A fallback is said and saved, as after the other restarts.
             const { keepFallbackProfile } = await import('./settings/subscriptions.js');
             await keepFallbackProfile(coreResult, configPath);

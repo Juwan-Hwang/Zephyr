@@ -2,7 +2,10 @@
 
 ## Core
 
-- **Mihomo Proxy Engine** — Start/stop/restart the Mihomo core process, CPU v3 (AVX2/BMI1/2/FMA) runtime detection with 3-branch asset selection (v3 optimized → compatible → generic)
+- **[Kernel selection](README_en.md#choosing-a-kernel)**: Mihomo by default, optional sing-box and Xray processes, a global default, profile overrides and session-only changes. Platform and session capabilities determine which controls are available.
+- **Managed switches**: Preview route and selection changes, check the target configuration, and revalidate before switching or undoing. Switching processes may interrupt connections.
+- **Native sing-box**: Run a trusted local configuration unchanged, with restricted controls and no automatic system proxy changes.
+- **On-demand helper**: Enabled by default on Windows, macOS and Linux. Eligible TCP paths start sing-box on demand. Native Mihomo paths do not use the helper. Automatic subscription downloads may send a second SFM request; select the primary request only to avoid it.
 - **Multi-profile Management** — Create, read, edit, delete, and switch between YAML configurations
 - **Subscription Management** — Download and update subscriptions (URL/file/QR/drag-and-drop), base64 auto-decode, 3-tier download fallback (direct → Mihomo proxy → system proxy)
 - **Subscription Auto-Update** — Per-subscription configurable interval (30 min – 24 h), background tokio scheduler, manual trigger-all
@@ -62,7 +65,7 @@
 
 - **AES-GCM + PBKDF2** — Configuration encryption with hardware-fingerprint-derived machine key (hex-encoded, strict UTF-8 on decrypt); optional config file encryption (v2: `djI6` base64 prefix)
 - **SSRF Protection** — DNS validation for subscription/rule URLs; user-initiated private address input allowed, but redirects to private IPs are blocked; DNS rebinding protection via IP Pinning
-- **DNS Leak Prevention** — TUN mode auto-injects `dns-hijack` to route all DNS traffic through Mihomo
+- **DNS routing**: Managed Mihomo TUN uses `dns-hijack` for matching requests. Neither this setting nor a system proxy guarantees system-wide leak prevention.
 - **Config Sanitizer** — Recursive removal of dangerous YAML keys (`script`, `script-path`, 6 CFW legacy keys), provider path traversal prevention, Billion Laughs attack defense (MAX_YAML_DEPTH = 100)
 - **REALITY short-id Protection** — Quote hex values before YAML parsing to prevent scientific notation misinterpretation
 - **Input Validation** — Length limits, format checks, UTF-8 safe truncation across all IPC commands

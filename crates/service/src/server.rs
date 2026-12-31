@@ -2,16 +2,18 @@
 
 mod install;
 mod launch;
-mod log;
 mod pipe;
 mod runtime;
+mod snapshot;
 mod token;
+mod wfp;
 
 use std::process::ExitCode;
 
 /// The service's file layout.
-fn layout() -> zephyr_service::layout::Layout {
-    zephyr_service::layout::Layout::new(&zephyr_service::win::program_data())
+fn layout() -> Result<zephyr_service::layout::Layout, String> {
+    let data = zephyr_service::win::program_data().ok_or("missing system data folder")?;
+    Ok(zephyr_service::layout::Layout::new(&data))
 }
 
 pub fn main() -> ExitCode {
@@ -27,9 +29,8 @@ pub fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            log::write(&format!("{command:?} failed: {e}"));
-            eprintln!("{e}");
+        Err(_failure) => {
+            eprintln!("Zephyr service operation failed");
             ExitCode::FAILURE
         }
     }

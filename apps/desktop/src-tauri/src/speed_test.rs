@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt as _;
 use serde::Serialize;
 use tauri::Emitter as _;
+use zephyr_kernel::ClashRequest;
+
+use crate::kernel::control::ClashApi;
 
 /// Name of the hidden group the speed-test listener routes through.
 pub const SPEED_TEST_GROUP: &str = "ZEPHYR-SPEED-TEST";
@@ -33,7 +36,7 @@ pub(crate) fn reconcile_unknown_listener(
     expected_instance: Option<Instant>,
 ) {
     use tauri::Manager as _;
-    let state = app.state::<crate::core_manager::MihomoState>();
+    let state = app.state::<crate::core_manager::CoreState>();
     if let Ok(mut core) = state.0.lock() {
         reconcile_unknown_core(&mut core, candidate_owned, expected_instance);
     };
@@ -71,6 +74,10 @@ static RUN_CANCELLATIONS: std::sync::LazyLock<std::sync::Mutex<std::collections:
 
 /// Bumped by [`lookup_exit_ip_cancel`]; a lookup sends nothing more once it changes.
 static LOOKUP_GEN: AtomicU64 = AtomicU64::new(0);
+// Keep the selector pinned through the body of each diagnostic or private
+// transfer. A queued selection must keep its lease even if the IPC is dropped.
+pub(crate) static PRIVATE_ROUTE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+const ROUTE_BUSY: &str = "The diagnostic route is in use";
 static RELOADS: AtomicUsize = AtomicUsize::new(0);
 static LOOKUP_CANCELLED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -717,6 +724,22 @@ pub fn inject_for_runtime(yaml: &mut serde_yaml::Value) {
     }
 }
 
+/// Produce evidence from this process's injection secrets. A colliding
+/// profile name does not grant the adapter permission to rebuild the group.
+#[must_use]
+pub fn managed_speed_test(
+    yaml: &serde_yaml::Value,
+) -> Option<zephyr_kernel::managed::SpeedTest<'static>> {
+    let port = injected_port(yaml)?;
+    let (username, password) = listener_credentials();
+    Some(zephyr_kernel::managed::SpeedTest {
+        owner: owner_token(),
+        username,
+        password,
+        port,
+    })
+}
+
 /// The speed-test listener of a config: its port and the credentials it takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listener {
@@ -725,21 +748,59 @@ pub struct Listener {
 }
 
 /// Group ownership survives a script replacing only the diagnostic listener.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct DiagnosticRoute {
     pub listener: Option<Listener>,
     pub group_owned: bool,
     // Captured with the route before dispatch, published only after acceptance.
-    pub(crate) confirmed_config: Option<String>,
+    pub(crate) confirmed_config: Option<crate::kernel::state::AcceptedText>,
+    pub(crate) dns: crate::kernel::state::EffectiveDns,
+    pub(crate) revision: Option<u64>,
+    pub(crate) report: zephyr_kernel::RenderReport,
+}
+
+impl DiagnosticRoute {
+    pub(crate) fn set_projection(&mut self, projection: Option<String>) {
+        if let Some(text) = &mut self.confirmed_config {
+            text.projection = projection;
+        }
+    }
 }
 
 #[must_use]
 pub fn injected_route(yaml: &serde_yaml::Value) -> DiagnosticRoute {
+    route_with_base(yaml, serde_yaml::to_string(yaml).ok().as_deref())
+}
+
+pub(crate) fn route_with_base(yaml: &serde_yaml::Value, base: Option<&str>) -> DiagnosticRoute {
+    route_with_accepted(yaml, base.map(crate::kernel::state::AcceptedText::new))
+}
+
+pub(crate) fn route_with_accepted(
+    yaml: &serde_yaml::Value,
+    mut confirmed_config: Option<crate::kernel::state::AcceptedText>,
+) -> DiagnosticRoute {
     let root = untagged_root(yaml);
+    let listener = injected_listener(root);
+    if let (Some(text), Some(route)) = (&mut confirmed_config, &listener) {
+        let (username, password) = listener_credentials();
+        text.speed = Some(std::sync::Arc::new(
+            zephyr_kernel::managed::SpeedTest {
+                owner: owner_token(),
+                username,
+                password,
+                port: route.port,
+            }
+            .into(),
+        ));
+    }
     DiagnosticRoute {
-        listener: injected_listener(root),
+        listener,
         group_owned: app_owned(root.get("proxy-groups"), SPEED_TEST_GROUP) == Some(true),
-        confirmed_config: serde_yaml::to_string(yaml).ok(),
+        confirmed_config,
+        dns: crate::kernel::state::EffectiveDns::read(root, false),
+        revision: None,
+        report: zephyr_kernel::RenderReport::default(),
     }
 }
 
@@ -801,7 +862,7 @@ pub fn held_port(app: &tauri::AppHandle) -> Option<u16> {
 #[must_use]
 pub fn route_from_config(config: &str) -> DiagnosticRoute {
     serde_yaml::from_str(config)
-        .map(|yaml| injected_route(&yaml))
+        .map(|yaml| route_with_base(&yaml, Some(config)))
         .unwrap_or_default()
 }
 
@@ -891,7 +952,7 @@ pub fn confirm_listener(
     instance: Option<Instant>,
 ) -> bool {
     use tauri::Manager as _;
-    let state = app.state::<crate::core_manager::MihomoState>();
+    let state = app.state::<crate::core_manager::CoreState>();
     let previous = {
         let Ok(core) = state.0.lock() else {
             return false;
@@ -905,6 +966,10 @@ pub fn confirm_listener(
         }
         core.speed_test_listener().cloned()
     };
+    #[cfg(target_os = "linux")]
+    if !crate::kernel::reload::confirm_device(&state, port, secret, instance, candidate.revision) {
+        return false;
+    }
     let group_owned = candidate.group_owned;
     let confirmed = candidate.listener.and_then(|listener| {
         for attempt in 0..3 {
@@ -921,10 +986,16 @@ pub fn confirm_listener(
         if core.last_port() == Some(port)
             && core.last_secret() == secret
             && core.started_at() == instance
+            && core.accepts_revision(candidate.revision)
         {
             core.set_speed_test_listener(confirmed);
             core.set_speed_test_group_owned(Some(group_owned));
-            core.set_confirmed_runtime_config(candidate.confirmed_config);
+            core.record_applied(
+                candidate.confirmed_config,
+                candidate.revision,
+                candidate.report,
+                candidate.dns,
+            );
             return !core.runtime_reload_unconfirmed();
         }
     };
@@ -933,20 +1004,13 @@ pub fn confirm_listener(
 
 fn recorded_listener(app: &tauri::AppHandle) -> Option<Listener> {
     use tauri::Manager as _;
-    let state = app.state::<crate::core_manager::MihomoState>();
+    let state = app.state::<crate::core_manager::CoreState>();
     let mut core = state.0.lock().ok()?;
-    if let Some(child) = core.process_mut() {
-        match child.try_wait() {
-            Ok(None) => {}
-            Ok(Some(_)) => {
-                crate::core_manager::core::core_process::clear_stopped_core_state(&mut core);
-                drop(core);
-                speed_test_cancel(None);
-                lookup_exit_ip_cancel();
-                return None;
-            }
-            Err(_) => return None,
-        }
+    if crate::core_manager::core::core_process::read_exit(app, &mut core).ok()? {
+        drop(core);
+        speed_test_cancel(None);
+        lookup_exit_ip_cancel();
+        return None;
     }
     core.last_port()?;
     let listener = core.speed_test_listener().cloned();
@@ -1020,7 +1084,7 @@ pub fn speed_test_group_owned(app: tauri::AppHandle) -> Option<bool> {
     if diagnostics_in_transition() {
         return None;
     }
-    let state = app.state::<crate::core_manager::MihomoState>();
+    let state = app.state::<crate::core_manager::CoreState>();
     let core = state.0.lock().ok()?;
     let owned = if core.last_port().is_some() {
         core.speed_test_group_owned()
@@ -1032,6 +1096,24 @@ pub fn speed_test_group_owned(app: tauri::AppHandle) -> Option<bool> {
         return None;
     }
     owned
+}
+
+/// Called inside the user's run-checked write. A user-defined namesake is
+/// independent. Never allow ordinary commands to repurpose our private group.
+pub(crate) fn check_user_selection(
+    app: &tauri::AppHandle,
+    group: &str,
+    target: &str,
+) -> Result<(), String> {
+    use tauri::Manager as _;
+    if group == SPEED_TEST_GROUP || target == SPEED_TEST_GROUP {
+        let state = app.state::<crate::core_manager::CoreState>();
+        let core = state.0.lock().map_err(|_lock| CORE_UNAVAILABLE)?;
+        if core.speed_test_group_owned() != Some(false) {
+            return Err("This selector is reserved for private requests".to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// Select only our confirmed diagnostic group, serialized with config reloads.
@@ -1049,6 +1131,7 @@ pub async fn speed_test_select_node(
     }
     tokio::task::spawn_blocking(move || {
         use tauri::Manager as _;
+        let _selection = PRIVATE_ROUTE.try_write().map_err(|_busy| ROUTE_BUSY)?;
         // An unlock run's selection also stops for its Stop: one pressed while
         // this waits for the config lock ends the wait and never sends the PUT.
         let cancelled = || {
@@ -1078,7 +1161,7 @@ pub async fn speed_test_select_node(
             return Err("diagnostic selection cancelled".to_owned());
         }
         let (port, secret) = {
-            let state = app.state::<crate::core_manager::MihomoState>();
+            let state = app.state::<crate::core_manager::CoreState>();
             let core = state
                 .0
                 .lock()
@@ -1103,18 +1186,14 @@ pub async fn speed_test_select_node(
         if cancelled() {
             return Err("diagnostic selection cancelled".to_owned());
         }
-        let sent = client
-            .put(format!(
-                "http://127.0.0.1:{port}/proxies/{SPEED_TEST_GROUP}"
-            ))
-            .bearer_auth(secret)
-            .json(&serde_json::json!({ "name": name }))
+        let sent = ClashApi::new(port, &secret)
+            .request_blocking(&client, &ClashRequest::select(SPEED_TEST_GROUP, &name))
             .send();
         let response = sent.map_err(|error| {
             if crate::config_manager::reload_may_still_land(&error) {
                 // An unanswered selection may land after a later one. Suspend
                 // the route until a confirmed reload/start establishes it again.
-                let state = app.state::<crate::core_manager::MihomoState>();
+                let state = app.state::<crate::core_manager::CoreState>();
                 let mut core = crate::backend_event::lock_best_effort(&state.0);
                 core.set_speed_test_listener(None);
                 drop(core);
@@ -1312,6 +1391,7 @@ pub async fn speed_test_download(
     run: Option<String>,
     generation: u64,
 ) -> Result<SpeedResult, String> {
+    crate::kernel::prepared::native::startup::require_outbound(&app).await?;
     validate_run_id(run.as_deref())?;
     // A queued run keeps the generation captured before its first precheck.
     // Taking a fresh value here would revive it after a rejected reload.
@@ -1325,6 +1405,7 @@ pub async fn speed_test_download(
         });
     }
     let target = checked_url(&url)?;
+    let _route = PRIVATE_ROUTE.try_read().map_err(|_busy| ROUTE_BUSY)?;
     let listener = running_listener(&app).ok_or("speed test is not available for this profile")?;
     let secs = max_secs.clamp(1, MAX_SECS);
     let byte_cap = max_bytes.unwrap_or(MAX_BYTES_CAP).min(MAX_BYTES_CAP);
@@ -1357,7 +1438,7 @@ pub async fn speed_test_download(
     tokio::select! {
         biased;
         () = cancelled_since(gen, run.as_deref()) => return Ok(stopped(start)),
-        result = tokio::time::timeout(deadline, confirm_proxy_leaf(&app, None, || {
+        result = tokio::time::timeout(deadline, confirm_proxy_leaf(&app, Some(&id), || {
             CANCEL_GEN.load(Ordering::SeqCst) != gen || run_cancelled(run.as_deref())
         })) => result.map_err(|elapsed| format!("timed out: {elapsed}"))??,
     }
@@ -2006,6 +2087,7 @@ pub async fn lookup_exit_ip(
     leaf: String,
     generation: u64,
 ) -> Result<ExitIp, String> {
+    crate::kernel::prepared::native::startup::require_outbound(&app).await?;
     if port == 0 {
         return Err("no proxy port".to_owned());
     }
@@ -2015,6 +2097,7 @@ pub async fn lookup_exit_ip(
     }
     // Only through the listener the caller pinned, as the core runs it now,
     // with its credentials: another port could be anything.
+    let _route = PRIVATE_ROUTE.try_read().map_err(|_busy| ROUTE_BUSY)?;
     let listener = running_listener(&app)
         .filter(|l| l.port == port)
         .ok_or("the speed-test listener changed")?;
@@ -2056,7 +2139,7 @@ async fn confirm_proxy_leaf(
     use tauri::Manager as _;
     let expected_listener = running_listener(app).ok_or(CORE_UNAVAILABLE)?;
     let (port, secret) = {
-        let state = app.state::<crate::core_manager::MihomoState>();
+        let state = app.state::<crate::core_manager::CoreState>();
         let core = state
             .0
             .lock()
@@ -2136,9 +2219,8 @@ async fn controller_proxy(
     cancelled: &(impl Fn() -> bool + Sync),
 ) -> Result<serde_json::Value, String> {
     if crate::runtime_dns::controller_name_requires_collection(name) {
-        let response = client
-            .get(format!("http://127.0.0.1:{port}/proxies"))
-            .bearer_auth(secret)
+        let response = ClashApi::new(port, secret)
+            .request(client, &ClashRequest::proxies())
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -2151,16 +2233,8 @@ async fn controller_proxy(
         }
         return controller_provider_leaf(client, port, secret, name, cancelled).await;
     }
-    let mut target = url::Url::parse(&format!("http://127.0.0.1:{port}/proxies/"))
-        .map_err(|error| error.to_string())?;
-    target
-        .path_segments_mut()
-        .map_err(|()| "invalid controller address")?
-        .pop_if_empty()
-        .push(name);
-    let response = client
-        .get(target)
-        .bearer_auth(secret)
+    let response = ClashApi::new(port, secret)
+        .request(client, &ClashRequest::proxy(name))
         .send()
         .await
         .map_err(|error| error.without_url().to_string())?;
@@ -2186,9 +2260,8 @@ async fn controller_provider_leaf(
     }
     // Provider leaves are absent from /proxies/:name. Its collection exposes
     // exact names without path decoding and the same adapter type metadata.
-    let providers = client
-        .get(format!("http://127.0.0.1:{port}/providers/proxies"))
-        .bearer_auth(secret)
+    let providers = ClashApi::new(port, secret)
+        .request(client, &ClashRequest::proxy_providers())
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
@@ -2284,6 +2357,7 @@ pub async fn unlock_check(
     only: Option<Vec<String>>,
     unlock_generation: Option<u64>,
 ) -> Result<Vec<zephyr_unlock::CheckResult>, String> {
+    crate::kernel::prepared::native::startup::require_outbound(&app).await?;
     if port == 0 {
         return Err("no proxy port".to_owned());
     }
@@ -2300,6 +2374,7 @@ pub async fn unlock_check(
     if speed_test_ready_generation().ok() != Some(generation) {
         return Err(UNLOCK_ROUTE_MOVED.to_owned());
     }
+    let _route = PRIVATE_ROUTE.try_read().map_err(|_busy| ROUTE_BUSY)?;
     let listener = running_listener(&app)
         .filter(|l| l.port == port)
         .ok_or(UNLOCK_ROUTE_MOVED)?;
@@ -2510,6 +2585,53 @@ mod tests {
         inject_for_runtime(&mut config);
         assert!(injected_port(&config).is_some());
         assert_ne!(injected_port(&config), Some(old_port));
+    }
+
+    #[test]
+    fn runtime_injection_survives_managed_preparation() {
+        use zephyr_kernel::{
+            managed, BuildFeatures, BuildIdentity, Feature, KernelKind, KernelVersion, Platform,
+        };
+        let build = BuildFeatures {
+            identity: BuildIdentity::new(
+                KernelKind::SingBox,
+                KernelVersion::parse_token("1.14.10").unwrap(),
+                Platform::Linux,
+                "a".repeat(64),
+                "b".repeat(64),
+            )
+            .unwrap(),
+            advertised: Some(vec![Feature::ClashApi]),
+        };
+        let host = managed::Host {
+            profile_id: "speed",
+            controller_port: 19090,
+            secret: "abcdefghijklmnopqrstuvwxyz012345",
+        };
+        for nodes in [
+            "[]",
+            "[{name: E, type: http, server: 127.0.0.1, port: 11080}]",
+        ] {
+            let mut config = yaml(&format!("mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: {}\nproxies: {nodes}\nrules: ['MATCH,DIRECT']\n",host.secret));
+            with_running_port(Some(4567), || inject_for_runtime(&mut config));
+            let proof = managed_speed_test(&config).unwrap();
+            let pending = managed::prepare(
+                &serde_yaml::to_string(&config).unwrap(),
+                &build,
+                managed::Providers::default(),
+                managed::NativeTrust::Unconfirmed,
+                &host,
+                Some(&proof),
+                [0; 32],
+            )
+            .unwrap();
+            let bound = pending.bind(std::collections::BTreeMap::new()).unwrap();
+            bound.finish(&[]).unwrap();
+        }
+        let mut foreign =
+            yaml("proxy-groups: [{name: ZEPHYR-SPEED-TEST, type: select, proxies: [DIRECT]}]");
+        inject_for_runtime(&mut foreign);
+        assert!(managed_speed_test(&foreign).is_none());
     }
 
     #[test]

@@ -1,7 +1,6 @@
 //! Security descriptors (in SDDL) for the service, its pipe and its files.
 
 use crate::layout::is_sid_string;
-use crate::protocol::{CONTROL_STOP_CORES, SERVICE_NAME};
 
 /// Pipe rights for an allowed account: read and write, but not
 /// `FILE_CREATE_PIPE_INSTANCE` (0x4), so it cannot open a server end of the
@@ -29,43 +28,23 @@ pub fn pipe_sddl(users: &[String]) -> String {
     sddl
 }
 
-/// The service object's security descriptor.
-///
-/// `SYSTEM` and Administrators get everything (`DC` included, which
-/// upgrading and removing the service need). Interactive users (`IU`) may
-/// query it (`CC LC SW LO RC`) and start it (`RP`) when it stopped. Only the
-/// accounts in `users` (those that installed it) may also send it
-/// user-defined control codes (`CR`): their installer stops the cores with
-/// `sc control ZephyrService 128` without elevation. Nobody else can stop
-/// another account's core, and no user can stop, reconfigure or delete the
-/// service. Service logons (`SU`) may query it. Strings that are not SIDs
-/// are left out.
+/// Only elevated service management may stop all users' cores. An authorized
+/// pipe client can stop just its own instance. Interactive users may query
+/// and start the service.
 #[must_use]
-pub fn service_sddl(users: &[String]) -> String {
-    let mut sddl = String::from(
-        "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLORC;;;IU)(A;;CCLCSWLORC;;;SU)",
-    );
-    for user in users.iter().filter(|user| is_sid_string(user)) {
-        sddl.push_str("(A;;CCLCSWRPLOCRRC;;;");
-        sddl.push_str(user);
-        sddl.push(')');
-    }
-    sddl
+pub const fn service_sddl() -> &'static str {
+    "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLORC;;;IU)(A;;CCLCSWLORC;;;SU)"
 }
 
-/// The data directory's security descriptor: owned by Administrators, full
-/// control for `SYSTEM` and Administrators, read and execute for Users (each
-/// user's core copy runs as that user, and the app reads nothing else).
-/// Protected (`P`) so `%ProgramData%`'s "users may create" entry is not
-/// inherited, and inherited by everything inside (`OICI`).
+/// Host copies include sensitive configuration. No read or execution rights
+/// for ordinary accounts. The kernel uses the caller's elevated primary token.
 #[must_use]
 pub const fn data_dir_sddl() -> &'static str {
-    "O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
+    "O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 }
 
-/// The rights [`data_dir_sddl`] gives Users: read and execute
-/// (`FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`), nothing that changes the
-/// directory, what is in it, or who may change it.
+/// Maximum read-only mask accepted on an old installation root. New
+/// installations remove this legacy grant before creating any snapshots.
 pub const READ_EXECUTE_RIGHTS: u32 = 0x0012_00a9;
 
 /// Whether an access mask an entry grants to an account other than the
@@ -79,30 +58,20 @@ pub const fn grants_change(mask: u32) -> bool {
     mask & !READ_EXECUTE_RIGHTS != 0
 }
 
-/// The `sc.exe` arguments that stop every core the service runs.
-#[must_use]
-pub fn stop_cores_sc_args() -> [String; 3] {
-    [
-        "control".to_owned(),
-        SERVICE_NAME.to_owned(),
-        CONTROL_STOP_CORES.to_string(),
-    ]
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::{
-        data_dir_sddl, grants_change, pipe_sddl, service_sddl, stop_cores_sc_args,
-        PIPE_CLIENT_RIGHTS, PIPE_OPEN_RIGHTS, READ_EXECUTE_RIGHTS,
+        data_dir_sddl, grants_change, pipe_sddl, service_sddl, PIPE_CLIENT_RIGHTS,
+        PIPE_OPEN_RIGHTS, READ_EXECUTE_RIGHTS,
     };
-    use crate::protocol::SERVICE_NAME;
+    use crate::protocol::{CONTROL_STOP_CORES, SERVICE_NAME};
 
     #[test]
     fn only_read_and_execute_leave_a_directory_unchanged() {
         assert!(!grants_change(READ_EXECUTE_RIGHTS));
         assert!(!grants_change(0x0012_0089)); // read only
-        assert!(data_dir_sddl().contains("0x1200a9;;;BU"));
+        assert!(!data_dir_sddl().contains(";;;BU"));
         assert!(grants_change(0x0004_0000)); // WRITE_DAC
         assert!(grants_change(0x0008_0000)); // WRITE_OWNER
         assert!(grants_change(0x0001_0000)); // DELETE
@@ -135,40 +104,28 @@ mod tests {
     }
 
     #[test]
-    fn only_installing_accounts_may_signal_the_service_and_nobody_may_stop_it() {
-        let user = "S-1-5-21-1-2-3-1001";
-        let sddl = service_sddl(&[user.to_owned(), "WD".to_owned()]);
-        let ace = |who: &str| {
-            sddl.split(')')
-                .find(|ace| ace.ends_with(&format!(";;;{who}")))
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let iu = ace("IU");
-        assert!(iu.contains("LC") && iu.contains("RP"));
-        for right in ["CR", "WP", "SD", "WD", "WO", "DC"] {
-            assert!(!iu.contains(right), "{right}");
+    fn only_administrators_can_stop_other_accounts_or_read_snapshots() {
+        let scm = service_sddl();
+        for grant in scm
+            .split(')')
+            .filter(|entry| entry.ends_with(";;;IU") || entry.ends_with(";;;SU"))
+        {
+            for right in ["CR", "WP", "SD", "WD", "WO", "DC"] {
+                assert!(!grant.contains(right));
+            }
         }
-        let allowed = ace(user);
-        assert!(allowed.contains("CR") && allowed.contains("RP"));
-        for right in ["WP", "SD", "WD", "WO", "DC"] {
-            assert!(!allowed.contains(right), "{right}");
-        }
-        assert!(!sddl.contains(";;;WD)"));
-        // Upgrading and removing open the service with SERVICE_ALL_ACCESS.
-        for admin in ["SY", "BA"] {
-            assert!(ace(admin).contains("DC"), "{admin}");
-        }
+        assert_eq!(
+            data_dir_sddl(),
+            "O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        );
     }
 
-    #[test]
-    fn the_data_directory_is_protected_and_admin_owned() {
-        let sddl = data_dir_sddl();
-        assert!(sddl.starts_with("O:BA"));
-        assert!(sddl.contains("D:PAI"));
-        assert!(!sddl.contains(";;;WD"));
-        // Users: read, execute, synchronize; no write bits.
-        assert!(sddl.ends_with("(A;OICI;0x1200a9;;;BU)"));
+    fn stop_cores_sc_args() -> [String; 3] {
+        [
+            "control".to_owned(),
+            SERVICE_NAME.to_owned(),
+            CONTROL_STOP_CORES.to_string(),
+        ]
     }
 
     #[test]

@@ -22,8 +22,58 @@
     clippy::panic
 )]
 mod tests {
-    use super::super::{format_proxy_env, resolve_proxy_format};
+    use super::super::{format_proxy_env, resolve_proxy_format, tun_item_state, TrayTun};
     use crate::core_manager::core::{ProxyEndpoint, ProxyScheme};
+
+    #[test]
+    fn tray_distinguishes_active_family_from_installed_preview_targets() {
+        use crate::kernel::{commands::TrayFamilies, install::Installations, state::RunRef};
+        use zephyr_kernel::KernelKind::{Mihomo, SingBox, Xray};
+        let installed = Installations::default();
+        let families = TrayFamilies {
+            run: RunRef::new(2, 1),
+            active: Xray,
+            targets: vec![Xray, SingBox, Mihomo],
+            has_controller: false,
+        };
+        assert_eq!(
+            super::super::kernel_choices(&families, &installed).collect::<Vec<_>>(),
+            [Xray, Mihomo]
+        );
+    }
+
+    #[test]
+    fn kernel_preview_menu_ids_only_select_a_family() {
+        use super::super::kernel_preview_kind;
+        for kind in zephyr_kernel::KernelKind::ALL {
+            let id = format!("kernel_preview_{}", kind.id());
+            assert_eq!(kernel_preview_kind(&id), Some(kind));
+            assert_eq!(kernel_preview_kind(&format!("sub_{id}")), None);
+            assert_eq!(kernel_preview_kind(&format!("{id}_apply")), None);
+        }
+    }
+
+    #[test]
+    fn tun_menu_never_guesses_a_pending_patch_from_stale_preferences() {
+        use crate::core_manager::core::CoreData;
+        for saved in [false, true] {
+            let shown = |tun: TrayTun| tun.resolve(|| Some(!saved), || saved);
+            assert_eq!(shown(TrayTun::Stopped), Some(saved));
+            assert_eq!(shown(TrayTun::Running), Some(!saved));
+            for value in [None, Some(false), Some(true)] {
+                assert_eq!(shown(TrayTun::Patched(value)), value);
+            }
+            let mut core = CoreData::new();
+            core.mark_runtime_reload_unconfirmed();
+            assert_eq!(shown(TrayTun::snapshot(&core, true)), None);
+            assert_eq!(shown(TrayTun::snapshot(&core, false)), Some(saved));
+        }
+        assert_eq!(tun_item_state("TUN", None), ("? TUN".to_owned(), false));
+        for (actual, label) in [(false, "○ TUN"), (true, "● TUN")] {
+            let confirmed = TrayTun::Patched(Some(actual)).resolve(|| None, || actual);
+            assert_eq!(tun_item_state("TUN", confirmed), (label.to_owned(), true));
+        }
+    }
 
     /// The listener these snapshots describe: an HTTP mixed-port endpoint.
     const HTTP_ENDPOINT: ProxyEndpoint = ProxyEndpoint {

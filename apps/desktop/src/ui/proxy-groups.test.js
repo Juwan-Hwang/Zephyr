@@ -12,6 +12,7 @@ vi.mock('./run-config-cache.js', () => ({
 }));
 
 import { getProxies, getConfig } from '../api.js';
+import { appStore } from './state.js';
 import { getRunConfigCached } from './run-config-cache.js';
 import { buildIncludeAllSet, templateGroupOf, fetchProxyGroups, isNonProxyExit, isRealOutboundNode, waitsForProviderNodes, providerPageState } from './proxy-groups.js';
 
@@ -86,6 +87,10 @@ describe('buildIncludeAllSet', () => {
 describe('fetchProxyGroups providerLoading', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        const prior = appStore.get('kernelInfo');
+        appStore.set({ kernelInfo: { kind: 'mihomo', run: { session: 'fixtures', instance: 1, apply: 1 },
+            caps: { kind: 'mihomo', proxyProvidersApi: true } } });
+        return () => appStore.set({ kernelInfo: prior });
     });
 
     async function setup(opts = {}) {

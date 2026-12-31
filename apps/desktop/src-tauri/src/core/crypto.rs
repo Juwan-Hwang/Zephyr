@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use tauri::Manager as _;
 
 use super::secure_io::{write_file_secure, write_file_secure_atomic};
-use super::AppPaths;
+use super::{AppPaths, FetchAs};
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(super) struct ProfilesMetadata {
@@ -36,6 +36,16 @@ pub(super) struct ConfigMetadata {
     /// and an omitted `false` would leave a stale `true` behind.
     #[serde(default)]
     pub allow_private_network: bool,
+    /// Optional per-profile kernel family override; build flavor stays global.
+    #[serde(default)]
+    pub kernel: Option<zephyr_kernel::KernelKind>,
+    /// User-Agent variants requested for subscription refreshes.
+    #[serde(default)]
+    pub fetch_as: FetchAs,
+    // Always write null after a single-UA refresh so raw record merging
+    // cannot revive a report from an earlier refresh.
+    #[serde(default)]
+    pub graft: Option<super::subscription::answers::Report>,
 }
 
 /// Machine key file name for persistent storage
@@ -296,6 +306,14 @@ pub(super) fn require_persistent_machine_key() -> Result<(), String> {
     }
 }
 
+/// A session-only key cannot protect a recovery image across an app restart.
+/// Keep the key in the backend. Snapshot encryption authenticates its own
+/// format and random identifier, independently of subscription ciphertext.
+pub(crate) fn kernel_snapshot_key() -> Option<[u8; 32]> {
+    require_persistent_machine_key().ok()?;
+    get_machine_key().try_into().ok()
+}
+
 /// Encrypt a string using AES-256-GCM with the machine key.
 /// Returns base64-encoded ciphertext with version prefix and nonce prepended.
 /// Format: "v2:" + nonce (12 bytes) + ciphertext + auth tag (16 bytes)
@@ -413,6 +431,11 @@ pub fn is_encrypted_content(content: &str) -> bool {
 /// Read a profile file, automatically decrypting if encrypted.
 pub fn read_profile_file(path: &Path) -> Result<String, String> {
     let content = fs::read_to_string(path).map_err(|e| format!("Failed to read config: {e}"))?;
+    decode_profile(content)
+}
+
+/// Decode the bytes from a confined, version-checked file handle.
+pub(crate) fn decode_profile(content: String) -> Result<String, String> {
     if is_encrypted_content(&content) {
         deobfuscate_string(&content)
     } else {
@@ -433,17 +456,21 @@ pub fn read_profile_file(path: &Path) -> Result<String, String> {
 /// inside sequences that already hold it, and `std::sync::Mutex` is not
 /// reentrant — taking it here would deadlock those callers against themselves.
 pub fn write_profile_file(path: &Path, content: &str, encrypt: bool) -> Result<(), String> {
-    // A session-only key is gone at the next start, so a profile encrypted with
-    // it could never be read again. Write plaintext instead, matching the
-    // startup reconciliation, which also leaves profiles plaintext in that case.
-    let data = if encrypt && is_machine_key_persisted() {
-        obfuscate_string(content)?
-    } else {
-        content.to_owned()
-    };
+    let data = encode_profile(content, encrypt)?;
     // Atomic: profiles are read without the transform guard (core start,
     // listings), so an in-place truncate-and-write could be read half-done.
     write_file_secure_atomic(path, &data)
+}
+
+pub(super) fn encode_profile(content: &str, encrypt: bool) -> Result<String, String> {
+    // A session-only key is gone at the next start, so a profile encrypted with
+    // it could never be read again. Write plaintext instead, matching the
+    // startup reconciliation, which also leaves profiles plaintext in that case.
+    if encrypt && is_machine_key_persisted() {
+        obfuscate_string(content)
+    } else {
+        Ok(content.to_owned())
+    }
 }
 
 /// Write one profile with the current `encrypt_configs` setting, under the
@@ -913,7 +940,7 @@ pub(crate) fn lock_metadata() -> std::sync::MutexGuard<'static, ()> {
 ///
 /// Safe to call without [`lock_metadata`] for read-only access (atomic
 /// write ensures no torn reads). Must hold [`lock_metadata`] if the loaded
-/// data will be modified and saved back via [`save_metadata`].
+/// data will be modified and saved back to disk.
 pub(super) fn read_metadata_raw(
     paths: &AppPaths,
 ) -> Result<Option<(serde_json::Value, bool)>, String> {
@@ -953,6 +980,11 @@ fn read_metadata_raw_once(paths: &AppPaths) -> Result<Option<(serde_json::Value,
     let selected = match parse_metadata_raw(&content) {
         Ok(value) => (value, recovered_missing),
         Err(error) if recovered_missing => return Err(primary_read_error.unwrap_or(error)),
+        Err(_) if has_unsupported_family(&content) => {
+            // A newer family may be valid for another build. A stale backup
+            // cannot authorize overwriting it or silently clearing its choice.
+            return Err("Unknown profile kernel family".to_owned());
+        }
         Err(primary) => {
             let backup = fs::read(paths.profiles_dir.join("metadata.json.bak"))
                 .map_err(|error| format!("{primary}; metadata backup unavailable: {error}"))?;
@@ -960,6 +992,28 @@ fn read_metadata_raw_once(paths: &AppPaths) -> Result<Option<(serde_json::Value,
         }
     };
     Ok(Some(selected))
+}
+
+fn has_unsupported_family(bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    let records = value
+        .get("configs")
+        .or_else(|| value.get(0))
+        .and_then(serde_json::Value::as_object);
+    records.is_some_and(|configs| {
+        configs.values().any(|record| {
+            record
+                .get("kernel")
+                .or_else(|| record.get(6))
+                .is_some_and(|kind| {
+                    !kind.is_null()
+                        && serde_json::from_value::<zephyr_kernel::KernelKind>(kind.clone())
+                            .is_err()
+                })
+        })
+    })
 }
 
 fn parse_metadata_raw(bytes: &[u8]) -> Result<serde_json::Value, String> {
@@ -986,7 +1040,18 @@ fn parse_metadata_raw(bytes: &[u8]) -> Result<serde_json::Value, String> {
 /// Select the same recoverable document as raw mutations, then decode secrets
 /// for callers that use subscription URLs and usage data.
 pub(super) fn load_metadata(paths: &AppPaths) -> ProfilesMetadata {
-    let selected = read_metadata_raw(paths).and_then(|document| {
+    load_metadata_strict(paths).unwrap_or_else(|_error| {
+        emit_warn!(
+            Core,
+            CORE_CRASHED,
+            "Metadata unavailable. Using default metadata."
+        );
+        ProfilesMetadata::default()
+    })
+}
+
+pub(super) fn load_metadata_strict(paths: &AppPaths) -> Result<ProfilesMetadata, String> {
+    let mut meta = read_metadata_raw(paths).and_then(|document| {
         let Some((raw, recovered)) = document else {
             return Ok(ProfilesMetadata::default());
         };
@@ -999,14 +1064,12 @@ pub(super) fn load_metadata(paths: &AppPaths) -> ProfilesMetadata {
         }
         serde_json::from_value::<ProfilesMetadata>(raw)
             .map_err(|error| format!("Failed to decode metadata: {error}"))
-    });
-    let mut meta = match selected {
-        Ok(meta) => meta,
-        Err(error) => {
-            emit_warn!(Core, CORE_CRASHED, "{error}. Using default metadata.");
-            return ProfilesMetadata::default();
-        }
-    };
+    })?;
+    decode_listing_fields(&mut meta);
+    Ok(meta)
+}
+
+fn decode_listing_fields(meta: &mut ProfilesMetadata) {
     #[allow(clippy::iter_over_hash_type)]
     for config in meta.configs.values_mut() {
         if let Some(url) = &config.url {
@@ -1020,13 +1083,62 @@ pub(super) fn load_metadata(paths: &AppPaths) -> ProfilesMetadata {
             }
         }
     }
-    meta
+}
+
+/// A partial view never escapes into a writer, scheduler or launch policy.
+/// Keep invalid keys in alias resolution so a stale alias cannot fill in a
+/// damaged profile's URL or make its kernel look inherited.
+#[derive(Default)]
+pub(super) struct ListingMetadata {
+    data: ProfilesMetadata,
+    unavailable: std::collections::BTreeSet<String>,
+}
+
+impl ListingMetadata {
+    pub(super) fn read(paths: &AppPaths) -> Option<Self> {
+        if let Ok(data) = load_metadata_strict(paths) {
+            return Some(Self {
+                data,
+                ..Self::default()
+            });
+        }
+        let bytes = fs::read(paths.profiles_dir.join("metadata.json")).ok()?;
+        let mut raw = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+        let configs = if raw.is_array() {
+            raw.get_mut(0)
+        } else {
+            raw.get_mut("configs")
+        }?;
+        let records = std::mem::take(configs.as_object_mut()?);
+        let mut listing = Self::default();
+        for (name, value) in records {
+            let record = serde_json::from_value(value).unwrap_or_else(|_invalid| {
+                listing.unavailable.insert(name.clone());
+                ConfigMetadata::default()
+            });
+            listing.data.configs.insert(name, record);
+        }
+        decode_listing_fields(&mut listing.data);
+        Some(listing)
+    }
+
+    pub(super) fn lookup(
+        &self,
+        profiles_dir: &Path,
+        name: &str,
+    ) -> Option<Option<&ConfigMetadata>> {
+        let Some(key) = metadata_key_for_config(&self.data, profiles_dir, name) else {
+            return Some(None);
+        };
+        (!self.unavailable.contains(key)).then(|| self.data.configs.get(key))
+    }
 }
 
 /// # Concurrency
 ///
 /// Callers must hold [`lock_metadata`] before calling this function
 /// to prevent Lost Update races.
+#[cfg(test)]
 pub(super) fn save_metadata(paths: &AppPaths, meta: &ProfilesMetadata) -> Result<(), String> {
     let mut obf_meta = ProfilesMetadata::default();
     #[allow(clippy::iter_over_hash_type)]
@@ -1041,6 +1153,9 @@ pub(super) fn save_metadata(paths: &AppPaths, meta: &ProfilesMetadata) -> Result
                 // user_agent is not sensitive — store as-is (no obfuscation)
                 user_agent: v.user_agent.clone(),
                 allow_private_network: v.allow_private_network,
+                fetch_as: v.fetch_as,
+                graft: v.graft,
+                kernel: v.kernel,
             },
         );
     }
@@ -1624,6 +1739,43 @@ mod tests {
         // `false` is written too, so a merge over an older raw record clears it.
         let off = serde_json::to_value(super::ConfigMetadata::default()).unwrap();
         assert_eq!(off["allow_private_network"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn profile_kernel_override_round_trips_and_defaults_to_global() {
+        let old: super::ConfigMetadata =
+            serde_json::from_value(serde_json::json!({ "url": "opaque" })).unwrap();
+        assert_eq!(old.kernel, None);
+        let record = super::ConfigMetadata {
+            kernel: Some(zephyr_kernel::KernelKind::SingBox),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&record).unwrap();
+        assert_eq!(value["kernel"], zephyr_kernel::KernelKind::SingBox.id());
+        let decoded: super::ConfigMetadata = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.kernel, Some(zephyr_kernel::KernelKind::SingBox));
+    }
+
+    #[test]
+    fn fetch_as_defaults_to_auto_and_round_trips_explicit_modes() {
+        let old: super::ConfigMetadata =
+            serde_json::from_value(serde_json::json!({ "url": "opaque" })).unwrap();
+        assert_eq!(old.fetch_as, super::FetchAs::Auto);
+
+        for mode in [super::FetchAs::ClashOnly, super::FetchAs::ClashAndSingBox] {
+            let record = super::ConfigMetadata {
+                fetch_as: mode,
+                ..Default::default()
+            };
+            let value = serde_json::to_value(&record).unwrap();
+            let decoded: super::ConfigMetadata = serde_json::from_value(value).unwrap();
+            assert_eq!(decoded.fetch_as, mode);
+        }
+
+        assert_eq!(
+            serde_json::to_value(super::FetchAs::ClashAndSingBox).unwrap(),
+            serde_json::json!("clashAndSingBox")
+        );
     }
 
     #[test]

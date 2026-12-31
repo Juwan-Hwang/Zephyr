@@ -168,7 +168,7 @@ fn revert_to_self() {
 }
 
 /// While alive, the calling thread acts as the token it was made with.
-pub struct Impersonation(());
+pub struct Impersonation(std::marker::PhantomData<*mut ()>);
 
 impl Impersonation {
     /// Act as `token` (an impersonation or primary token with
@@ -178,7 +178,7 @@ impl Impersonation {
         if unsafe { ImpersonateLoggedOnUser(raw(token)) } == 0 {
             return Err(format!("ImpersonateLoggedOnUser failed: {}", last_error()));
         }
-        Ok(Self(()))
+        Ok(Self(std::marker::PhantomData))
     }
 }
 
@@ -205,67 +205,6 @@ pub fn linked_elevated_token(token: &OwnedHandle) -> Result<Option<OwnedHandle>,
     };
     token_info(raw(token), TokenLinkedToken, &mut linked)?;
     Ok(owned(linked.LinkedToken))
-}
-
-/// A copy of `token` (a primary token) moved into this service's session.
-///
-/// The core gets its log file as an inherited handle, and Windows does not
-/// let a process inherit handles across sessions: started in the user's
-/// session from the service's, it could not be given its output. The core
-/// has no window, so it runs in the service's session, on a non-interactive
-/// desktop, as the same user with the same rights. Changing a token's session
-/// needs `SeTcbPrivilege`, which `LocalSystem` holds.
-pub fn in_service_session(token: &OwnedHandle) -> Result<OwnedHandle, String> {
-    use windows_sys::Win32::Security::{
-        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId,
-        TOKEN_ALL_ACCESS,
-    };
-    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-
-    let _ = enable_privilege("SeTcbPrivilege");
-    let mut session = 0_u32;
-    // SAFETY: no preconditions.
-    let this_process = unsafe { GetCurrentProcessId() };
-    // SAFETY: plain value argument and a valid out-pointer.
-    if unsafe { ProcessIdToSessionId(this_process, &mut session) } == 0 {
-        return Err(format!("ProcessIdToSessionId failed: {}", last_error()));
-    }
-    let mut raw_duplicate: HANDLE = std::ptr::null_mut();
-    // SAFETY: `token` is a valid token; no security attributes; `duplicate`
-    // is a valid out-pointer.
-    let ok = unsafe {
-        DuplicateTokenEx(
-            raw(token),
-            TOKEN_ALL_ACCESS,
-            std::ptr::null(),
-            SecurityImpersonation,
-            TokenPrimary,
-            &mut raw_duplicate,
-        )
-    };
-    if ok == 0 {
-        return Err(format!("DuplicateTokenEx failed: {}", last_error()));
-    }
-    let duplicate = owned(raw_duplicate).ok_or("DuplicateTokenEx returned no token")?;
-    let size = u32::try_from(std::mem::size_of::<u32>()).map_err(|e| e.to_string())?;
-    // SAFETY: `duplicate` was opened with TOKEN_ALL_ACCESS (TOKEN_ADJUST_SESSIONID)
-    // and `session` is the DWORD this class takes.
-    let ok = unsafe {
-        SetTokenInformation(
-            raw(&duplicate),
-            TokenSessionId,
-            std::ptr::from_ref(&session).cast(),
-            size,
-        )
-    };
-    if ok == 0 {
-        return Err(format!(
-            "SetTokenInformation(TokenSessionId) failed: {}",
-            last_error()
-        ));
-    }
-    Ok(duplicate)
 }
 
 /// The caller's roaming application data folder, as the caller sees it

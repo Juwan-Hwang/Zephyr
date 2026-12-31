@@ -27,9 +27,15 @@
  */
 
 import {
-    unlockCheck, unlockCheckGeneration, cancelUnlockChecks, speedTestPort, speedTestReadyGeneration, selectSpeedTestNode,
-    getProxyRecord, SPECIAL_PROXY_NAMES,
+    unlockCheck,
+    unlockCheckGeneration,
+    cancelUnlockChecks,
+    speedTestPort,
+    speedTestReadyGeneration,
+    selectSpeedTestNode,
+    SPECIAL_PROXY_NAMES,
 } from '../../api.js';
+import { getProxyRecord } from '../../kernel-client.js';
 import { withSpeedTestGroup, isSpeedTestRunning, onSpeedTestChange } from '../speed-test.js';
 import { SERVICES, MAX_IN_FLIGHT } from './model.js';
 import { proxyLogger as logger } from '../../utils/logger.js';

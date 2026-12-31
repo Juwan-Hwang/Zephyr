@@ -12,16 +12,70 @@
 
 use serde::{Deserialize, Serialize};
 use std::io::BufRead;
+use std::num::NonZeroU64;
+use zephyr_kernel::KernelKind;
 
 /// Bumped whenever a request or response changes shape or meaning.
-///
-/// Not for an optional field both sides may leave out: a service that does
-/// not know it ignores it (no message here denies unknown fields), and an app
-/// copes with a service that ignored it. [`StartCore::expected_core_sha256`]
-/// is such a field, so adding it kept protocol 1 and spared every user a
-/// second UAC prompt to reinstall the service; the app checks the hash the
-/// service answers with as well, which covers a service that ignored it.
-pub const PROTOCOL_VERSION: u32 = 1;
+// v11 adds host-owned, connection-independent disconnect protection.
+pub const PROTOCOL_VERSION: u32 = 11;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum GuardAction {
+    Arm,
+    Verify,
+    Release,
+    /// Only a currently hosted process and a newly observed virtual adapter.
+    Attach {
+        index: u32,
+    },
+}
+
+/// The private Linux pipe additionally supports read-only child proofs.
+#[cfg(target_os = "linux")]
+pub const LINUX_PROTOCOL_VERSION: u32 = 12;
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "check", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LinuxCheck {
+    Sockets { inodes: Vec<u64> },
+    Launch { image: [u8; 32], home: [u8; 32] },
+    Tunnel { namespace: (u64, u64) },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "proof", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LinuxProof {
+    Unconfirmed {},
+    Confirmed {},
+    Tunnel { name: String, index: u32 },
+}
+
+/// Linux uses a private pkexec pipe, not a caller-selected executable or
+/// interface. Only the helper can resolve the process to a TUN descriptor.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LinuxGuard {
+    Inspect {
+        pid: u32,
+        started_at: u64,
+        query: LinuxCheck,
+    },
+    Arm {},
+    Attach {
+        pid: u32,
+        started_at: u64,
+    },
+    Verify {},
+    Release {},
+}
+
+/// The first revision retires the failed target, the second publishes the
+/// fallback. Use the same reservation even if the target fails before publish.
+pub const ROLLBACK_STEP: u64 = 2;
 
 /// The service's name in the service control manager.
 pub const SERVICE_NAME: &str = "ZephyrService";
@@ -36,14 +90,7 @@ pub const PIPE_NAME: &str = r"\\.\pipe\zephyr-service";
 /// directory under `%APPDATA%`.
 pub const APP_IDENTIFIER: &str = "com.zephyr.desktop";
 
-/// The only core executable the service starts.
-pub const CORE_BINARY: &str = "zephyr-mihomo.exe";
-
-/// Custom service control code that stops every core the service runs.
-/// The accounts that installed the service may send it without elevation
-/// (see `security::service_sddl`), so the
-/// installer stops the core before it replaces files:
-/// `sc control ZephyrService 128`. Codes 128-255 are the user-defined range.
+/// Administrator-only stop for servicing the machine-wide installation.
 pub const CONTROL_STOP_CORES: u32 = 128;
 
 /// Longest line either side accepts.
@@ -51,60 +98,120 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 
 /// What the app asks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     /// First request on every connection.
-    Hello { protocol: u32 },
-    /// Start the core (stopping the caller's running one first).
+    Hello {
+        protocol: u32,
+    },
+    Guard {
+        action: GuardAction,
+    },
+    /// Authorize and stage a snapshot without claiming or stopping a core.
+    PrepareCore(StartCore),
+    /// Revalidate before retirement. Only this explicitly paired standby
+    /// may survive one attempted launch, still on its own original pipe.
+    ConfirmCore {
+        start: StartCore,
+        fallback: Option<NonZeroU64>,
+    },
+    /// Restage only the same confirmed fallback after a long observation.
+    ReprepareRollback {
+        start: StartCore,
+        ticket: NonZeroU64,
+    },
+    /// Consume the exact preparation on this pipe, only in an empty slot.
     StartCore(StartCore),
-    /// Stop the caller's core, if it runs.
-    StopCore,
+    /// A delayed stop cannot match a replacement on this connection.
+    StopCore {
+        instance: NonZeroU64,
+    },
     /// Whether the caller's core runs.
-    Status,
+    Status {},
 }
 
-/// How to start the core. The executable is not part of the request: the
-/// service always runs its own copy of [`CORE_BINARY`] from `core_dir`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The host must derive the alternate document itself, not accept a second file.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Startup {
+    Delivered,
+    ControllerOnly([u8; 32]),
+}
+
+/// Bind a managed start to the prepared build and delivered bytes. Digests
+/// guard against changes after preparation. The host must independently
+/// check the trusted build pins, companions, caller and managed paths.
+/// Privileged launch uses only host-owned flags. Native profiles are excluded.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StartCore {
-    /// The app's core directory; the core's home directory and working
-    /// directory. Must be the caller's `%APPDATA%\com.zephyr.desktop\core`.
-    pub core_dir: String,
-    /// Extra command-line arguments after `-d . -f run_config.yaml`.
-    pub args: Vec<String>,
-    /// File the core's output is appended to, when the app wants it.
-    pub log_path: Option<String>,
-    /// SHA-256 (hex) of the core the app means to run, computed by the app
-    /// from its own core directory just before it asks. The service refuses
-    /// the start ([`ErrorCode::CoreChanged`]) when the file it reads differs,
-    /// before it stops the running core or copies anything: a core replaced
-    /// between the app's check and the service's read never runs elevated.
-    /// Left out by older apps; a service that predates it ignores it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_core_sha256: Option<String>,
+    pub kernel: KernelKind,
+    pub instance: NonZeroU64,
+    pub build: [u8; 32],
+    pub delivery: [u8; 32],
+    pub startup: Startup,
+}
+
+impl std::fmt::Debug for StartCore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartCore")
+            .field("kernel", &self.kernel)
+            .field("instance", &self.instance)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What the service answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
     /// The service's protocol and build version.
-    Hello { protocol: u32, version: String },
-    /// The core runs. `process_handle` is a handle to it, already duplicated
-    /// into the calling process (synchronize, query and terminate rights).
-    /// `core_sha256` is the SHA-256 of the file the service runs; the app
-    /// ends the core when it is not the one it asked for.
+    Hello {
+        protocol: u32,
+        version: String,
+    },
+    Guard {
+        action: GuardAction,
+        armed: bool,
+    },
+    /// Acknowledges the checked snapshot, not a running process.
+    Prepared(StartCore),
+    /// A ticket is an account-local correlation ID, never launch authority.
+    Confirmed {
+        start: StartCore,
+        ticket: NonZeroU64,
+    },
+    /// On Windows `process_handle` is duplicated into the caller (synchronize
+    /// and limited query only). On Darwin it is the process start time in
+    /// microseconds. Only the service retains the actual child handle there.
     Started {
+        kernel: KernelKind,
+        instance: NonZeroU64,
         pid: u32,
         process_handle: u64,
-        core_sha256: String,
     },
     /// The caller's core is stopped; `was_running` says whether one ran.
-    Stopped { was_running: bool },
+    Stopped {
+        instance: NonZeroU64,
+        was_running: bool,
+    },
     /// Whether the caller's core runs.
-    Status { running: bool, pid: Option<u32> },
+    Status {
+        running: Option<Running>,
+    },
     /// The request failed.
-    Error { code: ErrorCode, message: String },
+    Error {
+        code: ErrorCode,
+    },
+}
+
+/// A status reply identifies one connection-owned launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Running {
+    pub kernel: KernelKind,
+    pub instance: NonZeroU64,
+    pub pid: u32,
 }
 
 /// Why a request failed.
@@ -119,13 +226,12 @@ pub enum ErrorCode {
     NotAdmin,
     /// The request failed validation.
     InvalidRequest,
-    /// `zephyr-mihomo.exe` is missing from the core directory or is not an
-    /// executable.
+    /// The requested configuration exceeds the privileged launch policy.
+    PolicyDenied,
+    /// The requested managed build is unavailable.
     CoreMissing,
-    /// The core in the core directory is not the one the app hashed
-    /// ([`StartCore::expected_core_sha256`]): it changed in between. Nothing
-    /// was started or stopped.
-    CoreChanged,
+    /// Another start won admission or the account still owns a process.
+    Occupied,
     /// Starting the core failed.
     LaunchFailed,
     /// Anything else on the service's side.
@@ -141,8 +247,9 @@ impl ErrorCode {
             Self::NotAuthorized => "not_authorized",
             Self::NotAdmin => "not_admin",
             Self::InvalidRequest => "invalid_request",
+            Self::PolicyDenied => "policy_denied",
             Self::CoreMissing => "core_missing",
-            Self::CoreChanged => "core_changed",
+            Self::Occupied => "occupied",
             Self::LaunchFailed => "launch_failed",
             Self::Internal => "internal",
         }
@@ -177,7 +284,7 @@ pub enum FrameError {
     /// The line is longer than [`MAX_FRAME_BYTES`].
     TooLong,
     /// The line is not a valid message.
-    Malformed(String),
+    Malformed,
 }
 
 impl std::fmt::Display for FrameError {
@@ -185,7 +292,7 @@ impl std::fmt::Display for FrameError {
         match self {
             Self::Io(e) => write!(f, "pipe read failed: {e}"),
             Self::TooLong => write!(f, "message longer than {MAX_FRAME_BYTES} bytes"),
-            Self::Malformed(e) => write!(f, "malformed message: {e}"),
+            Self::Malformed => f.write_str("malformed message"),
         }
     }
 }
@@ -241,7 +348,7 @@ pub fn read_frame<R: BufRead>(reader: &mut R) -> Result<Option<Vec<u8>>, FrameEr
 /// # Errors
 /// [`FrameError::Malformed`] when the line is not a request.
 pub fn decode_request(line: &[u8]) -> Result<Request, FrameError> {
-    serde_json::from_slice(line).map_err(|e| FrameError::Malformed(e.to_string()))
+    serde_json::from_slice(line).map_err(|_error| FrameError::Malformed)
 }
 
 /// Decode a response line.
@@ -249,15 +356,17 @@ pub fn decode_request(line: &[u8]) -> Result<Request, FrameError> {
 /// # Errors
 /// [`FrameError::Malformed`] when the line is not a response.
 pub fn decode_response(line: &[u8]) -> Result<Response, FrameError> {
-    serde_json::from_slice(line).map_err(|e| FrameError::Malformed(e.to_string()))
+    serde_json::from_slice(line).map_err(|_error| FrameError::Malformed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         compatibility, decode_request, decode_response, encode, read_frame, Compatibility,
-        ErrorCode, FrameError, Request, Response, StartCore, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+        ErrorCode, FrameError, Request, Response, StartCore, Startup, MAX_FRAME_BYTES,
+        PROTOCOL_VERSION,
     };
+    use super::{KernelKind, NonZeroU64};
     use std::io::{BufReader, Cursor};
 
     fn round_trip_request(request: &Request) -> Request {
@@ -266,48 +375,113 @@ mod tests {
         assert_eq!(line.iter().position(|&b| b == b'\n'), Some(line.len() - 1));
         let mut reader = Cursor::new(line);
         let frame = read_frame(&mut reader).ok().flatten().unwrap_or_default();
-        decode_request(&frame).unwrap_or(Request::Status)
+        decode_request(&frame).unwrap_or(Request::Status {})
     }
 
     #[test]
     fn requests_round_trip() {
-        let start = Request::StartCore(StartCore {
-            core_dir: r"C:\Users\me\AppData\Roaming\com.zephyr.desktop\core".to_owned(),
-            args: vec!["-m".to_owned(), "line\nbreak".to_owned()],
-            log_path: Some(r"C:\Users\me\x.log".to_owned()),
-            expected_core_sha256: Some("ab".repeat(32)),
-        });
+        let start = StartCore {
+            kernel: KernelKind::SingBox,
+            instance: NonZeroU64::MIN,
+            build: [43; 32],
+            delivery: [97; 32],
+            startup: Startup::Delivered,
+        };
+        assert!(!format!("{start:?}").contains("97"));
         for request in [
             Request::Hello {
                 protocol: PROTOCOL_VERSION,
             },
-            start,
-            Request::StopCore,
+            Request::PrepareCore(start.clone()),
+            Request::ConfirmCore {
+                start: start.clone(),
+                fallback: None,
+            },
+            Request::ConfirmCore {
+                start: start.clone(),
+                fallback: Some(NonZeroU64::MAX),
+            },
+            Request::ReprepareRollback {
+                start: start.clone(),
+                ticket: NonZeroU64::MAX,
+            },
+            Request::StartCore(start),
+            Request::StopCore {
+                instance: NonZeroU64::MIN,
+            },
         ] {
             assert_eq!(round_trip_request(&request), request);
         }
     }
 
     #[test]
+    fn no_caller_paths_flags_or_missing_build_evidence() -> serde_json::Result<()> {
+        let request = Request::StartCore(StartCore {
+            kernel: KernelKind::Mihomo,
+            instance: NonZeroU64::MIN,
+            build: [8; 32],
+            delivery: [9; 32],
+            startup: Startup::ControllerOnly([5; 32]),
+        });
+        let mut object = serde_json::to_value(request)?;
+        for field in ["args", "exe", "log_path", "core_dir", "native"] {
+            if let Some(map) = object.as_object_mut() {
+                map.insert(field.to_owned(), serde_json::json!("secret"));
+            }
+            let result = decode_request(&encode(&object)?);
+            assert!(matches!(result, Err(FrameError::Malformed)));
+            assert!(!format!("{result:?}").contains("secret"));
+            if let Some(map) = object.as_object_mut() {
+                map.remove(field);
+            }
+        }
+        for field in ["kernel", "build", "delivery", "instance", "startup"] {
+            let mut missing = object.clone();
+            if let Some(map) = missing.as_object_mut() {
+                map.remove(field);
+            }
+            assert!(decode_request(&encode(&missing)?).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn responses_round_trip() {
         for response in [
             Response::Hello {
-                protocol: 7,
+                protocol: PROTOCOL_VERSION,
                 version: "0.1.0".to_owned(),
             },
+            Response::Prepared(StartCore {
+                kernel: KernelKind::SingBox,
+                instance: NonZeroU64::MIN,
+                build: [1; 32],
+                delivery: [2; 32],
+                startup: Startup::Delivered,
+            }),
+            Response::Confirmed {
+                start: StartCore {
+                    kernel: KernelKind::Mihomo,
+                    instance: NonZeroU64::MIN,
+                    build: [3; 32],
+                    delivery: [4; 32],
+                    startup: Startup::ControllerOnly([6; 32]),
+                },
+                ticket: NonZeroU64::MAX,
+            },
             Response::Started {
+                kernel: KernelKind::Mihomo,
+                instance: NonZeroU64::MIN,
                 pid: 42,
                 process_handle: 0x1234,
-                core_sha256: "ab".to_owned(),
             },
-            Response::Stopped { was_running: true },
-            Response::Status {
-                running: false,
-                pid: None,
+            Response::Stopped {
+                instance: NonZeroU64::MIN,
+                was_running: true,
             },
+            Response::Status { running: None },
             Response::Error {
                 code: ErrorCode::NotAdmin,
-                message: "no".to_owned(),
             },
         ] {
             let line = encode(&response).unwrap_or_default();
@@ -317,73 +491,40 @@ mod tests {
     }
 
     #[test]
+    fn extra_status_and_error_fields_are_rejected() {
+        assert!(decode_request(br#"{"type":"status","pid":42}"#).is_err());
+        assert!(
+            decode_response(br#"{"type":"error","code":"internal","message":"secret"}"#).is_err()
+        );
+    }
+
+    #[test]
     fn the_wire_format_is_stable() {
-        let line = encode(&Request::Hello { protocol: 1 }).unwrap_or_default();
-        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":1}\n");
+        let line = encode(&Request::Hello {
+            protocol: PROTOCOL_VERSION,
+        })
+        .unwrap_or_default();
+        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":11}\n");
+        assert_eq!(compatibility(10), Compatibility::NeedsReinstall);
+        assert!(decode_request(br#"{"type":"guard","action":"arm","rules":"pass"}"#).is_err());
+        for action in [
+            super::GuardAction::Arm,
+            super::GuardAction::Verify,
+            super::GuardAction::Release,
+            super::GuardAction::Attach { index: 3 },
+        ] {
+            let request = Request::Guard { action };
+            assert_eq!(round_trip_request(&request), request);
+        }
         let line = encode(&Response::Error {
             code: ErrorCode::ProtocolMismatch,
-            message: String::new(),
         })
         .unwrap_or_default();
         assert_eq!(
             line,
-            b"{\"type\":\"error\",\"code\":\"protocol_mismatch\",\"message\":\"\"}\n"
+            b"{\"type\":\"error\",\"code\":\"protocol_mismatch\"}\n"
         );
         assert_eq!(ErrorCode::CoreMissing.as_str(), "core_missing");
-        assert_eq!(ErrorCode::CoreChanged.as_str(), "core_changed");
-        let line = encode(&Response::Error {
-            code: ErrorCode::CoreChanged,
-            message: String::new(),
-        })
-        .unwrap_or_default();
-        assert!(line.starts_with(b"{\"type\":\"error\",\"code\":\"core_changed\""));
-    }
-
-    /// `StartCore` as protocol 1 services shipped before the expected hash.
-    #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
-    struct StartCoreBeforeHash {
-        core_dir: String,
-        args: Vec<String>,
-        log_path: Option<String>,
-    }
-
-    #[test]
-    fn the_expected_hash_keeps_the_protocol_compatible_both_ways() {
-        // An app without it: the field is left out on the wire, and a start
-        // without it still decodes (as no expectation).
-        let without = StartCore {
-            core_dir: "C:\\c".to_owned(),
-            args: Vec::new(),
-            log_path: None,
-            expected_core_sha256: None,
-        };
-        let line = encode(&Request::StartCore(without.clone())).unwrap_or_default();
-        assert!(!String::from_utf8_lossy(&line).contains("expected_core_sha256"));
-        let old_line = br#"{"type":"start_core","core_dir":"C:\\c","args":[],"log_path":null}"#;
-        assert_eq!(
-            decode_request(old_line).ok(),
-            Some(Request::StartCore(without))
-        );
-        // A service that predates it reads a start that carries it.
-        let with = encode(&Request::StartCore(StartCore {
-            core_dir: "C:\\c".to_owned(),
-            args: vec!["-m".to_owned()],
-            log_path: None,
-            expected_core_sha256: Some("0".repeat(64)),
-        }))
-        .unwrap_or_default();
-        let value: serde_json::Value =
-            serde_json::from_slice(with.strip_suffix(b"\n").unwrap_or_default())
-                .unwrap_or_default();
-        let old: Option<StartCoreBeforeHash> = serde_json::from_value(value).ok();
-        assert_eq!(
-            old,
-            Some(StartCoreBeforeHash {
-                core_dir: "C:\\c".to_owned(),
-                args: vec!["-m".to_owned()],
-                log_path: None,
-            })
-        );
     }
 
     #[test]
@@ -421,10 +562,7 @@ mod tests {
             b"{\"type\":\"run_anything\",\"exe\":\"cmd.exe\"}",
             b"{\"type\":\"start_core\",\"core_dir\":\"x\"}",
         ] {
-            assert!(matches!(
-                decode_request(line),
-                Err(FrameError::Malformed(_))
-            ));
+            assert!(matches!(decode_request(line), Err(FrameError::Malformed)));
         }
     }
 

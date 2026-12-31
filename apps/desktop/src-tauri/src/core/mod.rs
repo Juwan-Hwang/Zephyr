@@ -1,8 +1,11 @@
+use crate::kernel::state::{AcceptedText, AppliedConfig, RunRef};
+use crate::kernel::supervisor::ManagedChild;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::Mutex;
+use zephyr_kernel::control::{Fact, RuntimeFacts};
+use zephyr_kernel::{KernelKind, RenderReport};
 
 // Global TUN mode flag
 pub static TUN_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -71,6 +74,8 @@ pub static LOG_MAX_FILE_MB: AtomicU32 = AtomicU32::new(50);
 #[cfg(target_os = "windows")]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+pub use zephyr_kernel::subscription::FetchAs;
+
 pub const MAX_RESPONSE_SIZE: usize = 10 * 1024 * 1024; // 10MB
 
 #[derive(Serialize)]
@@ -90,154 +95,37 @@ pub struct ConfigInfo {
     /// Per-subscription "allow local network addresses" switch (#284), shown in
     /// the edit panel.
     pub allow_private_network: bool,
+    /// Explicit kernel family override for this profile, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<zephyr_kernel::KernelKind>,
+    pub(crate) effective_kernel: Option<zephyr_kernel::KernelSelection>,
+    pub(crate) kernel_source: config_manager::KernelSource,
+    pub(crate) kernel_evidence: Option<crate::kernel::prepared::catalog::Report>,
+    pub fetch_as: FetchAs,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) graft: Option<subscription::answers::Report>,
+    pub metadata_unavailable: bool,
 }
 
-/// The protocol a managed proxy listener speaks.
-///
-/// An enum rather than a string so the HTTP-only decisions (the system proxy
-/// action) cannot be broken by a typo or a drifting literal: a `!= "http"`
-/// comparison against a misspelled value would silently accept SOCKS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProxyScheme {
-    /// `mixed-port` / `port`: an HTTP (or mixed) listener.
-    Http,
-    /// `socks-port`: a SOCKS listener, which cannot serve HTTP proxy requests.
-    Socks5h,
-}
+pub use zephyr_kernel::control::{ProxyEndpoint, ProxyScheme};
 
-impl ProxyScheme {
-    /// URL scheme for this protocol, as it appears in proxy URLs.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Http => "http",
-            Self::Socks5h => "socks5h",
-        }
-    }
-
-    /// Whether this protocol can serve HTTP proxy requests, which is what the
-    /// system proxy settings require.
-    #[must_use]
-    pub const fn serves_http(self) -> bool {
-        matches!(self, Self::Http)
-    }
-}
-
-/// The managed proxy endpoint: the port the core listens on plus the scheme that
-/// listener actually speaks.
-///
-/// The scheme is not cosmetic. `mixed-port`/`port` speak HTTP, but a
-/// configuration that exposes only `socks-port` speaks SOCKS, and advertising
-/// such an endpoint as `http://` produces a proxy setting that cannot connect —
-/// the copy-env variables and the system proxy would both point HTTP traffic at
-/// a SOCKS listener.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProxyEndpoint {
-    /// The configured listener port.
-    pub port: u16,
-    /// The protocol the matched listener speaks.
-    pub scheme: ProxyScheme,
-}
-
-impl ProxyEndpoint {
-    /// A `mixed-port` / `port` listener, which speaks HTTP.
-    #[must_use]
-    pub const fn http(port: u16) -> Self {
-        Self {
-            port,
-            scheme: ProxyScheme::Http,
-        }
-    }
-
-    /// A `socks-port` listener.
-    #[must_use]
-    pub const fn socks5h(port: u16) -> Self {
-        Self {
-            port,
-            scheme: ProxyScheme::Socks5h,
-        }
-    }
-
-    /// The endpoint as `host:port`, the form system proxy settings take.
-    #[must_use]
-    pub fn host_port(self) -> String {
-        format!("127.0.0.1:{}", self.port)
-    }
-
-    /// The endpoint as a proxy URL (`http://127.0.0.1:7890`,
-    /// `socks5h://127.0.0.1:7891`), the form HTTP clients and proxy environment
-    /// variables take.
-    #[must_use]
-    pub fn proxy_url(self) -> String {
-        format!("{}://{}", self.scheme.as_str(), self.host_port())
-    }
-}
-
-/// The running core process: a child of this app, or (Windows) a core the
-/// TUN service runs for it with administrator rights.
-pub enum CoreChild {
-    Local(Child),
-    #[cfg(target_os = "windows")]
-    Service(crate::service_mode::ServiceCore),
-}
-
-impl From<Child> for CoreChild {
-    fn from(child: Child) -> Self {
-        Self::Local(child)
-    }
-}
-
-impl CoreChild {
-    /// The core's process ID.
-    #[must_use]
-    pub fn id(&self) -> u32 {
-        match self {
-            Self::Local(child) => child.id(),
-            #[cfg(target_os = "windows")]
-            Self::Service(core) => core.id(),
-        }
-    }
-
-    /// Whether the core exited, without waiting (as `Child::try_wait`).
-    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        match self {
-            Self::Local(child) => child.try_wait(),
-            #[cfg(target_os = "windows")]
-            Self::Service(core) => core.try_wait(),
-        }
-    }
-
-    /// End the core (as `Child::kill`).
-    pub fn kill(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Local(child) => child.kill(),
-            #[cfg(target_os = "windows")]
-            Self::Service(core) => core.kill(),
-        }
-    }
-
-    /// Wait for the core to exit (as `Child::wait`).
-    pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        match self {
-            Self::Local(child) => child.wait(),
-            #[cfg(target_os = "windows")]
-            Self::Service(core) => core.wait(),
-        }
-    }
-}
+pub mod session;
 
 pub struct CoreData {
-    process: Option<CoreChild>,
+    extension: Option<session::ExtensionSession>,
+    process: Option<ManagedChild>,
+    #[cfg(any(test, target_os = "macos"))]
+    privileged: Option<crate::kernel::supervisor::OwnedPid>,
     last_secret: String,
     last_config_path: Option<String>,
     last_custom_args: Option<Vec<String>>,
     last_port: Option<u16>,
-    last_proxy_endpoint: Option<ProxyEndpoint>,
+    runtime_facts: RuntimeFacts,
     speed_test_listener: Option<crate::speed_test::Listener>,
     speed_test_group_owned: Option<bool>,
-    confirmed_runtime_config: Option<String>,
+    kernel: KernelKind,
+    applied: Option<AppliedConfig>,
     runtime_reload_unconfirmed: bool,
-    dns_overlay_applied: bool,
     last_log_path: Option<String>,
     /// Monotonic time when mihomo process was spawned (None if not started).
     started_at: Option<std::time::Instant>,
@@ -254,17 +142,20 @@ impl CoreData {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            extension: None,
             process: None,
+            #[cfg(any(test, target_os = "macos"))]
+            privileged: None,
             last_secret: String::new(),
             last_config_path: None,
             last_custom_args: None,
             last_port: None,
-            last_proxy_endpoint: None,
+            runtime_facts: RuntimeFacts::UNKNOWN,
             speed_test_listener: None,
             speed_test_group_owned: None,
-            confirmed_runtime_config: None,
+            kernel: KernelKind::Mihomo,
+            applied: None,
             runtime_reload_unconfirmed: false,
-            dns_overlay_applied: false,
             last_log_path: None,
             started_at: None,
             instance_revision: 0,
@@ -272,14 +163,32 @@ impl CoreData {
     }
 
     #[must_use]
-    pub const fn process(&self) -> Option<&CoreChild> {
+    pub const fn process(&self) -> Option<&ManagedChild> {
         self.process.as_ref()
     }
-    pub const fn process_mut(&mut self) -> Option<&mut CoreChild> {
-        self.process.as_mut()
+    /// Only the privileged launch or verified adoption can bind an owner.
+    /// A live receipt read later cannot establish a new owner's authority.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) const fn privileged_owner(&self) -> Option<crate::kernel::supervisor::OwnedPid> {
+        self.privileged
     }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) const fn bind_privileged(&mut self, owner: crate::kernel::supervisor::OwnedPid) {
+        if self.privileged.is_none()
+            && self.extension.is_none()
+            && self.process.is_none()
+            && self.started_at.is_some()
+        {
+            self.privileged = Some(owner);
+        }
+    }
+
     #[must_use]
-    pub const fn take_process(&mut self) -> Option<CoreChild> {
+    pub const fn take_process(&mut self) -> Option<ManagedChild> {
+        if self.extension.is_some() {
+            return None;
+        }
         self.process.take()
     }
     #[must_use]
@@ -298,9 +207,21 @@ impl CoreData {
     pub const fn last_port(&self) -> Option<u16> {
         self.last_port
     }
+    pub(crate) fn runtime_facts(&self) -> RuntimeFacts {
+        let mut facts = self.runtime_facts;
+        if let Some(patch) = self.applied().and_then(|config| config.tun_patch) {
+            facts.tun_enabled = patch.enabled.map_or(Fact::Unknown, Fact::Kernel);
+        }
+        facts
+    }
     #[must_use]
     pub const fn last_proxy_endpoint(&self) -> Option<ProxyEndpoint> {
-        self.last_proxy_endpoint
+        match self.runtime_facts.endpoint {
+            Fact::Kernel(value) | Fact::Observed(value) => value,
+            // Preserve the existing fallback only for the bundled kernel.
+            Fact::Expected(value) if matches!(self.kernel, KernelKind::Mihomo) => value,
+            Fact::Expected(_) | Fact::Unknown => None,
+        }
     }
     #[must_use]
     pub const fn speed_test_listener(&self) -> Option<&crate::speed_test::Listener> {
@@ -311,6 +232,9 @@ impl CoreData {
         self.speed_test_group_owned
     }
     pub fn set_speed_test_group_owned(&mut self, owned: Option<bool>) {
+        if self.extension.is_some() {
+            return;
+        }
         // None also represents conflicting ownership after an uncertain
         // reload. It must retire an old claim, not preserve stale ownership.
         self.speed_test_group_owned = if self.runtime_reload_unconfirmed {
@@ -321,64 +245,164 @@ impl CoreData {
         };
     }
     #[must_use]
+    pub const fn kernel(&self) -> KernelKind {
+        self.kernel
+    }
+    #[must_use]
+    pub const fn applied(&self) -> Option<&AppliedConfig> {
+        self.applied.as_ref()
+    }
+    #[must_use]
+    pub const fn run_ref(&self) -> Option<RunRef> {
+        if let Some(session) = &self.extension {
+            return Some(session.owner.run);
+        }
+        match &self.applied {
+            Some(config) => Some(config.run),
+            None => None,
+        }
+    }
+    /// Take only a reference under the state lock. Compare the full input
+    /// outside it and check the same accepted generation before publication.
+    pub(crate) fn profile_input(&self) -> Option<std::sync::Arc<AcceptedText>> {
+        let applied = self.applied()?;
+        let profile = applied.text.profile.as_ref()?;
+        (!self.runtime_reload_unconfirmed()
+            && self.run_ref() == Some(applied.run)
+            && self.last_config_path() == Some(profile.name.as_str()))
+        .then(|| std::sync::Arc::clone(&applied.text))
+    }
+    #[must_use]
     pub fn confirmed_runtime_config(&self) -> Option<&str> {
-        self.confirmed_runtime_config.as_deref()
+        self.applied.as_ref().map(|config| config.text.base())
+    }
+    /// Some paths already number their candidates under the config lock.
+    /// A late confirmation may not replace a newer approved delivery.
+    pub(crate) const fn accepts_revision(&self, revision: Option<u64>) -> bool {
+        if self.extension.is_some() {
+            return false;
+        }
+        match (self.run_ref(), revision) {
+            (Some(run), Some(incoming)) => incoming > run.apply,
+            _ => true,
+        }
     }
     pub fn set_confirmed_runtime_config(&mut self, config: Option<String>) {
-        self.confirmed_runtime_config = if self.runtime_reload_unconfirmed {
+        let dns = config.as_deref().and_then(|text| {
+            let value = serde_yaml::from_str(text).ok()?;
+            Some(crate::kernel::state::EffectiveDns::read(&value, false))
+        });
+        self.record_applied(
+            config.map(AcceptedText::new),
+            None,
+            RenderReport::default(),
+            dns.unwrap_or_default(),
+        );
+    }
+    pub(crate) fn record_applied(
+        &mut self,
+        config: Option<AcceptedText>,
+        revision: Option<u64>,
+        report: RenderReport,
+        dns: crate::kernel::state::EffectiveDns,
+    ) {
+        if self.extension.is_some() {
+            return;
+        }
+        self.applied = if self.runtime_reload_unconfirmed {
             None
         } else {
-            config
+            config.map(|text| AppliedConfig {
+                run: RunRef::new(
+                    self.instance_revision,
+                    revision.unwrap_or_else(crate::config_manager::next_reload_revision),
+                ),
+                text: std::sync::Arc::new(text),
+                tun_patch: None,
+                dns,
+                report,
+            })
         };
-        self.dns_overlay_applied = false;
+        if let (Some(child), Some(run)) = (self.process(), self.run_ref()) {
+            child.update_run(run);
+        }
     }
     #[must_use]
     pub const fn runtime_reload_unconfirmed(&self) -> bool {
         self.runtime_reload_unconfirmed
     }
     pub fn mark_runtime_reload_unconfirmed(&mut self) {
+        if self.extension.is_some() {
+            return;
+        }
         // A timed-out request can land after a later same-process reload.
         // Only replacing the process proves that request can no longer apply.
         self.runtime_reload_unconfirmed = true;
-        self.confirmed_runtime_config = None;
+        self.applied = None;
         self.speed_test_listener = None;
     }
     #[must_use]
     pub const fn dns_overlay_applied(&self) -> bool {
-        self.dns_overlay_applied
-    }
-    pub const fn set_dns_overlay_applied(&mut self, applied: bool) {
-        self.dns_overlay_applied = applied;
+        matches!(&self.applied, Some(config) if config.dns.overlay)
     }
     #[must_use]
     pub fn last_log_path(&self) -> Option<&str> {
         self.last_log_path.as_deref()
     }
 
-    pub fn set_process(&mut self, p: Option<CoreChild>) {
-        self.process = p;
+    pub fn set_process(&mut self, p: Option<ManagedChild>) {
+        if self.extension.is_none() {
+            #[cfg(any(test, target_os = "macos"))]
+            if p.is_some() {
+                self.privileged = None;
+            }
+            self.process = p;
+        }
     }
     pub fn set_last_secret(&mut self, s: String) {
+        if self.extension.is_some() {
+            return;
+        }
         self.last_secret = s;
     }
     pub fn set_last_config_path(&mut self, p: Option<String>) {
+        if self.extension.is_some() {
+            return;
+        }
         self.last_config_path = p;
     }
     pub fn set_last_custom_args(&mut self, a: Option<Vec<String>>) {
+        if self.extension.is_some() {
+            return;
+        }
         self.last_custom_args = a;
     }
     pub fn set_last_port(&mut self, p: Option<u16>) {
+        if self.extension.is_some() {
+            return;
+        }
         self.last_port = p;
         // Every newly published/stopped core needs its own listener confirmation.
         self.speed_test_listener = None;
         self.speed_test_group_owned = None;
-        self.confirmed_runtime_config = None;
-        self.dns_overlay_applied = false;
+        self.applied = None;
     }
     pub const fn set_last_proxy_endpoint(&mut self, p: Option<ProxyEndpoint>) {
-        self.last_proxy_endpoint = p;
+        if self.extension.is_some() {
+            return;
+        }
+        self.runtime_facts = RuntimeFacts::expected(p);
+    }
+    pub(crate) const fn set_runtime_facts(&mut self, facts: RuntimeFacts) {
+        if self.extension.is_some() {
+            return;
+        }
+        self.runtime_facts = facts;
     }
     pub fn set_speed_test_listener(&mut self, listener: Option<crate::speed_test::Listener>) {
+        if self.extension.is_some() {
+            return;
+        }
         self.speed_test_listener = if self.runtime_reload_unconfirmed {
             None
         } else {
@@ -386,6 +410,9 @@ impl CoreData {
         };
     }
     pub fn set_last_log_path(&mut self, p: Option<String>) {
+        if self.extension.is_some() {
+            return;
+        }
         self.last_log_path = p;
     }
     #[must_use]
@@ -393,7 +420,15 @@ impl CoreData {
         self.started_at
     }
     pub fn set_started_at(&mut self, t: Option<std::time::Instant>) {
+        if self.extension.is_some() {
+            return;
+        }
         if self.started_at != t {
+            #[cfg(any(test, target_os = "macos"))]
+            {
+                self.privileged = None;
+            }
+            self.applied = None;
             self.instance_revision = self.instance_revision.wrapping_add(1);
             self.runtime_reload_unconfirmed = false;
         }
@@ -404,7 +439,7 @@ impl CoreData {
         self.instance_revision
     }
 }
-pub struct MihomoState(pub Mutex<CoreData>);
+pub struct CoreState(pub Mutex<CoreData>);
 
 #[derive(Clone)]
 pub struct AppPaths {
@@ -413,14 +448,13 @@ pub struct AppPaths {
     pub profiles_dir: PathBuf,
 }
 
-#[derive(serde::Serialize)]
+/// Startup, update and elevated restart return only a generation receipt.
+/// Controller and profile data stay on the authorized session channel.
+#[derive(Default, serde::Serialize)]
 pub struct CoreStartResult {
-    pub secret: String,
-    pub port: u16,
-    /// The name of the config that was actually loaded.
-    /// May differ from the requested config if a fallback occurred.
-    /// `None` means a minimal/generated config was used.
-    pub active_config: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
+    pub run: Option<RunRef>,
     /// `true` when `start_core` reused an already-running core instance on the
     /// same config (e.g. lightweight-mode reopen or `WebView2` crash recovery)
     /// instead of spawning a new core process.
@@ -430,6 +464,24 @@ pub struct CoreStartResult {
     /// instance, allowing the recreated frontend to skip the redundant startup
     /// rebuild.
     pub prism_already_applied: bool,
+}
+
+impl CoreStartResult {
+    /// Sample while the start lock still excludes the next process.
+    pub(crate) fn published(state: &CoreState) -> Self {
+        let run = state.0.lock().ok().and_then(|core| {
+            core.run_ref().filter(|run| {
+                core.started_at().is_some()
+                    && core.instance_revision() == run.instance
+                    && core.extension_session().is_none()
+                    && !core.runtime_reload_unconfirmed()
+            })
+        });
+        Self {
+            run,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -448,8 +500,14 @@ pub mod core_log;
 pub mod core_process;
 pub mod crypto;
 pub mod fetch_util;
+pub(crate) mod kernel_preference;
+mod log_export;
 pub mod log_writer;
 pub mod network_optim;
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+pub(crate) mod resume;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod root_candidate;
 pub mod secure_io;
 #[cfg(test)]
 mod start_lock_test;
@@ -463,13 +521,13 @@ pub mod tun_manager;
 pub use config_manager::{
     delete_config, export_logs, list_configs, open_config_folder, open_log_folder,
     profile_file_is_absent, read_config_file, rename_config, update_config_url,
-    update_subscription_interval, update_subscription_private_network, update_subscription_ua,
-    write_config_file,
+    update_subscription_fetch_as, update_subscription_interval,
+    update_subscription_private_network, update_subscription_ua, write_config_file,
 };
 pub use core_log::read_core_log;
 pub use core_process::{
     core_binary_name, ensure_app_storage, ensure_executable, get_core_exe_path, get_core_uptime,
-    get_core_version, kill_mihomo, resolve_app_paths, start_core, stop_core, stop_core_inner,
+    get_core_version, resolve_app_paths, start_core, stop_core, stop_core_inner,
     DEFAULT_MIXED_PORT,
 };
 pub use crypto::{
@@ -479,9 +537,51 @@ pub use crypto::{
 };
 pub use secure_io::write_file_secure;
 pub use subscription::{download_sub, download_sub_batch, fetch_text};
+pub(crate) use tun_manager::grant_linux_tun_permission;
 pub use tun_manager::{
-    disable_tun_cmd, grant_linux_tun_permission, init_tun_mode_from_config, is_tun_mode,
-    is_tun_toggling, kill_all_mihomo_as_root_cmd, kill_managed_root_mihomo_as_root,
-    last_root_core_exe, record_root_core_exe, record_tun_enabled, release_tun_toggle,
-    restart_core_as_root_cmd, set_tun_enabled, set_tun_mode, try_acquire_tun_toggle,
+    disable_tun_cmd, init_tun_mode_from_config, is_tun_mode, is_tun_toggling,
+    kill_all_mihomo_as_root_cmd, kill_managed_root_mihomo_as_root, last_root_core_exe,
+    record_root_core_exe, release_tun_toggle, set_tun_enabled, set_tun_mode,
+    try_acquire_tun_toggle,
 };
+
+#[cfg(test)]
+mod runtime_fact_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_start_receipt_exposes_only_the_confirmed_generation() {
+        let mut core = CoreData::new();
+        core.set_started_at(Some(std::time::Instant::now()));
+        core.set_last_secret("private".to_owned());
+        core.set_last_port(Some(1234));
+        core.set_last_config_path(Some("private.yaml".to_owned()));
+        core.set_confirmed_runtime_config(Some("rules: []".to_owned()));
+        let run = core.run_ref().unwrap();
+        let slot = CoreState(Mutex::new(core));
+        let receipt = CoreStartResult::published(&slot);
+        slot.0.lock().unwrap().mark_runtime_reload_unconfirmed();
+        assert!(CoreStartResult::published(&slot).run.is_none());
+        assert_eq!(
+            serde_json::to_value(receipt).unwrap(),
+            serde_json::json!({"run": run, "already_running": false, "prism_already_applied": false})
+        );
+    }
+
+    #[test]
+    fn extension_endpoints_require_confirmation_before_system_proxy_use() {
+        let mut core = CoreData::new();
+        let endpoint = Some(ProxyEndpoint::socks5h(1080));
+        core.set_last_proxy_endpoint(endpoint);
+        assert_eq!(core.last_proxy_endpoint(), endpoint);
+        core.kernel = KernelKind::SingBox;
+        assert_eq!(core.last_proxy_endpoint(), None);
+        core.set_runtime_facts(RuntimeFacts {
+            endpoint: Fact::Observed(endpoint),
+            ..RuntimeFacts::UNKNOWN
+        });
+        assert_eq!(core.last_proxy_endpoint(), endpoint);
+        core.set_last_proxy_endpoint(Some(ProxyEndpoint::http(1080)));
+        assert_eq!(core.last_proxy_endpoint(), None);
+    }
+}

@@ -16,7 +16,8 @@
  * @module ui/conn-rule
  */
 
-import { invoke, coreReplacements, getConnections } from '../api.js';
+import { invoke, coreReplacements } from '../api.js';
+import { getConnections } from '../kernel-client.js';
 import { COMMANDS } from '@zephyr/shared';
 import { t, translations, currentLang } from '../i18n.js';
 import { escapeHtml } from '../utils/sanitize.js';

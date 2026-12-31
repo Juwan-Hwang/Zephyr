@@ -14,9 +14,12 @@ use tauri::{
     AppHandle, Manager as _,
 };
 
-use crate::core_manager::core::ProxyEndpoint;
-use crate::core_manager::MihomoState;
+use crate::core_manager::core::{CoreData, ProxyEndpoint};
+use crate::core_manager::CoreState;
+use crate::kernel::commands::{ExpectedRun, Session, TrayFamilies};
+use crate::kernel::install::Installations;
 use crate::sys_proxy;
+use zephyr_kernel::KernelKind;
 
 /// Tray menu state for tracking check states
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -44,6 +47,8 @@ pub struct TrayLabels {
     pub global: String,
     pub direct: String,
     pub copy_env: String,
+    #[serde(default)]
+    pub kernel_switch: String,
 }
 
 impl Default for TrayLabels {
@@ -57,17 +62,19 @@ impl Default for TrayLabels {
             global: "Global".to_owned(),
             direct: "Direct".to_owned(),
             copy_env: "Copy Proxy Env".to_owned(),
+            kernel_switch: "Switch without saving".to_owned(),
         }
     }
 }
 
 /// Wrapper for tray state to work with Tauri's State
-pub struct TrayState(pub Arc<Mutex<TrayMenuState>>);
+#[derive(Default)]
+pub struct TrayState(pub Arc<Mutex<TrayMenuState>>, Mutex<Option<FullMenuTun>>);
 
-impl Default for TrayState {
-    fn default() -> Self {
-        Self(Arc::new(Mutex::new(TrayMenuState::default())))
-    }
+#[derive(Clone)]
+struct FullMenuTun {
+    item: MenuItem<tauri::Wry>,
+    label: String,
 }
 
 /// Configuration info for subscription list
@@ -319,8 +326,10 @@ pub fn refresh_tray_icon(app: &AppHandle) {
     // the idle mode for it would paint over a TUN or system-proxy icon
     // that is actually on. Keep the icon already showing instead; the
     // next successful refresh corrects it if it was stale.
-    let Ok(mode) = get_tray_proxy_status_blocking(app.clone()) else {
-        return;
+    let mode = match get_tray_proxy_status_blocking(app.clone()) {
+        Ok(mode) => mode,
+        Err(error) if error == TUN_UNCONFIRMED => "default".to_owned(),
+        Err(_) => return,
     };
     claim_refresh_result(app, ticket, snapshot_direct, &mode);
 }
@@ -426,6 +435,7 @@ fn change_tray_icon_blocking(app: &AppHandle, sent_mode: &str) {
         Ok("tun") => "tun",
         Ok("sysproxy") => "sysproxy",
         Ok(_) => "default",
+        Err(error) if error == TUN_UNCONFIRMED => "default",
         Err(_) => sent_mode,
     };
     claim_refresh_result(app, ticket, snapshot_direct, icon_mode);
@@ -470,23 +480,11 @@ pub async fn get_tray_proxy_status(app: AppHandle) -> Result<String, String> {
 /// status readers, which already run off the main thread.
 #[allow(clippy::needless_pass_by_value)]
 pub fn get_tray_proxy_status_blocking(app: AppHandle) -> Result<String, String> {
-    // TUN-aware: a macOS root TUN core has no `Child` handle.
-    if !crate::core_manager::core::subscription::is_core_running(&app) {
+    let tun = TrayTun::capture(&app);
+    if matches!(tun, TrayTun::Stopped) {
         return Ok("stopped".to_owned());
     }
-
-    // Check the live TUN state first: it does not depend on the
-    // system-proxy read below, so a failed read must not hide a running
-    // TUN. The TUN commands record the running core's state in the
-    // settings state as soon as the core confirms a change, and an
-    // override hot-reload records its confirmed state as the live
-    // override that outranks it. `run_config.yaml` can lag behind that
-    // record — the flows that apply TUN to the core themselves record
-    // it without rewriting the file, which then only catches up at the
-    // next core start — and a refresh reading the file would restore
-    // the pre-toggle icon. The file is only the fallback for when no
-    // live state has been recorded.
-    if effective_tun_enabled(&app) {
+    if tun.shown(&app).ok_or(TUN_UNCONFIRMED)? {
         return Ok("tun".to_owned());
     }
 
@@ -504,73 +502,114 @@ pub fn get_tray_proxy_status_blocking(app: AppHandle) -> Result<String, String> 
     }
 }
 
-/// The TUN state recorded for the running core, when one has been
-/// recorded this session (or loaded from the saved preference at
-/// startup, which the core start that follows is driven by).
-///
-/// A live override the running core confirmed after an override
-/// hot-reload outranks the saved preference: the preference is the
-/// user's own choice for the *next* start, while the override is what
-/// this core is actually running.
-fn live_tun_enabled(app: &AppHandle) -> Option<bool> {
-    if let Some(live) = crate::core_manager::core::tun_manager::live_tun_override() {
-        return Some(live);
+const TUN_UNCONFIRMED: &str = "TUN_UPDATE_UNCONFIRMED: no current TUN readback";
+
+/// A missing PATCH and a PATCH with no readback have different meanings.
+/// A checked wake delivery can differ from the saved preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrayTun {
+    Stopped,
+    Running,
+    Delivered(bool),
+    Patched(Option<bool>),
+}
+
+impl TrayTun {
+    fn capture(app: &AppHandle) -> Self {
+        let state = app.state::<CoreState>();
+        let core = crate::backend_event::lock_best_effort(&state.0);
+        let running = crate::core_manager::core::subscription::core_running_from(
+            core.started_at().is_some(),
+            core.process().is_some(),
+            core.last_port().is_some(),
+        );
+        let snapshot = Self::snapshot(&core, running);
+        drop(core);
+        snapshot
     }
-    applicable_tun_preference(app)
+
+    pub(crate) fn snapshot(core: &CoreData, running: bool) -> Self {
+        if !running {
+            return Self::Stopped;
+        }
+        if core.runtime_reload_unconfirmed() {
+            return Self::Patched(None);
+        }
+        if let Some(config) = core.applied() {
+            if let Some(patch) = config.tun_patch {
+                return Self::Patched(patch.enabled);
+            }
+            if let Some(tun) = config.text.wake_tun {
+                return Self::Delivered(tun);
+            }
+        }
+        // A service device was checked independently of the desktop token.
+        // Never let ordinary launch suppression mask a running tunnel.
+        if let zephyr_kernel::control::Fact::Observed(tun) = core.runtime_facts().tun_enabled {
+            return Self::Delivered(tun);
+        }
+        Self::Running
+    }
+
+    fn shown(self, app: &AppHandle) -> Option<bool> {
+        self.resolve(
+            crate::core_manager::core::tun_manager::live_tun_override,
+            || {
+                applicable_tun_preference(app)
+                    .unwrap_or_else(|| get_tun_status_from_config(app).unwrap_or(false))
+            },
+        )
+    }
+
+    pub(crate) fn resolve(
+        self,
+        live: impl FnOnce() -> Option<bool>,
+        saved: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        match self {
+            Self::Patched(value) => value,
+            Self::Delivered(value) => Some(value),
+            Self::Running => Some(live().unwrap_or_else(saved)),
+            Self::Stopped => Some(saved()),
+        }
+    }
 }
 
 /// The saved TUN preference as far as this process can apply it.
 ///
-/// Windows: an unelevated process without the TUN service starts the core
-/// without TUN whatever the preference says (see
-/// `Settings::to_global_prefs`), so it reports TUN off and keeps the
-/// preference for a start that can apply it. Reporting the preference
-/// instead would show TUN on while it is off, the sync would copy that into
-/// the in-app switches, and a tray click would turn TUN "off" instead of
-/// offering the service or the administrator relaunch.
+/// Windows never reports a saved preference as a confirmed service device.
 fn applicable_tun_preference(app: &AppHandle) -> Option<bool> {
-    // The running core's rights, not the service's readiness: a core started
-    // before the service was installed still runs without TUN.
-    #[cfg(target_os = "windows")]
-    if !crate::service_mode::running_core_tun_capable() {
-        return Some(false);
-    }
     let settings_state = app.state::<crate::SettingsState>();
     let guard = settings_state
         .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.tun_enabled
+    guard.to_global_prefs().tun_enabled
 }
 
-/// The TUN state every tray status and icon consumer agrees on: the
-/// live recorded state when there is one, otherwise the state in
-/// `run_config.yaml` (what the running core was last made to load).
-/// `TrayState.tun_enabled` is only the frontend-fed menu state and can
-/// diverge from both, so icon and status decisions must not read it.
-pub(crate) fn effective_tun_enabled(app: &AppHandle) -> bool {
-    live_tun_enabled(app).unwrap_or_else(|| get_tun_status_from_config(app).unwrap_or(false))
+fn tray_tun_shown_enabled(app: &AppHandle) -> Option<bool> {
+    TrayTun::capture(app).shown(app)
 }
 
-/// The TUN state the tray's TUN item displays, and that a click on it
-/// toggles away from.
-///
-/// While the core runs, this is the live state (`effective_tun_enabled`):
-/// an override hot-reload may have flipped TUN without the saved
-/// preference — or the in-app toggle — ever hearing of it. While the
-/// core is stopped there is no live state to answer: the item then
-/// shows the saved preference, which is also the state the in-app
-/// toggle shows, so a click turns TUN off when the preference is on
-/// instead of running the enable flow a second time. The live override
-/// is not consulted for a stopped core: it describes a core that is no
-/// longer running (the stop path drops it, but a crashed core can leave
-/// one behind).
-pub(crate) fn tray_tun_shown_enabled(app: &AppHandle) -> bool {
-    if crate::core_manager::core::subscription::is_core_running(app) {
-        return effective_tun_enabled(app);
+fn tun_item_state(text: &str, enabled: Option<bool>) -> (String, bool) {
+    let indicator = match enabled {
+        Some(true) => "●",
+        Some(false) => "○",
+        None => "?",
+    };
+    (format!("{indicator} {text}"), enabled.is_some())
+}
+
+// A delayed confirmation can leave the store's value unchanged, in which
+// case the webview never sends another full menu. Read at repaint time.
+fn repaint_full_menu_tun(app: &AppHandle) {
+    let state = app.state::<TrayState>();
+    let installed = crate::backend_event::lock_best_effort(&state.1).clone();
+    if let Some(current) = installed {
+        let (label, enabled) = tun_item_state(&current.label, tray_tun_shown_enabled(app));
+        let _ = current.item.set_text(label);
+        let _ = current.item.set_enabled(enabled);
     }
-    applicable_tun_preference(app)
-        .unwrap_or_else(|| get_tun_status_from_config(app).unwrap_or(false))
 }
 
 /// Get TUN status from config file
@@ -719,8 +758,8 @@ fn copy_proxy_env_to_clipboard(app: &AppHandle) -> Result<(), String> {
         .clone();
 
     // Get the managed proxy endpoint (port *and* scheme) from core state
-    let mihomo_state = app.state::<MihomoState>();
-    let endpoint = mihomo_state
+    let core_state = app.state::<CoreState>();
+    let endpoint = core_state
         .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -747,6 +786,15 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         "show" => {
             show_or_recreate_window(app);
         }
+        id if id.starts_with("kernel_preview_") => {
+            if let Some(kind) = kernel_preview_kind(id) {
+                show_or_recreate_window(app);
+                crate::deep_link::deliver(
+                    app,
+                    crate::deep_link::DeepLinkPayload::KernelSwitch { kind },
+                );
+            }
+        }
         "quit" => {
             // Signal that this is an explicit exit, so ExitRequested won't block it
             if let Some(flag) = app.try_state::<crate::ExplicitExitFlag>() {
@@ -757,7 +805,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             {
                 coordinator.shutdown();
             }
-            let state = app.state::<MihomoState>();
+            let state = app.state::<CoreState>();
             let _user_stop = crate::core_manager::core::core_process::note_user_stop();
             let _ = crate::core_manager::stop_core_inner(app, &state);
             if let Err(e) = sys_proxy::clear_sys_proxy(app) {
@@ -783,9 +831,9 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         "copy_env" => {
             let app_handle = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                if let Err(e) = copy_proxy_env_to_clipboard(&app_handle) {
-                    eprintln!("[tray] Failed to copy proxy env: {e}");
-                    crate::backend_event::emit_to_main(&app_handle, "tray-copy-env-failed", e);
+                if copy_proxy_env_to_clipboard(&app_handle).is_err() {
+                    eprintln!("[tray] Failed to copy proxy environment");
+                    crate::backend_event::emit_to_main(&app_handle, "tray-copy-env-failed", ());
                 }
             });
         }
@@ -823,7 +871,7 @@ fn toggle_sys_proxy(app: &AppHandle) {
     } else {
         // Get the managed proxy endpoint (port *and* scheme) from core state
         // (not the API port)
-        let state = app.state::<MihomoState>();
+        let state = app.state::<CoreState>();
         let (endpoint, has_profile, running) = {
             let lock = state
                 .0
@@ -953,8 +1001,10 @@ fn toggle_sys_proxy(app: &AppHandle) {
 }
 
 fn toggle_tun(app: &AppHandle) {
-    // Rate limit: prevent concurrent TUN toggles (same protection as main UI)
-    if !crate::core_manager::try_acquire_tun_toggle() {
+    // The Windows handoff uses the same renderer guard and single-use
+    // admission ticket as the main switch. A legacy PATCH lock would
+    // disqualify its own request at desktop admission.
+    if !cfg!(windows) && !crate::core_manager::try_acquire_tun_toggle() {
         // TUN is already being toggled, ignore duplicate click
         return;
     }
@@ -965,7 +1015,10 @@ fn toggle_tun(app: &AppHandle) {
     // without the menu state ever hearing of it, and toggling from that
     // stale value would emit the state the core is already in — a
     // no-op the user has to click twice to escape.
-    let current = tray_tun_shown_enabled(app);
+    let Some(current) = tray_tun_shown_enabled(app) else {
+        crate::core_manager::release_tun_toggle();
+        return;
+    };
 
     // The toggle runs in the frontend, which also releases the lock. With no
     // main webview (lightweight mode destroyed it), or one whose page has
@@ -978,15 +1031,89 @@ fn toggle_tun(app: &AppHandle) {
         return;
     }
 
-    // Emit event to frontend to handle TUN toggle
-    // The lock will be released by the frontend via release_tun_toggle command
+    // The frontend releases the legacy lock where applicable.
     crate::backend_event::emit_to_main(app, "tray-tun-changed", !current);
 }
 
+fn kernel_preview_kind(id: &str) -> Option<KernelKind> {
+    let family = id.strip_prefix("kernel_preview_")?;
+    KernelKind::ALL.into_iter().find(|kind| kind.id() == family)
+}
+
+fn tray_families(app: &AppHandle) -> Option<TrayFamilies> {
+    let state = app.try_state::<CoreState>()?;
+    let core = state.0.lock().ok()?;
+    Session::tray_families(&core)
+}
+
+pub(crate) fn kernel_choices<'a>(
+    families: &'a TrayFamilies,
+    installed: &'a Installations,
+) -> impl Iterator<Item = KernelKind> + 'a {
+    std::iter::once(families.active).chain(
+        families
+            .targets
+            .iter()
+            .copied()
+            .filter(|kind| *kind != families.active && installed.known_installed(*kind)),
+    )
+}
+
+fn kernel_submenu(
+    app: &AppHandle,
+    scope: &str,
+    snapshot: Option<&TrayFamilies>,
+) -> Option<tauri::menu::Submenu<tauri::Wry>> {
+    let families = snapshot?;
+    let active = families.active;
+    let installed = app.try_state::<Installations>()?;
+    let mut menu = SubmenuBuilder::new(app, format!("{scope} · {}", active.id()));
+    for kind in kernel_choices(families, &installed) {
+        let item = MenuItem::with_id(
+            app,
+            format!("kernel_preview_{}", kind.id()),
+            kind.id(),
+            kind != active,
+            None::<&str>,
+        )
+        .ok()?;
+        menu = menu.item(&item);
+    }
+    menu.build().ok()
+}
+
+/// Both the webview and lightweight refresh must discard the old controller's
+/// actions, even when no new controller data can be read.
+fn install_session_menu(app: &AppHandle, families: &TrayFamilies) -> Result<(), String> {
+    let state = app.state::<TrayState>();
+    let labels = crate::backend_event::lock_best_effort(&state.0)
+        .labels
+        .clone();
+    let tray = app.tray_by_id("main").ok_or("Tray icon not found")?;
+    let show = MenuItem::with_id(app, "show", &labels.show, true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let quit = MenuItem::with_id(app, "quit", &labels.quit, true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let mut builder = MenuBuilder::new(app).item(&show);
+    if let Some(menu) = kernel_submenu(app, &labels.kernel_switch, Some(families)) {
+        builder = builder.item(&menu);
+    }
+    let menu = builder
+        .separator()
+        .item(&quit)
+        .build()
+        .map_err(|e| e.to_string())?;
+    tray.set_menu(Some(menu)).map_err(|e| e.to_string())?;
+    let previous = crate::backend_event::lock_best_effort(&state.1).take();
+    drop(previous);
+    Ok(())
+}
+
 /// Parameters for [`update_tray_full_menu`].
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrayMenuParams {
+    expected_run: Option<ExpectedRun>,
     pub show_text: String,
     pub quit_text: String,
     pub sys_proxy_text: String,
@@ -997,6 +1124,7 @@ pub struct TrayMenuParams {
     pub subscriptions_text: String,
     pub proxies_text: String,
     pub copy_env_text: String,
+    pub kernel_switch_text: String,
     pub sys_proxy_enabled: bool,
     pub tun_enabled: bool,
     pub configs: Vec<ConfigInfo>,
@@ -1008,6 +1136,19 @@ pub struct TrayMenuParams {
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub fn update_tray_full_menu(app: AppHandle, params: TrayMenuParams) -> Result<(), String> {
+    let families = tray_families(&app);
+    if let Some(session) = &families {
+        if session.has_controller
+            && !params
+                .expected_run
+                .as_ref()
+                .is_some_and(|r| r.matches(session.run))
+        {
+            return Ok(());
+        }
+    } else if params.expected_run.is_some() {
+        return Ok(());
+    }
     let tray = app
         .tray_by_id("main")
         .ok_or_else(|| "Tray icon not found".to_owned())?;
@@ -1031,8 +1172,13 @@ pub fn update_tray_full_menu(app: AppHandle, params: TrayMenuParams) -> Result<(
         global: params.global_text.clone(),
         direct: params.direct_text.clone(),
         copy_env: params.copy_env_text.clone(),
+        kernel_switch: params.kernel_switch_text.clone(),
     };
     drop(guard);
+
+    if let Some(session) = families.as_ref().filter(|f| !f.has_controller) {
+        return install_session_menu(&app, session);
+    }
 
     // Build menu items
     let show_i = MenuItem::with_id(&app, "show", &params.show_text, true, None::<&str>)
@@ -1057,12 +1203,8 @@ pub fn update_tray_full_menu(app: AppHandle, params: TrayMenuParams) -> Result<(
     .map_err(|e| format!("Failed to create sys proxy item: {e}"))?;
 
     // TUN Mode toggle - use MenuItem with circle indicator instead of CheckMenuItem
-    let tun_label = if params.tun_enabled {
-        format!("● {}", params.tun_text)
-    } else {
-        format!("○ {}", params.tun_text)
-    };
-    let tun_i = MenuItem::with_id(&app, "toggle_tun", &tun_label, true, None::<&str>)
+    let (tun_label, can_toggle) = tun_item_state(&params.tun_text, tray_tun_shown_enabled(&app));
+    let tun_i = MenuItem::with_id(&app, "toggle_tun", &tun_label, can_toggle, None::<&str>)
         .map_err(|e| format!("Failed to create tun item: {e}"))?;
 
     // Mode items - use MenuItem with circle indicator
@@ -1108,6 +1250,9 @@ pub fn update_tray_full_menu(app: AppHandle, params: TrayMenuParams) -> Result<(
         .map_err(|e| format!("Failed to create copy env item: {e}"))?;
 
     builder = builder.item(&env_sep).item(&copy_env_i);
+    if let Some(menu) = kernel_submenu(&app, &params.kernel_switch_text, families.as_ref()) {
+        builder = builder.item(&menu);
+    }
 
     // Build separate Subscriptions and Proxies submenus
     let has_configs = !params.configs.is_empty();
@@ -1182,20 +1327,31 @@ pub fn update_tray_full_menu(app: AppHandle, params: TrayMenuParams) -> Result<(
     tray.set_menu(Some(menu))
         .map_err(|e| format!("Failed to set tray menu: {e}"))?;
 
+    let previous = crate::backend_event::lock_best_effort(&state.1).replace(FullMenuTun {
+        item: tun_i,
+        label: params.tun_text,
+    });
+    drop(previous);
+    // A PATCH may have completed while the submenus were being built.
+    repaint_full_menu_tun(&app);
+
     Ok(())
 }
 
-/// Rebuild the reduced menu only when no main window exists. With a main
-/// window the frontend owns the tray menu — it builds the full one, with
-/// the Subscriptions and Proxies submenus this reduced build does not
-/// have — and its own store sync re-pushes it when the TUN state it
-/// displays changes. Rebuilding the reduced menu there would strip those
-/// submenus until some unrelated store change happened to restore them.
-/// Without a window (lightweight mode) nothing else can repaint the
-/// menu, so the backend rebuild is the only one that keeps it honest.
+/// Keep the webview's submenus when present. Serialize native TUN repaints
+/// with full-menu installation, without queuing a stale value or item.
 pub(crate) fn rebuild_tray_menu_from_state_if_lightweight(app: &AppHandle) {
     if app.get_webview_window("main").is_none() {
         rebuild_tray_menu_from_state(app);
+    } else {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(session) = tray_families(&handle).filter(|f| !f.has_controller) {
+                let _ = install_session_menu(&handle, &session);
+            } else {
+                repaint_full_menu_tun(&handle);
+            }
+        });
     }
 }
 
@@ -1224,6 +1380,11 @@ pub fn update_tray_toggle_states(
 /// is not available to provide full menu data.
 #[allow(clippy::doc_markdown)]
 pub(crate) fn rebuild_tray_menu_from_state(app: &AppHandle) {
+    let families = tray_families(app);
+    if let Some(session) = families.as_ref().filter(|f| !f.has_controller) {
+        let _ = install_session_menu(app, session);
+        return;
+    }
     let tray_state = app.state::<TrayState>();
     let guard = tray_state
         .0
@@ -1271,12 +1432,8 @@ pub(crate) fn rebuild_tray_menu_from_state(app: &AppHandle) {
         Err(_) => return,
     };
 
-    let tun_label = if tun_on {
-        format!("● {}", labels.tun_mode)
-    } else {
-        format!("○ {}", labels.tun_mode)
-    };
-    let tun_i = match MenuItem::with_id(app, "toggle_tun", &tun_label, true, None::<&str>) {
+    let (tun_label, can_toggle) = tun_item_state(&labels.tun_mode, tun_on);
+    let tun_i = match MenuItem::with_id(app, "toggle_tun", &tun_label, can_toggle, None::<&str>) {
         Ok(i) => i,
         Err(_) => return,
     };
@@ -1333,7 +1490,7 @@ pub(crate) fn rebuild_tray_menu_from_state(app: &AppHandle) {
         Err(_) => return,
     };
 
-    let menu = MenuBuilder::new(app)
+    let mut builder = MenuBuilder::new(app)
         .item(&show_i)
         .item(&sep1)
         .item(&sys_i)
@@ -1343,10 +1500,11 @@ pub(crate) fn rebuild_tray_menu_from_state(app: &AppHandle) {
         .item(&global_i)
         .item(&direct_i)
         .item(&env_sep)
-        .item(&copy_env_i)
-        .item(&sep2)
-        .item(&quit_i)
-        .build();
+        .item(&copy_env_i);
+    if let Some(menu) = kernel_submenu(app, &labels.kernel_switch, families.as_ref()) {
+        builder = builder.item(&menu);
+    }
+    let menu = builder.item(&sep2).item(&quit_i).build();
 
     if let Ok(m) = menu {
         let _ = tray.set_menu(Some(m));

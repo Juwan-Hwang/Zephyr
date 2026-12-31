@@ -22,6 +22,7 @@ pub mod core_manager;
 pub mod deep_link;
 pub mod elevation;
 pub mod global_shortcut;
+pub mod kernel;
 pub mod minisign_verify;
 pub mod network_coordinator;
 pub mod notices;
@@ -47,10 +48,10 @@ use core_manager::{
     encrypt_all_profiles, ensure_app_storage, export_logs, fetch_text, get_core_uptime,
     get_core_version, grant_linux_tun_permission, init_tun_mode_from_config,
     is_machine_key_persisted, kill_all_mihomo_as_root_cmd, list_configs, open_config_folder,
-    open_log_folder, read_config_file, record_tun_enabled, rename_config, restart_core_as_root_cmd,
-    set_tun_enabled, start_core, stop_core, update_config_url, update_subscription_interval,
+    open_log_folder, read_config_file, rename_config, set_tun_enabled, start_core, stop_core,
+    update_config_url, update_subscription_fetch_as, update_subscription_interval,
     update_subscription_private_network, update_subscription_ua, write_config_file, CoreData,
-    MihomoState,
+    CoreState,
 };
 use global_shortcut::ShortcutRegistry;
 use serde::{Deserialize, Serialize};
@@ -162,6 +163,24 @@ pub(crate) struct Settings {
     last_config: Option<String>,
     #[serde(default)]
     custom_args: Vec<String>,
+    #[serde(default)]
+    kernel: zephyr_kernel::KernelSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kernel_mirror: Option<String>,
+    #[serde(default)]
+    kernel_args: std::collections::BTreeMap<zephyr_kernel::KernelKind, Vec<String>>,
+    #[serde(default)]
+    kernel_channel: std::collections::BTreeMap<zephyr_kernel::KernelKind, KernelChannel>,
+    #[serde(default)]
+    node_federation: Option<bool>,
+    // Missing enables managed TUN request checks. A stored true is a stronger
+    // requirement and must never be satisfied by an application-level check.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "disconnect_policy"
+    )]
+    protect_during_disconnect: Option<bool>,
     #[serde(default)]
     dns_nameservers: Option<Vec<String>>,
     #[serde(default)]
@@ -335,49 +354,102 @@ const fn default_log_max_file_mb() -> u32 {
 /// in `migrate_settings`.
 const CURRENT_SCHEMA_VERSION: u32 = 2;
 
-/// Run the settings migration chain.
-///
-/// If the stored `schema_version` is older than `CURRENT_SCHEMA_VERSION`,
-/// apply each migration function in sequence (v0→v1, v1→v2, …).
-///
-/// Handle a corrupt settings.json: back it up, persist defaults, and return them.
-///
-/// This is called when JSON parsing or Settings deserialization fails.
-/// The corrupt file is renamed to `settings.corrupt.<timestamp>.json`
-/// so the user can recover their data manually if needed.
-fn handle_corrupt_settings(settings_file: &Path, error: impl std::fmt::Display) -> Settings {
-    eprintln!("[Settings] Failed to parse settings.json: {error}");
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let backup_path = settings_file.with_extension(format!("corrupt.{ts}.json"));
-    if let Err(e) = std::fs::rename(settings_file, &backup_path) {
-        eprintln!("[Settings] Failed to back up corrupt settings: {e}");
-    } else {
-        eprintln!("[Settings] Corrupt settings backed up to {backup_path:?}");
-    }
-    let default_settings = Settings {
-        close_to_tray: true,
-        log_retention_days: default_log_retention_days(),
-        log_max_file_mb: default_log_max_file_mb(),
-        copy_env_format: default_copy_env_format(),
-        schema_version: CURRENT_SCHEMA_VERSION,
-        ..Default::default()
-    };
-    // Persist the default settings immediately so a valid settings.json
-    // always exists on disk, even if the user exits without saving.
-    if let Ok(json_str) = serde_json::to_string(&default_settings) {
-        let _ = core_manager::core::secure_io::write_file_secure_atomic(settings_file, &json_str);
-    }
-    default_settings
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum KernelChannel {
+    #[default]
+    Pinned,
+    Latest,
 }
 
-/// On any migration failure: back up the original `settings.json` to
-/// `settings.json.pre-migration.<timestamp>`, reset to `Settings::default()`
-/// with `CURRENT_SCHEMA_VERSION`, and log a warning. This guarantees the
-/// app always starts with a usable config — the user never gets locked
-/// out by a corrupt migration.
+/// Only a missing file permits first-run defaults. Replacing an unreadable
+/// policy would silently revoke protection on this and subsequent launches.
+fn startup_settings(path: &Path) -> Result<Option<Settings>, &'static str> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(meta) if meta.is_file() => {}
+        _ => return Err("Cannot verify settings.json. Restore the settings file before startup."),
+    }
+    let bytes =
+        fs::read(path).map_err(|_io| "Cannot read settings.json. Check file permissions.")?;
+    // Deserializing via Value would accept duplicate policy keys (last wins).
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_parse| "Invalid settings.json. Repair or restore the file before startup.")
+}
+
+struct StartupPolicy {
+    authoritative: bool,
+}
+
+// Tauri creates configured webviews before setup and panics on setup errors.
+// Admit the event loop only with a verified policy or a genuine first run.
+fn admit_startup(
+    path: &Path,
+    mut retry: impl FnMut(&'static str) -> bool,
+) -> Option<(StartupPolicy, Settings)> {
+    let mut repairing = false;
+    loop {
+        let message = match startup_settings(path) {
+            Ok(None) if repairing => {
+                "Missing settings.json. Restore the original file before retrying."
+            }
+            Ok(stored) => {
+                let policy = StartupPolicy {
+                    authoritative: stored.is_some(),
+                };
+                let settings = stored.unwrap_or_else(|| Settings {
+                    close_to_tray: true,
+                    ui_scale: 1.0,
+                    log_retention_days: default_log_retention_days(),
+                    log_max_file_mb: default_log_max_file_mb(),
+                    copy_env_format: default_copy_env_format(),
+                    schema_version: CURRENT_SCHEMA_VERSION,
+                    ..Default::default()
+                });
+                return Some((policy, settings));
+            }
+            Err(message) => message,
+        };
+        if !retry(message) {
+            return None;
+        }
+        repairing = true;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn retry_settings(message: &'static str) -> bool {
+    use gtk::prelude::{DialogExt as _, GtkWindowExt as _};
+    let dialog = gtk::MessageDialog::new(
+        None::<&gtk::Window>,
+        gtk::DialogFlags::MODAL,
+        gtk::MessageType::Error,
+        gtk::ButtonsType::None,
+        message,
+    );
+    dialog.set_title("Zephyr");
+    dialog.add_button("Exit", gtk::ResponseType::Cancel);
+    dialog.add_button("Retry", gtk::ResponseType::Accept);
+    let response = dialog.run();
+    dialog.close();
+    response == gtk::ResponseType::Accept
+}
+
+#[cfg(not(target_os = "linux"))]
+fn retry_settings(message: &'static str) -> bool {
+    rfd::MessageDialog::new()
+        .set_title("Zephyr")
+        .set_level(rfd::MessageLevel::Error)
+        .set_description(format!(
+            "{message}\n\nSelect OK to retry, or Cancel to exit."
+        ))
+        .set_buttons(rfd::MessageButtons::OkCancel)
+        .show()
+        == rfd::MessageDialogResult::Ok
+}
+
+/// Retain the parsed policy in memory even if persisting a migration fails.
 pub(crate) fn migrate_settings(mut settings: Settings, settings_file: &Path) -> Settings {
     // Fast path: already up to date
     if settings.schema_version >= CURRENT_SCHEMA_VERSION {
@@ -426,48 +498,37 @@ pub(crate) fn migrate_settings(mut settings: Settings, settings_file: &Path) -> 
         settings.schema_version = 1;
     }
 
-    // Migration v1 → v2: drop custom core arguments the app now reserves
-    // (`zephyr_service::core_args`), with their values. Saved by an earlier
-    // version, they would fail every start, including the tray's and
-    // autostart's, where nothing offers to remove them.
     if settings.schema_version < 2 {
-        let kept = zephyr_service::core_args::without_reserved(&settings.custom_args);
-        if kept.len() != settings.custom_args.len() {
-            eprintln!(
-                "[Settings] Migration v1→v2: removed {} reserved custom core argument(s)",
-                settings.custom_args.len() - kept.len()
-            );
-            settings.custom_args = kept;
+        let before = settings.custom_args.len();
+        let descriptor = zephyr_kernel::mihomo::DESCRIPTOR;
+        descriptor.remove_legacy_blocked_args(&mut settings.custom_args);
+        let removed = before - settings.custom_args.len();
+        if removed > 0 {
+            eprintln!("[Settings] Migration v1→v2: removed {removed} reserved core argument(s)");
         }
+        settings.kernel = zephyr_kernel::KernelSelection::default();
+        settings
+            .kernel_args
+            .entry(zephyr_kernel::KernelKind::Mihomo)
+            .and_modify(|args| descriptor.remove_legacy_blocked_args(args))
+            .or_insert_with(|| settings.custom_args.clone());
         settings.schema_version = 2;
     }
 
-    // Future migrations go here:
-    // if settings.schema_version < 3 { ... settings.schema_version = 3; }
-
     // Persist the migrated settings
     settings.schema_version = CURRENT_SCHEMA_VERSION;
-    let json_str = match serde_json::to_string_pretty(&settings) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[Settings] Failed to serialize migrated settings: {e}");
-            return Settings {
-                schema_version: CURRENT_SCHEMA_VERSION,
-                close_to_tray: true,
-                ..Default::default()
-            };
-        }
+    let Ok(json_str) = serde_json::to_string_pretty(&settings) else {
+        eprintln!("[Settings] Failed to serialize migrated settings");
+        return settings;
     };
-    if let Err(e) =
-        core_manager::core::secure_io::write_file_secure_atomic(settings_file, &json_str)
-    {
+    if core_manager::core::secure_io::write_file_secure_atomic(settings_file, &json_str).is_err() {
         // The original settings file was successfully parsed (it is NOT
         // corrupt), so we must NOT rename it away — that would leave the
         // app with no settings.json on the next launch, causing the user
         // to lose all their settings. Just log the error; the in-memory
         // migrated settings are still returned and will be used for this
         // session. The next save_settings call will retry persistence.
-        eprintln!("[Settings] Failed to persist migrated settings: {e}");
+        eprintln!("[Settings] Failed to persist migrated settings");
     }
 
     eprintln!(
@@ -486,30 +547,38 @@ fn default_copy_env_format() -> String {
     }
 }
 
+// Existing policies were booleans. In particular, null is not a valid opt-out.
+fn disconnect_policy<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(value).map(Some)
+}
+
 impl Settings {
+    fn requires_system_guard(&self) -> bool {
+        self.protect_during_disconnect.unwrap_or_else(|| {
+            cfg!(any(windows, target_os = "macos", target_os = "linux"))
+                && self.tun_enabled == Some(true)
+        })
+    }
+
+    #[cfg(any(windows, target_os = "macos", test))]
+    const fn check_tun_outbound(&self) -> bool {
+        cfg!(any(windows, target_os = "macos"))
+            && !matches!(self.protect_during_disconnect, Some(false))
+    }
+
+    fn federation_enabled(&self) -> bool {
+        cfg!(any(target_os = "linux", windows, target_os = "macos"))
+            && self.node_federation.unwrap_or(true)
+    }
+
     /// Extract global preferences for runtime config injection.
     ///
-    /// Windows: a saved TUN preference applies only where the core runs with
-    /// administrator rights: in an elevated process, or through the TUN
-    /// service. Without either the core cannot create the adapter, so a
-    /// normal launch after an elevated session (autostart, Start menu) would
-    /// otherwise try TUN again and fail; it starts without TUN instead, keeps
-    /// the preference, and the switch offers the service or the
-    /// administrator relaunch.
+    /// Hosted device access is granted only by a prepared handoff. Neither
+    /// a profile nor a saved preference can authorize an ordinary launch.
     pub fn to_global_prefs(&self) -> crate::core_manager::core::core_process::GlobalPreferences {
-        #[cfg(target_os = "windows")]
-        // Off, not unset, without rights: an unset preference would let the
-        // profile's own `tun.enable: true` through to a core that can't start
-        // it. These prefs are applied to the running core (a Prism rebuild,
-        // a settings change), so they follow its rights: one started before
-        // the service was installed still has none. A start sets its own
-        // (see `core_process`), from how it runs the new core.
-        let tun_enabled = if crate::service_mode::running_core_tun_capable() {
-            self.tun_enabled
-        } else {
-            Some(false)
-        };
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(any(windows, target_os = "macos"))]
+        let tun_enabled = Some(false);
+        #[cfg(not(any(windows, target_os = "macos")))]
         let tun_enabled = self.tun_enabled;
         crate::core_manager::core::core_process::GlobalPreferences {
             mode: self.mode.clone(),
@@ -521,6 +590,8 @@ impl Settings {
             allow_lan: self.allow_lan,
             unified_delay: self.unified_delay,
             webrtc_leak_protection: self.webrtc_leak_protection,
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            node_federation: self.federation_enabled(),
         }
     }
 }
@@ -1851,6 +1922,10 @@ fn save_settings(
 /// otherwise put the older value back and lose the user's latest proxy choice,
 /// the profile they just switched to, or the subscription User-Agent.
 fn keep_backend_owned(next: &mut Settings, current: &Settings) {
+    // A stale full UI snapshot cannot undo a confirmed kernel preference.
+    next.kernel = current.kernel;
+    next.node_federation = current.node_federation;
+    next.protect_during_disconnect = current.protect_during_disconnect;
     next.last_config.clone_from(&current.last_config);
     next.last_proxy_selection
         .clone_from(&current.last_proxy_selection);
@@ -1938,18 +2013,47 @@ async fn patch_settings(app: tauri::AppHandle, patch: serde_json::Value) -> Resu
         .map_err(|e| format!("Settings patch task failed: {e}"))?
 }
 
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri deserializes the argument list by value.
+fn find_reserved_core_arg(args: Vec<String>) -> Option<String> {
+    match zephyr_kernel::mihomo::DESCRIPTOR.filter_custom_args(&args) {
+        Err(zephyr_kernel::LaunchError::BlockedArgument(flag)) => Some(flag),
+        _ => None,
+    }
+}
+
 #[allow(clippy::cognitive_complexity)]
 fn patch_settings_blocking(
     app: &tauri::AppHandle,
     patch: &serde_json::Value,
 ) -> Result<(), String> {
-    // DNS intent cannot commit behind a background overlay that sampled the
-    // old setting. Take the runtime writer lock before acquiring settings.
-    let dns_config_guard = if [
+    if let Some(value) = patch.get("custom_args") {
+        if let Ok(args) = serde_json::from_value(value.clone()) {
+            if let Some(flag) = find_reserved_core_arg(args) {
+                return Err(format!("reserved_core_arg: {flag}"));
+            }
+        }
+    }
+    // A failed Linux startup can restore an unset preference only while
+    // stopped. A live reset must go through the checked controller read.
+    #[cfg(target_os = "linux")]
+    let tun_start_guard = if patch.get("tun_enabled").is_some() {
+        Some(
+            core_manager::core::CORE_START_LOCK
+                .try_lock()
+                .map_err(|_busy| "TUN reset during core replacement")?,
+        )
+    } else {
+        None
+    };
+    // Serialize DNS intent with overlays and TUN resets with device handoffs.
+    // Take the runtime writer lock before acquiring settings.
+    let runtime_config_guard = if [
         "dns_rewrite_enabled",
         "dns_nameservers",
         "dns_fallbacks",
         "webrtc_leak_protection",
+        "tun_enabled",
     ]
     .iter()
     .any(|field| patch.get(*field).is_some())
@@ -1960,6 +2064,20 @@ fn patch_settings_blocking(
     } else {
         None
     };
+    #[cfg(any(windows, target_os = "macos"))]
+    if patch.get("tun_enabled").is_some() {
+        return Err("TUN reset requires a checked device state".to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    if tun_start_guard.is_some()
+        && !app
+            .state::<CoreState>()
+            .0
+            .lock()
+            .is_ok_and(|core| core_manager::core::tun_manager::stopped_for_tun_reset(&core))
+    {
+        return Err("TUN reset requires a stopped core".to_owned());
+    }
     let state = app.state::<SettingsState>();
     // Poison is recoverable for the same reason as in `save_settings`.
     let mut lock_guard = state
@@ -2037,18 +2155,6 @@ fn patch_settings_blocking(
                 }
             }
         }
-        // Custom core arguments the app reserves (it sets them itself, or
-        // they would open another controller) are refused on save, so the
-        // page can say which one instead of the next start failing.
-        if let Some(value) = map.get("custom_args") {
-            if let Ok(args) = serde_json::from_value::<Vec<String>>(value.clone()) {
-                if let Some(arg) = zephyr_service::core_args::first_reserved(&args) {
-                    return Err(core_manager::core::core_process::reserved_core_arg_error(
-                        arg,
-                    ));
-                }
-            }
-        }
         // Validate encrypt_configs before mutating state to prevent inconsistent in-memory state
         if let Some(v) = map.get("encrypt_configs") {
             if matches!(serde_json::from_value::<bool>(v.clone()), Ok(true))
@@ -2121,6 +2227,7 @@ fn patch_settings_blocking(
             modified = true;
         }
         patch_field!(custom_args);
+        patch_field!(kernel_mirror);
         if let Some(value) = map.get("sys_proxy_bypass") {
             if value.is_null() {
                 guard.sys_proxy_bypass.clear();
@@ -2152,7 +2259,7 @@ fn patch_settings_blocking(
         //
         // A non-null value is refused before any field is applied, so that a
         // rejected patch cannot leave half of it in memory. `null` is the
-        // explicit Restore Defaults reset and is applied here.
+        // stopped-startup rollback on Linux. Live resets use reset_hosted_tun.
         if let Some(v) = map.get("tun_enabled") {
             if !v.is_null() {
                 return Err(
@@ -2248,14 +2355,11 @@ fn patch_settings_blocking(
     // below — leaving the app logging under the old limits while the settings
     // say otherwise. Resolving here makes the only remaining failure mode the
     // one that has not happened yet.
-    let resolved_app_log_dir = if patch.get("log_app_enabled").is_some() && snapshot.log_app_enabled
-    {
+    let resolved_log_root = if patch.get("log_app_enabled").is_some() && snapshot.log_app_enabled {
         Some(
             core_manager::resolve_app_paths(app)
                 .map_err(|e| format!("Failed to resolve app paths: {e}"))?
-                .app_data_dir
-                .join("logs")
-                .join("app"),
+                .app_data_dir,
         )
     } else {
         None
@@ -2270,19 +2374,18 @@ fn patch_settings_blocking(
     persist_settings(app, &snapshot)?;
     *lock_guard = snapshot.clone();
     drop(lock_guard);
-    drop(dns_config_guard);
-    if global_prefs_changed {
-        crate::prism::host::clear_combined_rebuild_confirmed();
-    }
-
-    // An explicit `tun_enabled: null` reset is durably stored now: the
-    // live TUN override an override script recorded described the
-    // preference being reset, so it is dropped with it.
+    // Retire the old override before a replacement can publish a new one.
     if patch
         .get("tun_enabled")
         .is_some_and(serde_json::Value::is_null)
     {
         core_manager::core::tun_manager::clear_live_tun_override();
+    }
+    drop(runtime_config_guard);
+    #[cfg(target_os = "linux")]
+    drop(tun_start_guard);
+    if global_prefs_changed {
+        crate::prism::host::clear_combined_rebuild_confirmed();
     }
 
     // Side effects run only after the new value is durably stored, and outside
@@ -2371,7 +2474,7 @@ fn patch_settings_blocking(
                 // is the same condition, so this cannot be `None` here. Handled
                 // rather than unwrapped so a future divergence skips only the
                 // writer instead of aborting the remaining side effects.
-                let Some(app_log_dir) = resolved_app_log_dir else {
+                let Some(log_root) = resolved_log_root else {
                     emit_warn!(
                         Core,
                         CORE_START_FAILED,
@@ -2380,7 +2483,7 @@ fn patch_settings_blocking(
                     break 'app_log;
                 };
                 if !backend_event::is_app_log_active() {
-                    backend_event::init_app_log_writer(app_log_dir, snapshot.log_max_file_mb);
+                    backend_event::init_app_log_writer(log_root, snapshot.log_max_file_mb);
                 } else {
                     backend_event::set_app_log_active(true);
                 }
@@ -2546,8 +2649,7 @@ pub(crate) fn persist_settings(app: &tauri::AppHandle, settings: &Settings) -> R
     let file_path = path.join("settings.json");
     let json_str = serde_json::to_string(settings)
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-    // Atomic: a truncated settings.json is read as corrupt and reset to
-    // defaults on the next start.
+    // A truncated settings.json would block the next start.
     core_manager::core::secure_io::write_file_secure_atomic(&file_path, &json_str)
         .map_err(|e| format!("Failed to write settings.json: {e}"))?;
     Ok(())
@@ -2558,14 +2660,30 @@ pub(crate) fn persist_settings(app: &tauri::AppHandle, settings: &Settings) -> R
 /// missed = 45 s), `is_webview_alive` returns `false` and the next
 /// `show_main_window` / tray click will recreate the window.
 ///
-/// Implementation: a single `AtomicI64` store — no lock, no allocation,
-/// nanosecond-level cost.
+/// Record liveness first. Sample the public run identifier without waiting
+/// on lifecycle work. A busy slot skips the hint for this heartbeat.
+#[cfg(not(target_os = "macos"))]
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-fn heartbeat(state: tauri::State<WebviewHealth>) {
+fn heartbeat(
+    state: tauri::State<WebviewHealth>,
+    core: tauri::State<CoreState>,
+) -> Option<kernel::commands::SessionHint> {
     state
         .last_heartbeat_ms
         .store(monotonic_ms(), Ordering::Relaxed);
+    let _start = core_manager::core::CORE_START_LOCK.try_lock().ok()?;
+    let slot = core.0.try_lock().ok()?;
+    kernel::commands::SessionHint::sample(&slot)
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn heartbeat(app: tauri::AppHandle) -> Option<kernel::commands::SessionHint> {
+    app.state::<WebviewHealth>()
+        .last_heartbeat_ms
+        .store(monotonic_ms(), Ordering::Relaxed);
+    kernel::commands::SessionHint::heartbeat(&app.state::<CoreState>()).await
 }
 
 #[tauri::command]
@@ -2762,12 +2880,12 @@ async fn rate_limited_unregister_shortcut(
 ///
 /// **No backend-side rate limiting** -- the frontend (`frontend-log.js`)
 /// already enforces a comprehensive limiter (50 non-error + 100 error
-/// entries per 5 s window with content-hash dedup). A previous 5 ms
+/// entries per 5 s window with category deduplication). A previous 5 ms
 /// minimum-interval limiter here dropped legitimate startup logs that
 /// arrived 1-2 ms apart (e.g. `get_settings` then `calling start_core`).
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
-fn write_frontend_log(level: String, source: String, message: String) -> Result<(), String> {
+fn write_frontend_log(level: String, source: String) -> Result<(), String> {
     use crate::backend_event::codes;
     let code = match source.as_str() {
         "notification" => codes::FRONTEND_NOTIFICATION,
@@ -2775,23 +2893,7 @@ fn write_frontend_log(level: String, source: String, message: String) -> Result<
         "rejection" => codes::FRONTEND_REJECTION,
         _ => codes::FRONTEND_CONSOLE,
     };
-    // Cap message length to prevent unbounded disk writes from oversized
-    // stack traces or stringified circular objects. 16 KiB is generous
-    // for any realistic log entry while protecting the log file.
-    // Use is_char_boundary to avoid panicking when the cutoff lands
-    // inside a multibyte UTF-8 character (e.g., CJK, emoji).
-    const MAX_MESSAGE_LEN: usize = 16 * 1024;
-    const TRUNCATION_SUFFIX: &str = "… [truncated]";
-    let capped_message = if message.len() > MAX_MESSAGE_LEN {
-        let mut end = MAX_MESSAGE_LEN - TRUNCATION_SUFFIX.len();
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}{}", &message[..end], TRUNCATION_SUFFIX)
-    } else {
-        message
-    };
-    crate::backend_event::write_frontend_log(&level, code, &capped_message);
+    crate::backend_event::write_frontend_log(&level, code);
     Ok(())
 }
 
@@ -2807,13 +2909,37 @@ fn get_app_version() -> String {
 /// user-change generation bump, so an in-flight fallback restore cannot
 /// overwrite the user's choice.
 #[tauri::command]
-async fn switch_global_node(app: tauri::AppHandle, name: String) -> Result<bool, String> {
-    core_manager::core::subscription::user_switch_global_node(&app, &name).await
+async fn switch_global_node(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    name: String,
+    run: kernel::commands::ExpectedRun,
+) -> Result<bool, String> {
+    use core_manager::core::subscription::{user_switch_global_node, GLOBAL_SWITCH_UNCONFIRMED};
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    let selection =
+        kernel::supervisor::federation::Selection::prepare(&app, &window, &run, "GLOBAL", &name)
+            .await?;
+    kernel::commands::write_bundled(
+        app,
+        window,
+        run,
+        GLOBAL_SWITCH_UNCONFIRMED,
+        move |owner, controller| {
+            speed_test::check_user_selection(owner, "GLOBAL", &name)?;
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            if let Some(guard) = &selection {
+                guard.confirm(controller, "GLOBAL", &name)?;
+            }
+            user_switch_global_node(controller, &name)
+        },
+    )
+    .await
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
-fn get_core_instance_revision(state: tauri::State<'_, MihomoState>) -> u64 {
+fn get_core_instance_revision(state: tauri::State<'_, CoreState>) -> u64 {
     backend_event::lock_best_effort(&state.0).instance_revision()
 }
 
@@ -2829,18 +2955,53 @@ fn get_core_instance_revision(state: tauri::State<'_, MihomoState>) -> u64 {
 #[tauri::command]
 async fn switch_mode(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    run: kernel::commands::ExpectedRun,
     mode: Option<String>,
+    global_target: Option<String>,
+    rule_carry: Option<kernel::control::RuleCarry>,
     clear_preference: Option<bool>,
 ) -> Result<String, String> {
     use core_manager::core::subscription::{profile_default_mode, user_switch_mode};
     let clear = clear_preference == Some(true);
     let target = if clear {
-        profile_default_mode(&app)
+        profile_default_mode(&app, &run).await?
     } else {
         mode.ok_or_else(|| "Missing mode".to_owned())?
     };
-    user_switch_mode(&app, &target, clear).await?;
-    Ok(target)
+    kernel::commands::write_bundled(
+        app,
+        window,
+        run,
+        "Mode switch outcome is unconfirmed",
+        move |owner, controller| {
+            use kernel::control::ModeRoute;
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            kernel::supervisor::federation::require_standalone(owner)?;
+            let selection = match (
+                target.as_str(),
+                global_target.as_deref(),
+                rule_carry.as_ref(),
+            ) {
+                ("global", requested, None) => Some(ModeRoute::Global(requested)),
+                ("rule", None, carry) => carry.map(ModeRoute::Rule),
+                ("direct", None, None) => None,
+                _ => return Err("Invalid selection for proxy mode".to_owned()),
+            };
+            match selection {
+                Some(ModeRoute::Global(Some(node))) => {
+                    speed_test::check_user_selection(owner, "GLOBAL", node)?;
+                }
+                Some(ModeRoute::Rule(carry)) => {
+                    speed_test::check_user_selection(owner, &carry.group, &carry.target)?;
+                }
+                _ => {}
+            }
+            user_switch_mode(owner, controller, &target, selection, clear)?;
+            Ok(target)
+        },
+    )
+    .await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2873,13 +3034,6 @@ fn set_ui_scale(app: tauri::AppHandle, scale: f64) -> Result<f64, String> {
 // This is a false positive — cargo build/clippy sets OUT_DIR correctly and compiles fine.
 #[allow(rust_analyzer::proc_macro_unresolved)]
 pub fn run() {
-    // An elevated relaunch (TUN on Windows) waits here for the instance it
-    // replaces, before the single-instance plugin would hand it back to it.
-    #[cfg(target_os = "windows")]
-    {
-        elevation::wait_for_replaced_instance();
-    }
-
     #[cfg(target_os = "linux")]
     {
         let has_dri_access = std::fs::read_dir("/dev/dri")
@@ -2955,8 +3109,7 @@ pub fn run() {
             CORE_CRASHED,
             "Application panicked, cleaning up child processes..."
         );
-        // Kill all mihomo processes on panic
-        crate::core_manager::kill_mihomo();
+        crate::kernel::supervisor::Supervisor::terminate_owned();
         default_panic(info);
     }));
 
@@ -2990,42 +3143,37 @@ pub fn run() {
     // Single instance detection.
     // Debug builds take the guard too: `tauri dev` shares the installed app's
     // identifier, so a dev launch next to a running Zephyr would share its
-    // settings, profiles, `core/run_config.yaml` and log file, and each start
-    // ends the other's core (kill_owned_cores). The two then reload each
+    // settings, profiles, `core/run_config.yaml` and log file. The two could reload each
     // other's profile into their cores. Quit the installed app to run dev.
     #[cfg(desktop)]
     {
-        // An elevated relaunch whose predecessor would not exit skips it: the
-        // plugin would hand this launch back to that instance.
+        // While Zephyr runs elevated the plugin can't see it from here.
         #[cfg(target_os = "windows")]
-        let single_instance = !elevation::predecessor_survived();
-        #[cfg(not(target_os = "windows"))]
-        let single_instance = true;
-        if single_instance {
-            // While Zephyr runs elevated the plugin can't see it from here.
-            #[cfg(target_os = "windows")]
-            elevation::forward_to_elevated_instance();
-            builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-                // Focus the existing window, or recreate it if the webview is dead.
-                show_or_recreate_main_window(app);
-                // Forward deep link arguments from the second instance to the first.
-                for arg in args {
-                    if deep_link::is_deep_link(&arg) {
-                        deep_link::emit_deep_link(app, &arg);
-                    }
-                }
-            }));
-        }
+        elevation::forward_to_elevated_instance();
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if app.try_state::<StartupPolicy>().is_none() {
+                return;
+            }
+            // Focus the existing window, or recreate it if the webview is dead.
+            show_or_recreate_main_window(app);
+            for arg in args.into_iter().filter(|arg| deep_link::is_deep_link(arg)) {
+                deep_link::emit_deep_link(app, &arg);
+            }
+        }));
     }
 
     builder = builder
-        .manage(MihomoState(Mutex::new(CoreData::new())))
+        .manage(CoreState(Mutex::new(CoreData::new())))
+        .manage(kernel::install::Installations::default())
+        .manage(kernel::prepared::Previews::default())
+        .manage(kernel::prepared::native::startup::Startup::default())
         .manage(TrayState::default())
         .manage(RateLimiter::new())
         .manage(ShortcutRegistry::default())
         .manage(WebviewHealth::default())
         .setup(|app| {
             backend_event::init_app_handle(app.handle());
+            kernel::supervisor::Supervisor::install(app.handle());
             core_event_bridge::install_core_event_bridge();
 
             // Set AppUserModelId on Windows so notifications show "Zephyr" instead of "Windows PowerShell"
@@ -3055,63 +3203,9 @@ pub fn run() {
             );
             // Initialize TUN mode flag from config (before tray init so icon is correct)
             let _ = init_tun_mode_from_config(app.handle());
-            let paths = core_manager::resolve_app_paths(app.handle())?;
             let config_dir = paths.app_data_dir;
-            let settings_file = config_dir.join("settings.json");
-            // True only when settings.json parsed: every defaults fallback
-            // (unreadable, corrupt or missing file) says nothing about the
-            // profiles on disk, and its `encrypt_configs: false` must not
-            // decrypt them in the startup batch below.
-            let mut settings_authoritative = false;
-            let settings = if settings_file.exists() {
-                match fs::read_to_string(&settings_file) {
-                    Ok(content) => {
-                        // Deserialize to Value first, then convert to Settings.
-                        // This allows migrate_settings to handle schema upgrades
-                        // even if a future breaking change would prevent direct
-                        // deserialization into Settings.
-                        match serde_json::from_str::<serde_json::Value>(&content) {
-                            Ok(v) => match serde_json::from_value::<Settings>(v) {
-                                Ok(s) => {
-                                    settings_authoritative = true;
-                                    migrate_settings(s, &settings_file)
-                                }
-                                Err(e) => handle_corrupt_settings(&settings_file, e),
-                            },
-                            Err(e) => handle_corrupt_settings(&settings_file, e),
-                        }
-                    }
-                    Err(e) => {
-                        // Read failure (transient I/O, permission, etc.) — do
-                        // NOT treat as corruption. Return defaults without
-                        // touching the file so the user's settings survive.
-                        eprintln!("[Settings] Failed to read settings.json: {e}");
-                        Settings {
-                            close_to_tray: true,
-                            log_retention_days: default_log_retention_days(),
-                            log_max_file_mb: default_log_max_file_mb(),
-                            copy_env_format: default_copy_env_format(),
-                            schema_version: CURRENT_SCHEMA_VERSION,
-                            ..Default::default()
-                        }
-                    }
-                }
-            } else {
-                Settings {
-                    close_to_tray: true, // 默认开启
-                    ui_scale: 1.0,
-                    log_retention_days: default_log_retention_days(),
-                    log_max_file_mb: default_log_max_file_mb(),
-                    copy_env_format: default_copy_env_format(),
-                    schema_version: CURRENT_SCHEMA_VERSION,
-                    ..Default::default()
-                }
-            };
-
-            // Run automatic settings migration if needed
-            let migrated_settings = migrate_settings(settings, &settings_file);
-
-            app.manage(SettingsState(Arc::new(Mutex::new(migrated_settings))));
+            // First-run defaults cannot authorize decrypting existing profiles.
+            let settings_authoritative = app.state::<StartupPolicy>().authoritative;
 
             // Move an older install's Run entry onto the logon task.
             #[cfg(target_os = "windows")]
@@ -3129,39 +3223,21 @@ pub fn run() {
 
             // Initialize app log writer if log persistence is enabled
             {
+                use core_manager::core::log_writer::{cleanup_old_logs, LogSource};
                 let settings_state = app.state::<SettingsState>();
                 let guard = settings_state
                     .0
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let retention_days = guard.log_retention_days;
                 if guard.log_app_enabled {
-                    let app_log_dir = config_dir.join("logs").join("app");
-                    let app_log_dir_clone = app_log_dir.clone();
-                    let retention_days = guard.log_retention_days;
-                    std::thread::spawn(move || {
-                        core_manager::core::log_writer::cleanup_old_logs(
-                            &app_log_dir_clone,
-                            retention_days,
-                        );
-                    });
-                    backend_event::init_app_log_writer(app_log_dir, guard.log_max_file_mb);
+                    let root = config_dir.clone();
+                    std::thread::spawn(move || cleanup_old_logs(&root, LogSource::App, retention_days));
+                    backend_event::init_app_log_writer(config_dir.clone(), guard.log_max_file_mb);
                 }
                 if guard.log_core_enabled {
-                    let retention_days = guard.log_retention_days;
-                    if let Some(core_log_dir) =
-                        core_manager::core::core_process::resolve_safe_logs_subdir(
-                            &config_dir,
-                            &["logs", "core"],
-                            true,
-                        )
-                    {
-                        std::thread::spawn(move || {
-                            core_manager::core::log_writer::cleanup_old_logs(
-                                &core_log_dir,
-                                retention_days,
-                            );
-                        });
-                    }
+                    let root = config_dir.clone();
+                    std::thread::spawn(move || cleanup_old_logs(&root, LogSource::Core, retention_days));
                     core_manager::core::LOG_CORE_ENABLED
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -3180,15 +3256,9 @@ pub fn run() {
                     );
                 });
             }
-            // The relaunch wait ran before logging existed: log what it did now.
+            // The single-instance plugin's window exists by now.
             #[cfg(target_os = "windows")]
-            crate::elevation::log_forced_replacement();
-            // The single-instance plugin's window exists by now (unless it was
-            // left out because the replaced instance survived).
-            #[cfg(target_os = "windows")]
-            if !crate::elevation::predecessor_survived() {
-                crate::elevation::allow_forwarding_from_unelevated();
-            }
+            crate::elevation::allow_forwarding_from_unelevated();
 
             // `patch_settings` persists `encrypt_configs` before it transforms the
             // profiles, so a crash or a failed write in that batch leaves files in
@@ -3243,12 +3313,15 @@ pub fn run() {
 
             // Initialize Prism Engine extension
             app.manage(prism::PrismState::new(app.handle()));
+            kernel::prepared::native::startup::begin(app.handle(), settings_authoritative);
 
             // Start subscription auto-update scheduler (each sub has its own interval in metadata)
             let scheduler_state = start_scheduler(app.handle().clone());
             app.manage(scheduler_state);
 
             // Start Network Change Coordinator (SSID/interface monitoring & single-flight auto-apply)
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            core_manager::core::resume::install(app.handle());
             let coordinator_handle = network_coordinator::start_coordinator(app.handle());
             app.manage(coordinator_handle);
 
@@ -3601,14 +3674,44 @@ pub fn run() {
             speed_test::unlock_check_generation,
             speed_test::commands::lookup_exit_ip_cancel,
             get_portable_mode,
+            service_mode::get_tun_service_status,
+            find_reserved_core_arg,
+            service_mode::install_tun_service,
+            service_mode::uninstall_tun_service,
             get_flatpak_mode,
             set_ui_scale,
+            kernel::commands::get_kernel_info,
+            kernel::prepared::native::startup::release_disconnect_requirement,
+            kernel::prepared::native::startup::restore_disconnect_protection,
+            kernel::prepared::native::startup::accept_ordinary_start,
+            core_manager::core::kernel_preference::set_kernel_preference,
+            kernel::commands::get_kernel_session,
+            kernel::commands::balancer::kernel_balancer,
+            kernel::prepared::kernel_refresh,
+            kernel::install::list_kernels,
+            kernel::install::check_kernel_update,
+            kernel::install::install_kernel,
+            kernel::install::cancel_kernel_install,
+            kernel::install::uninstall_kernel,
+            kernel::prepared::check::preflight_kernel,
+            kernel::prepared::probe_kernel,
+            kernel::prepared::preview_native_kernel,
+            kernel::prepared::preflight_native_kernel,
+            kernel::prepared::diagnostics::kernel_diagnostics,
+            kernel::prepared::native::activate_native_kernel,
+            kernel::prepared::switch_kernel,
+            kernel::prepared::undo_kernel_switch,
+            kernel::prepared::activate_kernel_profile,
+            kernel::prepared::switch_bundled_tun,
+            kernel::prepared::cancel_kernel_preflight,
             start_core,
             stop_core,
             list_configs,
+            core_manager::core::config_manager::analyze_profile_kernels,
             update_config_url,
             update_subscription_interval,
             update_subscription_ua,
+            update_subscription_fetch_as,
             update_subscription_private_network,
             download_sub,
             download_sub_batch,
@@ -3653,23 +3756,16 @@ pub fn run() {
             update_client,
             notices::fetch_notices,
             fetch_text,
-            restart_core_as_root_cmd,
+            core_manager::core::tun_manager::restart_core_as_root_cmd,
             set_tun_enabled,
             core_manager::core::tun_manager::apply_runtime_tun,
-            record_tun_enabled,
+            core_manager::core::tun_manager::record_tun_enabled,
+            core_manager::core::tun_manager::reset_hosted_tun,
             kill_all_mihomo_as_root_cmd,
             disable_tun_cmd,
             grant_linux_tun_permission,
             elevation::is_process_elevated,
-            elevation::can_elevate_as_self,
-            service_mode::can_run_tun,
-            service_mode::get_tun_privilege,
-            core_manager::core::core_process::find_reserved_core_arg,
-            service_mode::get_tun_service_status,
-            service_mode::install_tun_service,
-            service_mode::uninstall_tun_service,
             deep_link::take_pending_deep_links,
-            elevation::restart_as_admin_cmd,
             core_manager::core::tun_manager::apply_windows_tcp_optimizations,
             // Network Optimization commands
             core_manager::core::network_optim::apply_network_optimizations,
@@ -3818,6 +3914,24 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
+    let paths = loop {
+        match core_manager::resolve_app_paths(app.handle()) {
+            Ok(paths) => break paths,
+            Err(_)
+                if retry_settings(
+                    "Cannot locate the Zephyr data directory. Check permissions.",
+                ) => {}
+            Err(_) => return,
+        }
+    };
+    let settings_file = paths.app_data_dir.join("settings.json");
+    let Some((policy, settings)) = admit_startup(&settings_file, retry_settings) else {
+        return;
+    };
+    let migrated = migrate_settings(settings, &settings_file);
+    app.manage(SettingsState(Arc::new(Mutex::new(migrated))));
+    app.manage(policy);
+
     app.run(move |handle, event| {
         match event {
             tauri::RunEvent::ExitRequested { api, .. } => {
@@ -3850,11 +3964,8 @@ pub fn run() {
                 // restart): the system proxy is turned off before the core
                 // goes, or it stays on toward a closed port until Zephyr runs
                 // again. Zephyr keeps owning it, so the next start turns it
-                // back on, as after the administrator relaunch. A quit or a
-                // relaunch set the exit flag before this and has already dealt
-                // with the proxy (the relaunch can leave it on on purpose):
-                // that is left as it is. The flag first: a restore still in
-                // flight must not turn the proxy back on.
+                // back on. An explicit quit already handled the proxy. Set the
+                // flag first so an in-flight restore cannot turn it back on.
                 #[cfg(target_os = "windows")]
                 {
                     webview_recovery::stop_watchdog();
@@ -3862,9 +3973,7 @@ pub fn run() {
                         .try_state::<ExplicitExitFlag>()
                         .is_some_and(|flag| flag.0.swap(true, std::sync::atomic::Ordering::SeqCst));
                     if !explicit {
-                        if let Err(e) =
-                            sys_proxy::suspend_sys_proxy(handle, sys_proxy::SuspendFor::Exit)
-                        {
+                        if let Err(e) = sys_proxy::suspend_sys_proxy(handle) {
                             emit_warn!(
                                 System,
                                 SYS_PROXY_FAILED,
@@ -3910,21 +4019,18 @@ pub fn run() {
                 }
             }
             tauri::RunEvent::Resumed => {
-                // System woke up from sleep. The mihomo core's TCP connections
-                // are likely stale or dead. Spawn an async task to:
-                // 1. Probe the core API (health check).
-                // 2. If unreachable, restart the core with the last-known config.
-                let app_handle = handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    handle_system_resume(&app_handle).await;
-                });
+                crate::kernel::supervisor::network::invalidate();
+                handle_system_resume(handle);
             }
             // macOS hands `clash://` links to the running app (or to the one
             // it is launching) as an Apple event rather than as arguments.
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Opened { urls } => {
                 let mut opened = false;
-                for url in urls.iter().filter(|url| url.scheme() == "clash") {
+                for url in urls
+                    .iter()
+                    .filter(|url| deep_link::is_deep_link(url.as_str()))
+                {
                     deep_link::emit_deep_link(handle, url.as_str());
                     opened = true;
                 }
@@ -3948,43 +4054,8 @@ pub fn run() {
     });
 }
 
-/// Handle system resume from sleep.
-///
-/// After waking from sleep, the mihomo core's TCP connections are often stale
-/// or dead. This function:
-/// 1. Reads the last-known core port from `MihomoState`.
-/// 2. Probes the core API with an authenticated `GET /version`.
-/// 3. If it does not answer after 3 attempts (each up to 6 s, 1 s apart:
-///    about 20 s at most), restarts the core using the last-known config
-///    path and custom args.
-///
-/// All steps emit backend events so the frontend can show status.
-async fn handle_system_resume(app: &tauri::AppHandle) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-
-    /// Guard: prevents concurrent resume handlers from racing.
-    /// Multiple `Resumed` events can fire in rapid succession on some OSes.
-    static RESUME_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-    if RESUME_IN_PROGRESS.swap(true, Ordering::SeqCst) {
-        return; // Another resume handler is already running.
-    }
-
-    /// Drop guard: resets the flag when the handler completes (or panics).
-    struct ResumeGuard;
-    impl Drop for ResumeGuard {
-        fn drop(&mut self) {
-            RESUME_IN_PROGRESS.store(false, Ordering::SeqCst);
-        }
-    }
-    let _guard = ResumeGuard;
-
-    crate::emit_info!(
-        System,
-        SYS_RESUMED_HEALTH_CHECK,
-        "System resumed from sleep — checking core health"
-    );
-
+/// Notify the coordinator separately from the generation-bound health check.
+fn handle_system_resume(app: &tauri::AppHandle) {
     // Notify Network Change Coordinator that system woke from sleep.
     // Use try_notify (non-blocking) so a full channel cannot delay the
     // subsequent resume health check.
@@ -4008,123 +4079,6 @@ async fn handle_system_resume(app: &tauri::AppHandle) {
             }
         }
     }
-
-    // A stop the user makes from here on (the page, the tray) is kept: the
-    // restart below is skipped once one happened.
-    let stops_before = core_manager::core::core_process::user_stop_count();
-
-    // Read the last-known core port, secret and start time from MihomoState.
-    let (port, secret, started_at) = {
-        let state = app.state::<MihomoState>();
-        let guard = state
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            guard.last_port(),
-            guard.last_secret().to_owned(),
-            guard.started_at(),
-        )
-    };
-
-    let Some(core_port) = port else {
-        // Core was never started — nothing to do.
-        return;
-    };
-
-    // Probe: an authenticated `GET /version`, 3 attempts with 1s delay.
-    // Each attempt gives up after 6 s, so a core the OS still accepts
-    // connections for but that is frozen (common after sleep/wake) does not
-    // hang the check, and another service on the port does not pass it.
-    let mut healthy = false;
-    for i in 0..3 {
-        if core_manager::core::core_process::core_api_answers(core_port, &secret).await {
-            healthy = true;
-            break;
-        }
-        // Skip the sleep on the final iteration to reduce restart downtime.
-        if i < 2 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    }
-
-    if healthy {
-        crate::emit_info!(
-            System,
-            SYS_RESUMED_CORE_HEALTHY,
-            "Core health check passed after resume — no action needed"
-        );
-        return;
-    }
-
-    // A restart made while the probe ran (a profile switch or a restart of
-    // the same profile from the page) already replaced the core. The restart
-    // below tells by the start time once it holds the start lock, so a start
-    // still running now is not undone either, and a replacement that has
-    // exited since is restarted.
-    let superseded = || {
-        crate::emit_info!(
-            System,
-            SYS_RESUMED_CORE_HEALTHY,
-            "Core was restarted while it was checked after resume — no action needed"
-        );
-    };
-
-    // Core is unresponsive — restart it.
-    // start_core_inner already handles stopping the old core process
-    // via spawn_blocking internally, so no manual stop is needed here.
-    crate::emit_warn!(
-        System,
-        SYS_RESUMED_CORE_RESTART,
-        "Core unresponsive after resume — restarting"
-    );
-
-    // Restart with the profile and arguments the core was last started
-    // with, read once the start lock is held: a start still running may fail
-    // and leave this core unresponsive, so it waits for that start; the start
-    // time then tells whether it replaced the core, and a replacement that
-    // has since exited is restarted as it was, not as this check found it.
-    let state = app.state::<MihomoState>();
-    // On success, start_core_locked already notifies the coordinator with a
-    // Manual event, so no duplicate notification is needed here.
-    match Box::pin(core_manager::core::core_process::start_core_after_pending(
-        app.clone(),
-        state,
-        Some(true), // Force restart: the old process may still be alive but unresponsive
-        Some(started_at),
-        Some(stops_before),
-    ))
-    .await
-    {
-        // The page follows it like any restart it made itself: the new
-        // secret, overrides re-applied, delays of the old instance dropped.
-        Ok(result) => crate::backend_event::emit_to_main(
-            app,
-            "core-restarted-after-resume",
-            serde_json::json!({
-                "port": result.port,
-                "secret": result.secret,
-                "active_config": result.active_config,
-            }),
-        ),
-        Err(e) if e == core_manager::core::core_process::CORE_START_SUPERSEDED => superseded(),
-        Err(e)
-            if e == core_manager::core::core_process::CORE_STOPPED_MEANWHILE
-                || e == core_manager::core::core_process::CORE_STOPPED_BEFORE_START
-                || e == core_manager::core::core_process::CORE_STILL_STOPPING =>
-        {
-            crate::emit_info!(
-                System,
-                SYS_RESUMED_CORE_HEALTHY,
-                "Core was stopped while it was checked after resume — not restarting it"
-            );
-        }
-        Err(e) => crate::emit_error!(
-            System,
-            SYS_RESUMED_CORE_RESTART,
-            "Failed to restart core after resume: {e}"
-        ),
-    }
 }
 
 #[cfg(test)]
@@ -4132,6 +4086,117 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    #[cfg(unix)]
+    fn broken_policy_link_is_not_a_first_run() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let link = dir.path().join("settings.json");
+        std::os::unix::fs::symlink("missing-policy", &link)?;
+        assert!(startup_settings(&link).is_err());
+        assert_eq!(fs::read_link(link)?, Path::new("missing-policy"));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_admission_exits_or_retries_without_defaulting_a_broken_policy() -> std::io::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        let damaged = b"{\"private\":\"do-not-display\",";
+        fs::write(&path, damaged)?;
+        let mut prompts = 0;
+        let exit = admit_startup(&path, |message| {
+            assert!(message.starts_with("Invalid settings.json"));
+            assert!(!message.contains("do-not-display"));
+            prompts += 1;
+            false
+        });
+        assert!(exit.is_none());
+        assert_eq!(prompts, 1);
+        assert_eq!(fs::read(&path)?, damaged);
+
+        let restored = serde_json::to_vec(&Settings {
+            protect_during_disconnect: Some(true),
+            ..Default::default()
+        })?;
+        let admitted = admit_startup(&path, |message| {
+            prompts += 1;
+            match prompts {
+                2 => fs::remove_file(&path).unwrap(),
+                3 => {
+                    assert!(message.starts_with("Missing settings.json"));
+                    fs::write(&path, &restored).unwrap();
+                }
+                _ => panic!("unexpected repair request"),
+            }
+            true
+        });
+        assert!(matches!(admitted, Some((policy, settings))
+            if policy.authoritative && settings.requires_system_guard()));
+        assert_eq!(fs::read(&path)?, restored);
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_protection_distinguishes_missing_from_explicit_policy() {
+        let mut doc = serde_json::to_value(Settings::default()).unwrap();
+        assert!(doc.get("protect_during_disconnect").is_none());
+        for stored in [None, Some(false), Some(true)] {
+            if let Some(value) = stored {
+                doc["protect_during_disconnect"] = value.into();
+            }
+            let policy: Settings = serde_json::from_value(doc.clone()).unwrap();
+            assert_eq!(policy.protect_during_disconnect, stored);
+            assert_eq!(policy.requires_system_guard(), stored == Some(true));
+            assert_eq!(
+                policy.check_tun_outbound(),
+                stored != Some(false) && cfg!(any(windows, target_os = "macos"))
+            );
+            let mut enabled = policy.clone();
+            enabled.tun_enabled = Some(true);
+            assert_eq!(
+                enabled.requires_system_guard(),
+                stored.unwrap_or(cfg!(any(windows, target_os = "macos", target_os = "linux")))
+            );
+            assert_eq!(serde_json::to_value(policy).unwrap(), doc);
+        }
+        doc["protect_during_disconnect"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Settings>(doc).is_err());
+    }
+
+    #[test]
+    fn startup_never_resets_unreadable_or_ambiguous_policy() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        assert!(matches!(startup_settings(&path), Ok(None)));
+        let strict = Settings {
+            protect_during_disconnect: Some(true),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&strict)?;
+        fs::write(&path, &json)?;
+        assert!(matches!(startup_settings(&path), Ok(Some(s)) if s.requires_system_guard()));
+        let duplicate = json.replacen('{', r#"{"protect_during_disconnect":false,"#, 1);
+        for invalid in [duplicate.as_str(), r#"{"protect_during_disconnect":true,"#] {
+            fs::write(&path, invalid)?;
+            assert!(startup_settings(&path).is_err());
+            assert_eq!(fs::read_to_string(&path)?, invalid);
+        }
+        assert!(startup_settings(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_federation_requires_an_explicit_opt_out() -> Result<(), serde_json::Error> {
+        let mut raw = serde_json::to_value(Settings::default())?;
+        assert!(serde_json::from_value::<Settings>(raw.clone())?.federation_enabled());
+        raw.as_object_mut().unwrap().remove("node_federation");
+        assert!(serde_json::from_value::<Settings>(raw.clone())?.federation_enabled());
+        raw["node_federation"] = false.into();
+        assert!(!serde_json::from_value::<Settings>(raw)?.federation_enabled());
+        Ok(())
+    }
 
     #[test]
     fn full_save_keeps_choices_written_since_its_read() {
@@ -4146,12 +4211,19 @@ mod tests {
             ui_scale: 1.25,
             ..Settings::default()
         };
+        current.kernel.kind = zephyr_kernel::KernelKind::SingBox;
+        current.node_federation = Some(false);
+        current.protect_during_disconnect = Some(true);
+        next.node_federation = Some(true);
         current.last_config = Some("b.yaml".to_owned());
         next.last_proxy_selection
             .insert("a.yaml".to_owned(), "old".to_owned());
         next.last_config = Some("a.yaml".to_owned());
         current.subscription_user_agent = Some("clash-verge/v2".to_owned());
         keep_backend_owned(&mut next, &current);
+        assert_eq!(next.kernel, current.kernel);
+        assert_eq!(next.node_federation, current.node_federation);
+        assert!(next.requires_system_guard());
         assert_eq!(next.last_config.as_deref(), Some("b.yaml"));
         assert_eq!(
             next.subscription_user_agent.as_deref(),
@@ -4168,6 +4240,35 @@ mod tests {
             Some("Main")
         );
         assert!((next.ui_scale - 1.25).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn settings_v2_migration_pins_legacy_args_to_mihomo() {
+        let directory = tempfile::tempdir().expect("temporary settings directory");
+        let path = directory.path().join("settings.json");
+        let settings = Settings {
+            schema_version: 1,
+            custom_args: [
+                "-ext-ui",
+                " ",
+                "-m",
+                "--SECRET=x",
+                "--log-level",
+                "debug",
+                "-d",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..Settings::default()
+        };
+        let migrated = migrate_settings(settings, &path);
+        assert_eq!(migrated.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(migrated.kernel, zephyr_kernel::KernelSelection::MIHOMO);
+        assert_eq!(
+            migrated.kernel_args.get(&zephyr_kernel::KernelKind::Mihomo),
+            Some(&vec!["--log-level".to_owned(), "debug".to_owned()])
+        );
+        assert_eq!(migrated.custom_args, vec!["--log-level", "debug"]);
     }
 
     #[test]

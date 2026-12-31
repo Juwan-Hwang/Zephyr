@@ -28,7 +28,17 @@ const memory = await import('./proxy-memory.js');
 describe('switchToConfig', () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        api.restartCore.mockResolvedValue({ secret: 's', port: 9090, active_config: 'b.yaml' });
+        api.restartCore.mockResolvedValue({ run: { session: 'current', instance: 2, apply: 1 }, active_config: 'b.yaml' });
+    });
+
+    it('keeps traffic and profile ownership intact when preflight refuses the switch', async () => {
+        api.restartCore.mockRejectedValueOnce(new Error('candidate rejected'));
+        await expect(switchToConfig('b.yaml')).rejects.toThrow('candidate rejected');
+        expect(api.abortLatencyTests).toHaveBeenCalledOnce();
+        expect(api.closeAllConnections).not.toHaveBeenCalled();
+        expect(api.invoke).not.toHaveBeenCalledWith('update_last_config', expect.anything());
+        expect(prism.rebuild).not.toHaveBeenCalled();
+        expect(memory.restoreProxySelectionResult).not.toHaveBeenCalled();
     });
 
     it('treats a failed save of the active profile as a warning, not a failed switch', async () => {
@@ -54,14 +64,14 @@ describe('switchToConfig', () => {
         await switchToConfig('b.yaml');
         const { fetchProxyGroups } = await import('./proxy-groups.js');
         fetchProxyGroups.mockResolvedValueOnce({ current: 'HK', uiGroupName: 'Main' });
-        api.restartCore.mockResolvedValue({ secret: 's', port: 9090, active_config: 'c.yaml' });
+        api.restartCore.mockResolvedValue({ run: { session: 'current', instance: 2, apply: 1 }, active_config: 'c.yaml' });
         await switchToConfig('c.yaml');
         expect(memory.saveProxySelection).toHaveBeenCalledWith('b.yaml', { node: 'HK', group: 'Main' });
     });
 
     it('restores no saved selection onto the minimal config when the profile fails to load', async () => {
         api.invoke.mockResolvedValue(null);
-        api.restartCore.mockResolvedValue({ secret: 's', port: 9090, active_config: null });
+        api.restartCore.mockResolvedValue({ run: { session: 'current', instance: 2, apply: 1 }, active_config: null });
         const result = await switchToConfig('b.yaml');
         expect(result.fallbackOccurred).toBe(true);
         expect(memory.restoreProxySelectionResult).toHaveBeenCalledWith('');
@@ -81,5 +91,6 @@ describe('switchToConfig', () => {
         api.invoke.mockResolvedValue(null);
         await switchToConfig('b.yaml');
         expect(notify).not.toHaveBeenCalled();
+        expect(api.closeAllConnections).not.toHaveBeenCalled();
     });
 });

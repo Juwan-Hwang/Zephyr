@@ -13,7 +13,7 @@
  * @module ui/settings/webrtc-protection
  */
 
-import { closeAllConnections } from '../../api.js';
+import { closeAllConnections } from '../../kernel-client.js';
 import { t } from '../../i18n.js';
 import { settingsLogger } from '../../utils/logger.js';
 import { createSerialQueue } from '../../utils/sequential.js';

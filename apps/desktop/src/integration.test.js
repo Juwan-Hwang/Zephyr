@@ -17,9 +17,50 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, it, expect } from 'vitest';
+import { beforeAll, describe, it, expect } from 'vitest';
 import { COMMANDS, PRISM, RULE } from '@zephyr/shared';
 import { translations } from './i18n.js';
+
+const srcDir = path.dirname(fileURLToPath(import.meta.url));
+const srcTauriDir = path.resolve(srcDir, '../src-tauri/src');
+const libSource = fs.readFileSync(path.join(srcTauriDir, 'lib.rs'), 'utf8');
+
+/** @param {string} dir @param {'.rs' | '.js'} ext @returns {string[]} */
+function sourcePaths(dir, ext) {
+    const paths = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+            if (ext === '.js' && ['node_modules', 'src-tauri'].includes(entry.name)) continue;
+            paths.push(...sourcePaths(full, ext));
+        } else if (entry.name.endsWith(ext) && !entry.name.endsWith('.test.js')) {
+            paths.push(full);
+        }
+    }
+    return paths;
+}
+
+// The IPC and event checks inspect the same backend. Bound open files even
+// on slow or remote worktrees, and keep each file separate for the lexer.
+/** @param {string} dir @param {'.rs' | '.js'} ext */
+async function readSources(dir, ext) {
+    const paths = sourcePaths(dir, ext);
+    /** @type {Map<string, string>} */
+    const sources = new Map();
+    for (let i = 0; i < paths.length; i += 8) {
+        await Promise.all(paths.slice(i, i + 8).map(async file => {
+            const name = path.relative(dir, file);
+            sources.set(name, name === 'lib.rs' ? libSource : await fs.promises.readFile(file, 'utf8'));
+        }));
+    }
+    return sources;
+}
+
+/** @type {Map<string, string>} */
+let backendSources;
+beforeAll(async () => {
+    backendSources = await readSources(srcTauriDir, '.rs');
+});
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  1. Backend → Frontend IPC Command Contract
@@ -33,7 +74,6 @@ import { translations } from './i18n.js';
 // fail at runtime with "command not found".
 
 describe('Backend ↔ Frontend IPC command contract', () => {
-    const srcTauriDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src-tauri/src');
 
     /**
      * `source` with Rust comments (nested block comments included) and the
@@ -157,7 +197,6 @@ describe('Backend ↔ Frontend IPC command contract', () => {
         'script_execute_write',
     ]);
 
-    const libSource = fs.readFileSync(path.join(srcTauriDir, 'lib.rs'), 'utf8');
     const backendCommands = registeredCommands(libSource);
     const backendSet = new Set(backendCommands);
     const frontendSet = new Set(commandValues(COMMANDS));
@@ -196,24 +235,25 @@ describe('Backend ↔ Frontend IPC command contract', () => {
         ]);
     });
 
+    /** @param {string} source */
+    function renamesCommand(source) {
+        return source.includes('command') && source.includes('rename')
+            && /#\[\s*(?:tauri\s*::\s*)?command\s*\([^)]*\brename\s*=/.test(codeOnly(source));
+    }
+
+    it('detects renames across comments without matching literals or rename_all', () => {
+        expect(renamesCommand('#[tauri::command(/* note */ rename = "other")]')).toBe(true);
+        expect(renamesCommand('#[command(\nrename="other")]')).toBe(true);
+        expect(renamesCommand('#[command(rename_all="camelCase")]')).toBe(false);
+        expect(renamesCommand('let text = r#"#[command(rename="other")]"#;')).toBe(false);
+    });
+
     it('no command is renamed away from its function name', () => {
         // The parser maps a registration to its function name; a renamed
         // command would need the parser to follow the rename.
-        /** @type {string[]} */
-        const renamed = [];
-        /** @param {string} dir */
-        const walk = (dir) => {
-            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-                const full = path.join(dir, entry.name);
-                if (entry.isDirectory()) walk(full);
-                else if (entry.name.endsWith('.rs')
-                    && /#\[\s*(?:tauri\s*::\s*)?command\s*\([^)]*\brename\s*=/.test(codeOnly(fs.readFileSync(full, 'utf8')))) {
-                    renamed.push(path.relative(srcTauriDir, full));
-                }
-            }
-        };
-        walk(srcTauriDir);
-        expect(renamed).toEqual([]);
+        expect(backendSources.has('lib.rs')).toBe(true);
+        const renamed = [...backendSources].filter(([, source]) => renamesCommand(source)).map(([file]) => file);
+        expect(renamed.sort()).toEqual([]);
     });
 
     it('every backend command has a matching COMMANDS entry', () => {
@@ -653,35 +693,21 @@ describe('Backend emit ↔ Frontend listen event contract', () => {
 
     // The lists above are kept by hand: check each entry against the code, so
     // a listener or emitter that is removed or renamed fails here.
-    const sourceFiles = (/** @type {string} */ dir, /** @type {RegExp} */ ext) => {
-        /** @type {string[]} */
-        const out = [];
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-            const full = path.join(dir, entry.name);
-            if (entry.isDirectory()) {
-                if (entry.name !== 'node_modules' && entry.name !== 'src-tauri') out.push(...sourceFiles(full, ext));
-            } else if (ext.test(entry.name) && !/\.test\.js$/.test(entry.name)) {
-                out.push(fs.readFileSync(full, 'utf8'));
-            }
-        }
-        return out;
-    };
-    const srcDir = path.dirname(fileURLToPath(import.meta.url));
-
-    it('every listed frontend event is still listened to in the frontend code', () => {
-        const code = sourceFiles(srcDir, /\.js$/).join('\n');
+    it('every listed frontend event is still listened to in the frontend code', async () => {
+        const sources = await readSources(srcDir, '.js');
+        const code = [...sources.values()].join('\n');
         const missing = frontendListenedEvents.filter((e) => !new RegExp(`listen\\(\\s*['"\`]${e}['"\`]`).test(code));
         expect(missing).toEqual([]);
     });
 
     it('every listed backend event is still emitted by the backend code', () => {
-        const code = sourceFiles(path.join(srcDir, '..', 'src-tauri', 'src'), /\.rs$/).join('\n');
+        const code = [...backendSources.values()].join('\n');
         const missing = backendEmittedEvents.filter((e) => !code.includes(`"${e}"`));
         expect(missing).toEqual([]);
     });
 
     it('emits diagnostic invalidation from the confirmed reload notifier', () => {
-        const code = fs.readFileSync(path.join(srcDir, '..', 'src-tauri', 'src', 'speed_test.rs'), 'utf8');
+        const code = backendSources.get('speed_test.rs') ?? '';
         expect(code).toMatch(/const INVALIDATED_EVENT:\s*&str\s*=\s*"diagnostics-invalidated"/);
         const notifier = code.match(/fn notify_reloaded\([^)]*\)\s*\{([\s\S]*?)^\}/m)?.[1];
         expect(notifier).toMatch(/app\.emit\(\s*INVALIDATED_EVENT\s*,/);
@@ -921,11 +947,7 @@ describe('Rust Settings struct ↔ Frontend settings.xxx field contract', () => 
     it('every listed Rust field is still declared in lib.rs', () => {
         // The list above is kept by hand: a field renamed or dropped in Rust
         // must fail here, not pass against a stale copy.
-        const libRs = fs.readFileSync(
-            path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src-tauri/src/lib.rs'),
-            'utf8',
-        );
-        const settingsStruct = libRs.match(/(?:pub\s+)?struct Settings\s*\{([\s\S]*?)^\}/m)?.[1];
+        const settingsStruct = libSource.match(/(?:pub\s+)?struct Settings\s*\{([\s\S]*?)^\}/m)?.[1];
         expect(settingsStruct).toBeDefined();
         const declared = new Set([...(settingsStruct ?? '').matchAll(/^\s+(?:pub(?:\([a-z]+\))?\s+)?([a-z][a-z0-9_]*):\s/gm)].map((m) => m[1]));
         const stale = rustSettingsFields.filter((f) => !declared.has(f));

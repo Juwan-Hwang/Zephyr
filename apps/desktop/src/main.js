@@ -38,18 +38,12 @@ import {
   getCurrentWindow,
   invoke,
   listen,
-  setBaseUrl,
-  setSecret,
-  setCoreReachable,
-  noteCoreReplaced,
+  attachStartedCore,
   setLatencyTestUrl,
 } from './api.js';
+import { connectTraffic, ownsResume, resumedSession, refreshKernelSession, reconcileKernelSession, releaseDisconnectRequirement, acceptOrdinaryStart } from './kernel-client.js';
 import {
-  setBaseUrl as setWsBaseUrl,
-  setSecret as setWsSecret,
-  connectTraffic,
-} from './websocket.js';
-import {
+  t,
   translations,
   applyTranslations,
 } from './i18n.js';
@@ -82,7 +76,7 @@ import { initPlugins } from './ui/plugins.js';
 import { initModeSelector } from './ui/modes.js';
 import { initConsoleHome, activateConsole, deactivateConsole } from './ui/console-home.js';
 import { initUnlockEntries } from './ui/unlock/entry.js';
-import { initTunToggle } from './ui/tun.js';
+import { initTunToggle, requestWindowsTunService } from './ui/tun.js';
 import { initDnsRewriteToggle } from './ui/dns.js';
 import { initHomeNodePicker, switchNodeFromHome } from './ui/home-node-picker.js';
 import { initHomeStats } from './ui/home-stats.js';
@@ -102,7 +96,8 @@ import { initProxyToggle, refreshSysProxyStatus } from './ui/sysproxy.js';
 import { initWindowControls } from './ui/window-controls.js';
 import { initDeepLink } from './ui/deep-link.js';
 import { sendOSNotification } from './ui/os-notification.js';
-import { showCoreStartError, hideCoreStartError } from './ui/core-error.js';
+import { showCoreStartError, hideCoreStartError, PROTECTION_UNAVAILABLE, HOST_REQUIRED, startupDecision } from './ui/core-error.js';
+import { initKernelExtensions } from './ui/kernel/extensions.js';
 import { initNoSubscriptionState } from './ui/no-subscription.js';
 import { initGlobalShortcut, registerDefaultShortcuts, initShortcutSettings } from './ui/global-shortcut.js';
 import { bind } from './ui/bind.js';
@@ -206,6 +201,8 @@ function initReactiveBindings() {
   appStore.subscribe('isSysProxyEnabled', () => { updateTrayStatus().catch(() => {}); updateTrayMenu().catch(() => {}); });
   appStore.subscribe('isTunEnabled', () => { updateTrayStatus().catch(() => {}); updateTrayMenu().catch(() => {}); });
   appStore.subscribe('currentOutboundMode', () => updateTrayMenu(true).catch(() => {}));
+  appStore.subscribe('kernelInfo', () => updateTrayMenu().catch(() => {}));
+  Bus.on(Events.KERNEL_INVENTORY_READY, () => updateTrayMenu().catch(() => {}));
 
   // --- Bus event -> store wiring (for events from settings.js, i18n.js) ---
   Bus.on(Events.MODE_CHANGED, /** @param {string} mode */ (mode) => {
@@ -385,10 +382,17 @@ function handleStartupRebuildResult(applyResult, elapsed) {
  * @returns {Promise<boolean>}
  */
 
-async function startCoreAndConfigure() {
-  /** @type {string|null} */
-  let secret = null;
+async function startCoreAndConfigure(explicitStart = false) {
   try {
+    if (explicitStart && [PROTECTION_UNAVAILABLE, HOST_REQUIRED].includes(lastCoreStartError)) {
+      try {
+        await requestWindowsTunService();
+      } catch (error) {
+        const cancelled = /^(Error: )?canceled$/.test(String(error));
+        showNotification(t(cancelled ? 'tunAuthCanceled' : 'tunWindowsServiceFailed'), cancelled ? 'info' : 'error');
+        return false;
+      }
+    }
     const tGetSettings = performance.now();
     const settings = await invoke(COMMANDS.GET_SETTINGS);
     apiLogger.info(`[Zephyr] get_settings: +${(performance.now() - tGetSettings).toFixed(0)}ms`);
@@ -415,16 +419,33 @@ async function startCoreAndConfigure() {
     const tStartCore = performance.now();
     const configPath = settings.last_config || 'config.yaml';
     const customArgs = settings.custom_args || [];
-    apiLogger.info(`[Zephyr] calling start_core (config=${configPath})`);
-    const startArgs = { configPath, customArgs, secret: null };
+    apiLogger.info('[Zephyr] calling start_core');
+    const startArgs = { configPath, customArgs, ...(explicitStart && { explicitStart }) };
     let coreResult;
     try {
       coreResult = await invoke(COMMANDS.START_CORE, startArgs);
     } catch (startErr) {
+      if (startupDecision(startErr)) throw startErr;
+      // The ordinary scheduler declines to start over a recovered extension.
+      // Only attach to the published run. Never apply the bundled overlays.
+      const live = await refreshKernelSession();
+      if (live?.info.run && (live.info.native || ['managed_ready', 'routed_ready'].includes(live.info.evidence.level))) {
+        windowReattached = true;
+        appStore.set('noSubscription', live.activeConfig === null);
+        noteRunningProfile(live.activeConfig);
+        return true;
+      }
       coreResult = await retryStartWithoutTun(settings, startArgs, startErr);
     }
     apiLogger.info(`[Zephyr] start_core: +${(performance.now() - tStartCore).toFixed(0)}ms`);
 
+    coreResult = await attachStartedCore(coreResult);
+    if (coreResult.managed) {
+      windowReattached = true;
+      appStore.set('noSubscription', false);
+      noteRunningProfile(coreResult.active_config);
+      return true;
+    }
     // If start_core silently fell back (requested config doesn't exist),
     // correct last_config to the actually loaded file.
     if (coreResult.active_config && coreResult.active_config !== configPath) {
@@ -439,16 +460,7 @@ async function startCoreAndConfigure() {
     appStore.set('noSubscription', coreResult.active_config === null);
     // Startup emits no CORE_RESTARTED: record the profile (or the minimal
     // config) the core loaded, so choices are not saved under the stored one.
-    if (coreResult && 'active_config' in coreResult) noteRunningProfile(coreResult.active_config);
-
-    secret = coreResult.secret;
-    const port = coreResult.port;
-
-    setBaseUrl(`http://127.0.0.1:${port}`);
-    setWsBaseUrl(`ws://127.0.0.1:${port}`);
-    setSecret(secret || '');
-    setWsSecret(secret || '');
-    setCoreReachable(true);
+    noteRunningProfile(coreResult.active_config);
 
     windowReattached = shouldSkipStartupAutoApply(coreResult);
 
@@ -461,7 +473,11 @@ async function startCoreAndConfigure() {
   } catch (err) {
     const message = err?.toString?.() || 'Core start failed';
     apiLogger.error('Failed to start core', err);
-    sendOSNotification('Zephyr', message).catch(() => {});
+    if (startupDecision(message)) {
+      await invoke(COMMANDS.SHOW_MAIN_WINDOW).catch(() => {});
+    } else {
+      sendOSNotification('Zephyr', message).catch(() => {});
+    }
     lastCoreStartError = message;
     return false;
   }
@@ -482,14 +498,8 @@ async function startCoreAndConfigure() {
 /** Check if a core update is available. @returns {Promise<boolean>} */
 async function hasCoreUpdate() {
   try {
-    const [latest, currentVersion] = await Promise.all([
-      invoke(COMMANDS.GET_LATEST_VERSION),
-      invoke(COMMANDS.GET_CORE_VERSION),
-    ]);
-    const remoteVer = normalizeVersion(latest.version);
-    const localVer = normalizeVersion(currentVersion);
-    if (!remoteVer || !localVer) return false;
-    return isRemoteNewer(remoteVer, localVer);
+    const latest = await invoke(COMMANDS.GET_LATEST_VERSION);
+    return latest.update_available === true && latest.install_allowed !== false;
   } catch (e) {
     apiLogger.warn('Auto core update check failed', e);
     return false;
@@ -675,8 +685,24 @@ async function initApp() {
   // 5. Start core and configure endpoints
   // A failed start shows an error card with Retry instead of a native alert;
   // startup continues from here once a retry succeeds.
-  while (!(await startCoreAndConfigure())) {
-    await showCoreStartError(lastCoreStartError);
+  let explicitStart = false;
+  while (!(await startCoreAndConfigure(explicitStart))) {
+    // A successful guard can outlive any later failure, including TUN_CHOICE.
+    const session = await refreshKernelSession({ preferenceOnly: true });
+    const protectedStart = lastCoreStartError === PROTECTION_UNAVAILABLE
+      || ['system', 'required_unavailable'].includes(session?.info.disconnectProtection);
+    if (protectedStart && !startupDecision(lastCoreStartError)) {
+      await invoke(COMMANDS.SHOW_MAIN_WINDOW).catch(() => {});
+    }
+    const request = protectedStart ? releaseDisconnectRequirement : acceptOrdinaryStart;
+    let released = false;
+    await showCoreStartError(lastCoreStartError, async () => {
+      const accepted = await request(appStore.get('currentLang'));
+      released = accepted && protectedStart;
+      return accepted;
+    }, protectedStart, initKernelExtensions);
+    // Retry may request authorization again. Release only resumes reconciliation.
+    explicitStart = !released;
   }
   hideCoreStartError();
 
@@ -817,7 +843,7 @@ async function initApp() {
   });
 
   // 9b. Reconnect traffic stream when core restarts
-  const _unsubCoreRestarted = Bus.on(Events.CORE_RESTARTED, (/** @type {{ handle?: any }} */ { handle } = {}) => {
+  const _unsubCoreRestarted = Bus.on(Events.CORE_RESTARTED, (/** @type {{ handle?: any, trafficUpdated?: boolean }} */ { handle, trafficUpdated } = {}) => {
     // If forceReconnect() returned a new handle (fallback path), adopt it.
     if (handle) {
       // Close the existing handle first to prevent resource leaks,
@@ -826,7 +852,7 @@ async function initApp() {
         _trafficWsHandle.close();
       }
       _trafficWsHandle = handle;
-    } else if (_trafficWsHandle) {
+    } else if (_trafficWsHandle && !trafficUpdated) {
       _trafficWsHandle.reconnect();
     }
   });
@@ -836,23 +862,16 @@ async function initApp() {
   const countRestart = () => { coreRestarts++; };
   Bus.on(Events.CORE_RESTARTED, countRestart);
   registerCleanup(() => Bus.off(Events.CORE_RESTARTED, countRestart));
+  for (const name of /** @type {const} */ (['kernel-exited', 'kernel-transition'])) {
+    listen(name, event => {
+      void reconcileKernelSession(name, event.payload).catch(() => apiLogger.warn('Kernel session refresh failed'));
+    }).then(registerCleanup).catch(() => apiLogger.warn('Kernel event listener unavailable'));
+  }
   listen('core-restarted-after-resume', async (/** @type {any} */ event) => {
-    const r = event?.payload;
-    noteCoreReplaced();
-    if (r?.port) {
-      setBaseUrl(`http://127.0.0.1:${r.port}`);
-      setWsBaseUrl(`ws://127.0.0.1:${r.port}`);
-    }
-    if (typeof r?.secret === 'string') {
-      setSecret(r.secret);
-      setWsSecret(r.secret);
-    }
-    // A new core answers: polling that slowed down while it was unreachable
-    // (refused requests during sleep) goes back to its normal pace, as after restartCore().
-    setCoreReachable(true);
-    // With the loaded profile (null: none, the minimal config), as restartCore()
-    // reports it, so the no-subscription state follows.
-    Bus.emit(Events.CORE_RESTARTED, { activeConfig: r?.active_config });
+    const run = event?.payload?.run;
+    const session = await resumedSession(run);
+    if (!session) return;
+    Bus.emit(Events.CORE_RESTARTED, { activeConfig: session.activeConfig, trafficUpdated: true });
     const restart = coreRestarts;
     // Recover under the same lock as a profile switch, so one can't start
     // halfway and get this profile's node applied to it. One already running
@@ -860,11 +879,13 @@ async function initApp() {
     // Re-checked after each wait: another operation can take the lock
     // between the release and this continuation.
     while (appStore.get('isNetworkUpdating')) await networkIdle();
-    if (restart !== coreRestarts) return;
+    if (restart !== coreRestarts || !ownsResume(run)) return;
     appStore.set('isNetworkUpdating', true);
     try {
       const { postRestartRecovery } = await import('./ui/lifecycle.js');
-      await postRestartRecovery(await resumeRecoveryConfig(r?.active_config));
+      if (!ownsResume(run)) return;
+      const profile = await resumeRecoveryConfig(session.activeConfig, run);
+      if (ownsResume(run)) await postRestartRecovery(profile);
     } catch (err) {
       apiLogger.warn('Recovery after the resume restart failed', err);
     } finally {
@@ -931,7 +952,8 @@ async function initApp() {
   // and keeping it running simplifies the logic (no pause/resume events
   // needed, which Tauri does not emit natively for hide/show).
   const HEARTBEAT_INTERVAL_MS = 15_000;
-  const sendHeartbeat = () => invoke(COMMANDS.HEARTBEAT).catch(() => {});
+  const sendHeartbeat = () => invoke(COMMANDS.HEARTBEAT)
+    .then(hint => reconcileKernelSession('heartbeat', hint)).catch(() => {});
   void sendHeartbeat();
   const _heartbeatTimer = setInterval(sendHeartbeat, HEARTBEAT_INTERVAL_MS);
   // Send an immediate heartbeat when the window gains focus. This ensures
@@ -954,21 +976,8 @@ async function initApp() {
 // Promise rejections that would otherwise silently vanish from the
 // app log. These run AFTER _backendListenersReady is started (above)
 // so that forwarded logs have a listener ready to receive them.
-window.addEventListener('error', (event) => {
-    const { error: err, message, filename, lineno, colno } = event;
-    const detail = err instanceof Error
-        ? `${err.name}: ${err.message}\n${err.stack || ''}`
-        : `${message} at ${filename}:${lineno}:${colno}`;
-    forwardToBackend('error', 'uncaught', `[Uncaught] ${detail}`);
-});
-
-window.addEventListener('unhandledrejection', (event) => {
-    const reason = event.reason;
-    const detail = reason instanceof Error
-        ? `${reason.name}: ${reason.message}\n${reason.stack || ''}`
-        : String(reason);
-    forwardToBackend('error', 'rejection', `[Unhandled Rejection] ${detail}`);
-});
+window.addEventListener('error', () => forwardToBackend('error', 'uncaught'));
+window.addEventListener('unhandledrejection', () => forwardToBackend('error', 'rejection'));
 
 window.addEventListener('DOMContentLoaded', () => {
     initInputModality();
@@ -1001,9 +1010,10 @@ function networkIdle() {
  * the saved profile, as at startup. Null (the minimal config) has no saved
  * selection to restore.
  * @param {string | null | undefined} active
+ * @param {unknown} run
  * @returns {Promise<string>}
  */
-async function resumeRecoveryConfig(active) {
+async function resumeRecoveryConfig(active, run) {
   if (active === null) return '';
   /** @type {any} */
   let settings = null;
@@ -1012,6 +1022,7 @@ async function resumeRecoveryConfig(active) {
   } catch (err) {
     apiLogger.warn('Could not read settings after the resume restart', err);
   }
+  if (!ownsResume(run)) return '';
   if (typeof active !== 'string' || !active) return activeProfile(settings, 'config.yaml');
   if (settings?.last_config === active) {
     // The core runs the stored profile again: no unsaved one is running.
@@ -1019,10 +1030,12 @@ async function resumeRecoveryConfig(active) {
   } else if (settings) {
     try {
       await invoke(COMMANDS.UPDATE_LAST_CONFIG, { configName: active });
+      if (!ownsResume(run)) return '';
       noteActiveProfile(active, true);
       // The refresh that follows must not mark the old profile active from the cache.
       invalidateSettingsCache();
     } catch (err) {
+      if (!ownsResume(run)) return '';
       noteActiveProfile(active, false);
       apiLogger.warn(`Failed to update last_config after the resume fallback: ${err}`);
     }

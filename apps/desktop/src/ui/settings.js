@@ -14,29 +14,28 @@ import {
     invoke,
     listen,
     openUrl,
-    restartCore,
     abortLatencyTests,
     readAutoStartEnabled,
     enableAutoStart,
     disableAutoStart,
     openConfigFolder,
     openPrismFolder,
-    setSecret,
-    setBaseUrl,
-    getConfig,
-    closeAllConnections,
-    noteCoreReplaced,
+    attachStartedCore,
+    bundledWriteRun,
+    ownsWriteRun,
     coreReplacements,
     speedTestReadyGeneration,
 } from '../api.js';
-import { setWsSecret, setWsBaseUrl, forceReconnect } from '../websocket.js';
+import { restartCore, getConfig, resetHostedTun, clearInlineTunIfOff, recheckResetTarget } from '../kernel-client.js';
+import { bindRestoreDefaults } from './settings/restore-defaults.js';
 import { translations, setLanguage, t as translate } from '../i18n.js';
+import { findReservedCoreArg, parseCustomArgs } from './core-args.js';
+import { initTunServiceSetting } from './settings/tun-service.js';
 import { escapeHtml } from '../utils/sanitize.js';
 import { debounce } from '../utils/debounce.js';
 import { createSerialQueue } from '../utils/sequential.js';
 import { settingsLogger } from '../utils/logger.js';
 import { showNotification, showConfirmModal } from './notifications.js';
-import { findReservedCoreArg, parseCustomArgs, reservedCoreArgOf } from './core-args.js';
 import { applyTheme, DEFAULT_THEME } from './theme.js';
 import { appStore } from './state.js';
 import { Bus, Events } from './events.js';
@@ -96,6 +95,13 @@ import { updateModeUI } from './modes.js';
 
 // Settings submodules
 import { initThemeSettings } from './settings/theme.js';
+import { initKernelStatus } from './kernel/status.js';
+import { initKernelDiagnostics } from './kernel/diagnostics.js';
+import { initKernelRefresh } from './kernel/refresh.js';
+import { initNativeKernelAction } from './kernel/native.js';
+import { initKernelPreferences } from './kernel/preferences.js';
+import { initRoutedGroups } from './kernel/routed.js';
+import { initKernelExtensions } from './kernel/extensions.js';
 import { initSpeedSettings, afterSpeedSettingsReset, speedSettingsResetToken } from './settings/speed-settings.js';
 import { initNoticesToggle } from './notices.js';
 import { initTunnelSettings } from './settings/tunnels.js';
@@ -800,7 +806,7 @@ export function initCopyEnvSettings() {
             const settings = await invoke(COMMANDS.GET_SETTINGS);
             const { generateProxyEnvVars, copyToClipboard, resolveEnvFormat } = await import('./tray.js');
             const format = resolveEnvFormat(settings.copy_env_format);
-            const { getConfig } = await import('../api.js');
+            const { getConfig } = await import('../kernel-client.js');
             const currentConfig = /** @type {any} */ (await getConfig());
             // Same rule as the tray copy: an HTTP-capable listener first, else
             // the SOCKS listener with a socks5h:// URL; never an invented port.
@@ -1322,6 +1328,7 @@ function initLogSettingsModal() {
                     </button>
                 </div>
 
+                <p class="text-xs text-[var(--text-muted)]">${escapeHtml(t.logExportSummary)}</p>
                 <div class="grid grid-cols-2 gap-2">
                     <div class="flex flex-col gap-1">
                         <label for="log-export-from" class="text-xs font-medium text-[var(--text-muted)]">${escapeHtml(t.logExportFrom || 'From')}</label>
@@ -1438,13 +1445,12 @@ function initLogSettingsModal() {
             void (async () => {
                 try {
                     showNotification(t.logExporting || 'Exporting logs...');
-                    const path = await invoke(COMMANDS.EXPORT_LOGS, {
+                    await invoke(COMMANDS.EXPORT_LOGS, {
                         logType,
                         fromDate: from,
                         toDate: to,
                         level: level || null,
                     });
-                    settingsLogger.info(`[log-settings] Exported to: ${path}`);
                     showNotification(t.logExportSuccess || 'Export completed', 'success');
                 } catch (err) {
                     settingsLogger.error('[log-settings] Export failed:', err);
@@ -2026,7 +2032,15 @@ function autoSwitchDeps() {
 }
 
 export async function initSettings() {
+    initKernelStatus();
+    registerCleanup(initKernelDiagnostics());
+    registerCleanup(initKernelRefresh());
+    registerCleanup(initNativeKernelAction());
+    registerCleanup(initKernelExtensions());
+    registerCleanup(initKernelPreferences());
+    registerCleanup(initRoutedGroups());
     initSettingsNav();
+    initTunServiceSetting();
     // Portable mode: hide unsupported options
     const isPortable = await invoke(COMMANDS.GET_PORTABLE_MODE);
     if (isPortable) {
@@ -2170,6 +2184,12 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     if (applyArgsBtn) {
         applyArgsBtn.onclick = async () => {
             const customArgs = parseCustomArgs(customArgsInput.value);
+            const reserved = await findReservedCoreArg(invoke, customArgs);
+            if (reserved) {
+                showNotification(translate('customArgsReserved', { arg: reserved }), 'error');
+                customArgsInput.focus();
+                return;
+            }
 
             /** @type {any} */
             const t = /** @type {any} */ (translations)[appStore.get('currentLang')];
@@ -2177,14 +2197,6 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             // or the arguments would be saved but never reach the core.
             if (appStore.get('isNetworkUpdating')) {
                 showNotification(t.updNetworkBusy || 'Another network change is in progress. Try again when it finishes.', 'warning');
-                return;
-            }
-            // An argument the app sets itself is refused here, by name,
-            // before anything is saved or restarted.
-            const reserved = await findReservedCoreArg(invoke, customArgs);
-            if (reserved) {
-                showNotification(translate('customArgsReserved', { arg: reserved }), 'error');
-                customArgsInput.focus();
                 return;
             }
             showNotification(t.notifSavingAndRestarting || "Saving and restarting core...");
@@ -2216,11 +2228,8 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     showNotification(t.notifRestartSuccess || "Core restarted", 'success');
                 }
             } catch (err) {
-                const reservedArg = reservedCoreArgOf(err);
-                showNotification(
-                    reservedArg ? translate('customArgsReserved', { arg: reservedArg }) : toError(err).toString(),
-                    'error'
-                );
+                const error = toError(err);
+                showNotification(error.toString(), 'error');
             }
         };
     }
@@ -2421,35 +2430,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
 
     // ---- Restore defaults ----
     if (restoreDefaultsBtn) {
-        // One reset at a time: a second one would take the switch clicks the
-        // first one held (and already saved) as still held, and keep them
-        // over its own defaults.
-        let resetRunning = false;
-        restoreDefaultsBtn.onclick = async () => {
-            if (resetRunning) return;
-            resetRunning = true;
-            try {
-                await restoreDefaults();
-            } finally {
-                resetRunning = false;
-            }
-        };
-        const restoreDefaults = async () => {
-            /** @type {any} */
-            const t = /** @type {any} */ (translations)[appStore.get('currentLang')];
-            const confirmed = await showConfirmModal(
-                t.restoreDefaultsConfirmTitle || "Restore default settings?",
-                t.restoreDefaultsConfirmLead || "This only resets the preferences on this page; you can change them again anytime.",
-                {
-                    danger: true,
-                    confirmText: t.restoreDefaultsBtn || 'Restore defaults',
-                    points: [
-                        { tone: 'danger', label: t.restoreDefaultsResetsLabel || 'Resets: ', text: [t.restoreDefaultsResetsList, t.webrtcLeakProtection, t.sysProxyBypass, t.sysProxyBypassLocal, t.latencyTestUrl, t.speedTestSetting, t.speedTestFile, t.speedTestMaxSecs, t.showExitIp].filter(Boolean).join(', ') },
-                        { tone: 'success', label: t.restoreDefaultsKeepsLabel || 'Keeps: ', text: t.restoreDefaultsKeepsList || '' },
-                    ],
-                }
-            );
-            if (!confirmed) return;
+        bindRestoreDefaults(restoreDefaultsBtn, async (target, t, hosted) => {
             // A startup click after confirming comes after the reset: it
             // decides autostart, and the reset leaves it alone.
             const autostartAtConfirm = autostartChanges;
@@ -2513,6 +2494,32 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             };
 
             try {
+                // The original host revision must still match the device
+                // snapshot. Do this before changing ports, mode or DNS.
+                if (hosted) {
+                    const controller = new AbortController();
+                    const abort = () => controller.abort();
+                    window.addEventListener('pagehide', abort, { once: true });
+                    const reset = await trackResult('tun_enabled', async () => {
+                        if (appStore.get('isNetworkUpdating')) throw new Error('Network busy');
+                        appStore.set('isNetworkUpdating', true);
+                        try {
+                            const handoff = await resetHostedTun(target, controller.signal);
+                            appStore.set('isTunEnabled', false);
+                            if (handoff) Bus.emit(Events.CORE_RESTARTED, { activeConfig: handoff.activeConfig, trafficUpdated: true, prepared: true, dnsOverlay: false });
+                        } finally {
+                            appStore.set('isNetworkUpdating', false);
+                        }
+                    });
+                    window.removeEventListener('pagehide', abort);
+                    if (!reset) {
+                        showNotification(t.tunToggleFailed, 'error');
+                        return;
+                    }
+                } else if (!await recheckResetTarget(target)) {
+                    showNotification(t.kernelRecoveryWarning, 'error');
+                    return;
+                }
                 if (closeTrayToggle) {
                     closeTrayToggle.checked = true;
                     resetTo('close_to_tray', true);
@@ -2826,22 +2833,20 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     if (appStore.get('isNetworkUpdating')) {
                         throw new Error('A TUN or network change is already in progress');
                     }
+                    const run = bundledWriteRun();
+                    if (!run) throw new Error('Core controller is unavailable');
+                    const generation = coreReplacements();
                     appStore.set('isNetworkUpdating', true);
                     /** @type {string} */
                     let defaultMode;
                     try {
-                        defaultMode = await invoke(COMMANDS.SWITCH_MODE, { clearPreference: true });
+                        defaultMode = await invoke(COMMANDS.SWITCH_MODE, { clearPreference: true, run });
+                        if (generation !== coreReplacements() || !ownsWriteRun(run)) throw new Error('Core changed during mode reset');
                     } finally {
                         appStore.set('isNetworkUpdating', false);
                     }
                     invalidateSettingsCache();
                     updateModeUI(defaultMode);
-                    // As a normal mode switch does: connections opened under the
-                    // old mode keep its routing until they close. The mode is
-                    // already committed, so a failed close only warns.
-                    closeAllConnections().catch((e) =>
-                        settingsLogger.warn('Failed to close connections after mode reset', e)
-                    );
                     // The buttons alone are not the mode: the store (console
                     // selector, tray menu) follows MODE_CHANGED.
                     Bus.emit(Events.MODE_CHANGED, defaultMode);
@@ -2969,38 +2974,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                 // Runs after the snapshot above is saved: a TUN-off restart
                 // rebuilds run_config.yaml from settings.json, so it must see
                 // the reset ports/IPv6/LAN preferences, not the old ones.
-                // `save_settings` keeps the backend's `tun_enabled`, so saving
-                // first does not affect this item.
-                //
-                // Same for TUN: the backend keeps the authoritative value (the TUN
-                // commands apply changes to the running core first), so a stale
-                // snapshot cannot revert a concurrent toggle. Resetting it is an
-                // explicit partial update.
-                await trackResult('tun_enabled', async () => {
-                    // Live core first, then the stored preference — the same
-                    // order the mode reset above uses, and for the same reason:
-                    // clearing only the preference would leave the core routing
-                    // through TUN while `settings.json` says the default, and
-                    // macOS startup reads that flag to pick the TUN path.
-                    //
-                    // TUN is the case where I would rather not touch the live
-                    // core: disabling it means a root restart, which on macOS
-                    // raises the administrator dialog as a side effect of
-                    // "Restore Defaults". Doing nothing is worse — it reports a
-                    // reset that did not happen — so the core is disabled when it
-                    // is actually on, and a failure is reported rather than
-                    // swallowed.
-                    // Read from the live core: `appStore` is a cache that
-                    // `syncCoreConfig()` refreshes only when the core reports a
-                    // `tun` block, so it can be stale.
-                    //
-                    // No fallback to the cache when the read fails: a stale
-                    // `false` would clear the preference while the core keeps
-                    // TUN on. A failed read only counts as "TUN off" when the
-                    // backend confirms no core is running (uptime `null`);
-                    // then there is no live TUN to disable and the stored
-                    // preference must still be cleared, or the next start
-                    // turns TUN back on. Any other failure fails this item.
+                if (!hosted) await trackResult('tun_enabled', async () => {
                     // Serialize with the TUN toggle and Geo update for the
                     // whole item, the live read included: both restart the
                     // core under this lock, and a toggle that lands between
@@ -3011,37 +2985,14 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     }
                     appStore.set('isNetworkUpdating', true);
                     try {
-                        /** @type {any} */
-                        let liveConfig = null;
-                        try {
-                            liveConfig = await getConfig();
-                        } catch (err) {
-                            // A failed uptime lookup must not mask the config error.
-                            const uptime = await invoke(COMMANDS.GET_CORE_UPTIME).catch(() => undefined);
-                            if (uptime !== null) throw err;
-                        }
-                        const tunOn = Boolean(liveConfig?.tun?.enable);
-                        if (tunOn) {
+                        if (!await clearInlineTunIfOff()) {
                             await invoke(COMMANDS.DISABLE_CMD);
-                            // `disable_tun_cmd` stops the root core on macOS and only
-                            // rewrites `run_config.yaml` elsewhere — neither leaves
-                            // the core running without TUN. Without this the reset
-                            // would report success with no core at all (macOS) or
-                            // with TUN still active (Windows/Linux). This mirrors the
-                            // TUN toggle in tun.js: disable, then bring the core
-                            // back up on the updated config.
-                            //
-                            // TUN is off from here on, so the store is updated
-                            // before the restart: a failed restart is then reported
-                            // as itself instead of leaving the toggle showing TUN on.
-                            //
+                            // Linux disable rewrites the config, not the live device.
                             // The preference is cleared only *after* the restart:
                             // `DISABLE_CMD` recorded `false`, and clearing it first
                             // would let a profile with `tun.enable: true` bring TUN
                             // straight back on this restart. Cleared afterwards, the
                             // next start follows the profile, which is the default.
-                            appStore.set('isTunEnabled', false);
-                            let clearErr = null;
                             try {
                                 const afterDisable = await invoke(COMMANDS.GET_SETTINGS);
                                 const configName = currentProfile(afterDisable, 'config.yaml');
@@ -3060,26 +3011,14 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                                 await keepFallbackProfile(coreResult, configName);
                                 const recovery = await postRestartRecovery(restartedProfile(coreResult, configName));
                                 if (recovery?.failed) recoveryFailed = true;
+                                if (!await clearInlineTunIfOff()) throw new Error('TUN_UPDATE_UNCONFIRMED');
                             } finally {
-                                // A failed preference write must not replace a
-                                // restart error: that is the failure to report.
-                                // After a successful restart it is reported below:
-                                // `DISABLE_CMD` left `tun_enabled: false` stored,
-                                // which is not the default.
-                                await invoke(COMMANDS.PATCH_SETTINGS, { patch: { tun_enabled: null } })
-                                    .catch((err) => {
-                                        clearErr = err;
-                                        settingsLogger.warn('[RestoreDefaults] could not clear tun_enabled', err);
-                                    });
                                 Bus.emit(Events.CONFIG_UPDATED);
                             }
-                            if (clearErr) throw clearErr;
-                            return;
                         }
                         // The live core has no TUN (or no core is running); the
                         // cached store may still say otherwise.
                         appStore.set('isTunEnabled', false);
-                        await invoke(COMMANDS.PATCH_SETTINGS, { patch: { tun_enabled: null } });
                     } finally {
                         appStore.set('isNetworkUpdating', false);
                     }
@@ -3117,7 +3056,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             } finally {
                 releaseCoreToggles();
             }
-        };
+        });
     }
 
     // Theme color/mode/circles are handled by initThemeSettings above
@@ -3156,10 +3095,6 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             if (failoverToggle) patch.failover_enabled = !!appStore.get('failoverEnabled');
             patch.theme = appStore.get('currentTheme');
             if (customArgsInput) {
-                // The box is saved with every setting on this page; one with
-                // a reserved argument is not (the backend would refuse the
-                // whole save): the stored arguments stay until Apply, which
-                // names the argument.
                 const args = parseCustomArgs(customArgsInput.value);
                 if (!(await findReservedCoreArg(invoke, args))) patch.custom_args = args;
             }
@@ -3663,7 +3598,15 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             const configPath = currentProfile(geoSettings, 'config.yaml');
             const customArgs = geoSettings.custom_args || [];
             abortLatencyTests();
-            const coreResult = await restartCore(configPath, customArgs);
+            let coreResult;
+            try {
+                coreResult = await restartCore(configPath, customArgs);
+            } catch (err) {
+                if (!toError(err).message.startsWith('TUN_SERVICE_ACTIVE:')) throw err;
+                ring.setSuccess();
+                showNotification(t2.notifGeoUpdateDeferred, 'warning');
+                return;
+            }
             // The profile the core loaded (it may fall back to another one):
             // say so and save it, then recover it.
             await keepFallbackProfile(coreResult, configPath);
@@ -4142,18 +4085,6 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
         const current = await invoke(COMMANDS.GET_SETTINGS);
         return current?.last_config || 'config.yaml';
     };
-    /** Point the API and traffic stream at the core an update started. @param {any} coreResult */
-    const pointAtNewCore = (coreResult) => {
-        noteCoreReplaced();
-        if (coreResult?.port) {
-            setBaseUrl(`http://127.0.0.1:${coreResult.port}`);
-            setWsBaseUrl(`ws://127.0.0.1:${coreResult.port}`);
-        }
-        if (coreResult?.secret !== undefined) {
-            setSecret(coreResult.secret);
-            setWsSecret(coreResult.secret);
-        }
-    };
     /**
      * A minimal config (no subscription) or another profile: the
      * subscription-only controls follow what the new core loaded.
@@ -4177,24 +4108,12 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
         }
     };
     /** After an in-app core update: point the API and traffic stream at the new core. */
-    const onCoreUpdated = async (/** @type {any} */ coreResult) => {
-        pointAtNewCore(coreResult);
-        // forceReconnect() keeps the original callback (TRAFFIC_UPDATE for the console
-        // dashboard); main.js picks up the new handle from CORE_RESTARTED.
-        const newHandle = forceReconnect();
-        if (!newHandle) {
-            settingsLogger.warn('forceReconnect() returned null — traffic stream may be stalled after core update');
-        }
-        // Every listener learns of the restart (caches, latency state), with
-        // the profile it actually loaded when known (a fallback or the minimal
-        // config), as after any other restart.
-        /** @type {{ handle?: any, activeConfig?: string | null }} */
-        const restarted = { handle: newHandle || undefined };
-        if (coreResult && 'active_config' in coreResult) restarted.activeConfig = coreResult.active_config;
+    const onCoreUpdated = async (/** @type {any} */ receipt) => {
+        const coreResult = await attachStartedCore(receipt);
         // Read before the restart event updates it: already on the minimal
         // config (no subscription yet), the update rejected nothing.
         const ranProfile = !appStore.get('noSubscription');
-        Bus.emit(Events.CORE_RESTARTED, restarted);
+        Bus.emit(Events.CORE_RESTARTED, { activeConfig: coreResult.active_config, trafficUpdated: true });
         await followLoadedProfile(coreResult, ranProfile);
         await loadCoreVersion();
         // The new core started from the saved profile: re-run the Prism

@@ -15,7 +15,7 @@
  */
 
 import { setLatencyTestUrl } from '../../api.js';
-import { DEFAULT_LATENCY_TEST_URL, normalizeLatencyTestUrl } from '../../latency-defaults.js';
+import { DEFAULT_LATENCY_TEST_URL, normalizeLatencyTestUrl, effectiveLatencyUrl } from '../../latency-defaults.js';
 import { t } from '../../i18n.js';
 import { escapeHtml } from '../../utils/sanitize.js';
 import { createFocusTrap } from '../../utils/focus-trap.js';
@@ -88,11 +88,12 @@ export async function renderSpeedSettingRows() {
         }
         return;
     }
-    const lat = latencyUrlOf(saved);
+    const configured = latencyUrlOf(saved);
+    const lat = effectiveLatencyUrl(configured, appStore.get('kernelInfo'));
     const { url, maxSecs, file } = speedTestSettingsOf(saved);
     if (seq !== renderSeq) return;
     const p = LATENCY_PRESETS.find((x) => x.url === lat);
-    setValue('btn-latency-test-url', p ? presetLabel(p) : hostOf(lat));
+    setValue('btn-latency-test-url', lat !== configured ? t('kernelHttpsDelay') : p ? presetLabel(p) : hostOf(lat));
     setValue('btn-speed-test-setting', `${file ? file.label : hostOf(url)} · ${t('speedTestSecs', { secs: String(maxSecs) })}`);
 }
 
@@ -457,6 +458,7 @@ export function initSpeedSettings() {
     void renderSpeedSettingRows();
     // The values are written here, not by the translation pass: redraw them in the new language.
     const offLang = Bus.on(Events.I18N_APPLIED, () => { void renderSpeedSettingRows(); });
+    const offSession = appStore.watchEach('kernelInfo', () => { void renderSpeedSettingRows(); });
     const stopIp = initExitIpToggle();
     const stopSpeedTestToggle = initSpeedTestToggle();
     const page = document.querySelector('[data-page="settings"]');
@@ -472,6 +474,7 @@ export function initSpeedSettings() {
         lat?.removeEventListener('click', onLat);
         spd?.removeEventListener('click', onSpd);
         if (typeof offLang === 'function') offLang();
+        offSession();
         stopIp();
         stopSpeedTestToggle();
         // A dialog still open goes with the page (its focus trap too).

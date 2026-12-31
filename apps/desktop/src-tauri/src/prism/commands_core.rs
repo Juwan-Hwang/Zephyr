@@ -97,7 +97,7 @@ pub async fn prism_list_rules(
             );
         }
         let (port, secret, content) = {
-            let mihomo = tauri::Manager::state::<crate::core_manager::MihomoState>(&app);
+            let mihomo = tauri::Manager::state::<crate::core_manager::CoreState>(&app);
             let core = lock_critical(&mihomo.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
             if core.runtime_reload_unconfirmed() {
                 return Err("Rule details unavailable until the core is restarted".to_owned());
@@ -110,13 +110,13 @@ pub async fn prism_list_rules(
                     .to_owned(),
             )
         };
-        let response = reqwest::blocking::Client::builder()
+        let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
             .no_proxy()
             .build()
-            .map_err(|error| error.to_string())?
-            .get(format!("http://127.0.0.1:{port}/rules"))
-            .bearer_auth(secret)
+            .map_err(|error| error.to_string())?;
+        let response = crate::kernel::control::ClashApi::new(port, &secret)
+            .request_blocking(&client, &zephyr_kernel::ClashRequest::rules())
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
             .map_err(|error| format!("Active rule details unavailable: {error}"))?;
@@ -193,7 +193,7 @@ pub fn prism_get_last_trace(state: State<PrismState>) -> Result<serde_json::Valu
         .inner
         .lock()
         .map_err(|e| format!("Lock failed: {e}"))?;
-    let core_state = tauri::Manager::state::<crate::core_manager::MihomoState>(&state.app);
+    let core_state = tauri::Manager::state::<crate::core_manager::CoreState>(&state.app);
     let core = lock_best_effort(&core_state.0);
     let runtime_confirmed = core.last_port().is_some() && !core.runtime_reload_unconfirmed();
     drop(core);
@@ -298,7 +298,7 @@ fn require_insert_position(
     app: &tauri::AppHandle,
     position: &RuleInsertPosition,
 ) -> Result<(), String> {
-    let state = tauri::Manager::state::<crate::core_manager::MihomoState>(app);
+    let state = tauri::Manager::state::<crate::core_manager::CoreState>(app);
     let core = lock_best_effort(&state.0);
     if core.last_port().is_none() || core.runtime_reload_unconfirmed() {
         return Err("Rule insertion requires a confirmed runtime; restart the core".to_owned());
@@ -419,12 +419,12 @@ pub fn prism_read_raw_profile(
 pub(super) fn prepare_clean_runtime_base_with_live(
     app: &tauri::AppHandle,
     live_proxies: Option<&serde_json::Value>,
-) -> Result<String, String> {
+) -> Result<(String, Option<crate::kernel::state::ProfileSource>), String> {
     if super::pipeline::core_start_in_progress() {
         return Err("Runtime rebuild unavailable during core startup or reload".to_owned());
     }
     let profile = {
-        let mihomo = tauri::Manager::state::<crate::core_manager::MihomoState>(app);
+        let mihomo = tauri::Manager::state::<crate::core_manager::CoreState>(app);
         let core = lock_critical(&mihomo.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
         core.last_config_path().map(ToOwned::to_owned)
     };
@@ -433,9 +433,9 @@ pub(super) fn prepare_clean_runtime_base_with_live(
         let guard = lock_best_effort(&settings.0);
         guard.to_global_prefs()
     };
-    let raw = if let Some(profile_name) = profile {
+    let raw = if let Some(profile_name) = &profile {
         let paths = crate::core_manager::ensure_app_storage(app)?;
-        read_profile_file(&paths.profiles_dir.join(&profile_name))
+        read_profile_file(&paths.profiles_dir.join(profile_name))
             .map_err(|error| format!("Failed to read profile '{profile_name}': {error}"))?
     } else {
         core_process::build_minimal_runtime_config("").0
@@ -443,7 +443,7 @@ pub(super) fn prepare_clean_runtime_base_with_live(
     // Read current credentials after profile IO, matching the rebuild path's
     // original order if a start completed while the file was being read.
     let (secret, running) = {
-        let mihomo = tauri::Manager::state::<crate::core_manager::MihomoState>(app);
+        let mihomo = tauri::Manager::state::<crate::core_manager::CoreState>(app);
         let core = lock_critical(&mihomo.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
         (core.last_secret().to_owned(), core.last_port().is_some())
     };
@@ -460,7 +460,13 @@ pub(super) fn prepare_clean_runtime_base_with_live(
     if super::pipeline::core_start_in_progress() {
         return Err("Runtime rebuild unavailable during core startup or reload".to_owned());
     }
-    Ok(prepared)
+    Ok((
+        prepared,
+        profile.map(|name| crate::kernel::state::ProfileSource {
+            name,
+            original: raw,
+        }),
+    ))
 }
 
 /// Rebuild: reset `run_config.yaml` to the original subscription profile, then
@@ -509,7 +515,7 @@ pub async fn prism_rebuild(
         }
         let input_gen_before = super::host::current_prism_input_generation();
         let (base_identity, core_rev_before, active_config_before) = {
-            let state = tauri::Manager::state::<crate::core_manager::MihomoState>(&app);
+            let state = tauri::Manager::state::<crate::core_manager::CoreState>(&app);
             let core = lock_best_effort(&state.0);
             let identity = (combined && core.confirmed_runtime_config().is_some()).then(|| {
                 (
@@ -536,7 +542,7 @@ pub async fn prism_rebuild(
         let preparation_failure =
             |rollback: &mut crate::prism::pipeline::PreparedConfigRollback, error: String| {
                 let message = rollback.with_restore_error(error);
-                let state = tauri::Manager::state::<crate::core_manager::MihomoState>(&app);
+                let state = tauri::Manager::state::<crate::core_manager::CoreState>(&app);
                 let core = lock_best_effort(&state.0);
                 let base_confirmed =
                     base_identity
@@ -575,15 +581,19 @@ pub async fn prism_rebuild(
         {
             let paths = crate::core_manager::ensure_app_storage(&app)?;
             let run_config_path = paths.core_dir.join("run_config.yaml");
-            let prepared = prepare_clean_runtime_base_with_live(
+            let (prepared, source) = prepare_clean_runtime_base_with_live(
                 &app,
                 selections
                     .as_ref()
                     .map(crate::runtime_dns::RebuildSelections::live_proxies),
             )
             .map_err(|error| preparation_failure(&mut rollback, error))?;
-            crate::prism::pipeline::write_runtime_candidate(&run_config_path, &prepared)
-                .map_err(|error| preparation_failure(&mut rollback, error))?;
+            crate::prism::pipeline::write_clean_runtime_candidate(
+                &run_config_path,
+                &prepared,
+                source,
+            )
+            .map_err(|error| preparation_failure(&mut rollback, error))?;
         }
 
         // Synchronize enabled overrides before the only Prism compilation:
@@ -872,7 +882,7 @@ fn record_combined_rebuild_confirmation(
     }
     if hot_reload_confirmed && super::host::rule_annotations_confirmed() {
         let core_rev_after = {
-            let state = tauri::Manager::state::<crate::core_manager::MihomoState>(app);
+            let state = tauri::Manager::state::<crate::core_manager::CoreState>(app);
             let core = lock_best_effort(&state.0);
             core.instance_revision()
         };

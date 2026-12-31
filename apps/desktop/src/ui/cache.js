@@ -6,7 +6,8 @@
  * and in-flight request deduplication.
  */
 
-import { getConfig, getProxies, invoke } from '../api.js';
+import { invoke } from '../api.js';
+import { getConfig, getProxies } from '../kernel-client.js';
 import { COMMANDS } from '@zephyr/shared';
 
 // --- API Cache (LRU + Stale-While-Revalidate) ---

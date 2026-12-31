@@ -1,4 +1,5 @@
-use std::fs::{self, File, OpenOptions};
+use super::core_process::{open_log_file_for_append, resolve_safe_logs_subdir};
+use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -6,7 +7,7 @@ use std::sync::Mutex;
 
 /// Manages writing to a daily-rotated log file with size limits.
 pub struct LogWriter {
-    log_dir: PathBuf,
+    app_data: PathBuf,
     max_file_bytes: AtomicU64,
     current_file: Mutex<Option<CurrentFile>>,
 }
@@ -19,10 +20,9 @@ struct CurrentFile {
 
 impl LogWriter {
     #[must_use]
-    pub fn new(log_dir: PathBuf, max_file_mb: u32) -> Self {
-        let _ = fs::create_dir_all(&log_dir);
+    pub const fn new(app_data: PathBuf, max_file_mb: u32) -> Self {
         Self {
-            log_dir,
+            app_data,
             max_file_bytes: AtomicU64::new(max_file_mb as u64 * 1024 * 1024),
             current_file: Mutex::new(None),
         }
@@ -36,7 +36,11 @@ impl LogWriter {
 
     /// Append a line to today's log file.
     /// Rotates to a new file if date changed or size exceeded.
-    pub fn write_line(&self, line: &str) -> Result<(), String> {
+    pub(crate) fn write_event(
+        &self,
+        event: &crate::backend_event::BackendEvent,
+    ) -> Result<(), String> {
+        let line = event.log_line();
         let today = today_string();
         let mut guard = self
             .current_file
@@ -50,7 +54,7 @@ impl LogWriter {
         };
 
         if needs_new_file {
-            let (file, _seq, initial_bytes) = self.open_new_file(&today)?;
+            let (file, initial_bytes) = self.open_new_file(&today)?;
             *guard = Some(CurrentFile {
                 file,
                 date: today,
@@ -70,63 +74,29 @@ impl LogWriter {
         Ok(())
     }
 
-    /// Open a new log file for the given date.
-    /// Returns `(File, sequence_number, initial_bytes)`.
-    /// If `{date}.log` already exceeds max size, tries `{date}-2.log`, etc.
-    /// Opens the file first, then queries metadata from the file descriptor
-    /// to avoid TOCTOU race conditions.
-    fn open_new_file(&self, date: &str) -> Result<(File, u32, u64), String> {
+    /// Recheck both directory components on each rotation. A previously
+    /// opened file stays on its own handle until then.
+    fn open_new_file(&self, date: &str) -> Result<(File, u64), String> {
+        let dir = resolve_safe_logs_subdir(&self.app_data, &["logs", "app"], true)
+            .ok_or("Cannot safely open the application log directory")?;
         let max_bytes = self.max_file_bytes.load(Ordering::Relaxed);
-        let path = self.log_dir.join(format!("{date}.log"));
-        let (file, seq) = self.create_file_with_permissions(&path, 1)?;
-        let len = file
-            .metadata()
-            .map_err(|e| format!("Failed to read metadata for {path:?}: {e}"))?
-            .len();
-        if len >= max_bytes {
-            return self.open_seq_file(date);
-        }
-        Ok((file, seq, len))
-    }
-
-    /// Open a sequenced file ({date}-2.log, {date}-3.log, ...).
-    /// Opens the file first, then queries metadata from the file descriptor.
-    fn open_seq_file(&self, date: &str) -> Result<(File, u32, u64), String> {
-        let max_bytes = self.max_file_bytes.load(Ordering::Relaxed);
-        for seq in 2..100 {
-            let path = self.log_dir.join(format!("{date}-{seq}.log"));
-            let (file, s) = self.create_file_with_permissions(&path, seq)?;
+        for seq in 1..100 {
+            let path = if seq == 1 {
+                dir.join(format!("{date}.log"))
+            } else {
+                dir.join(format!("{date}-{seq}.log"))
+            };
+            let file =
+                open_log_file_for_append(&path).map_err(|_error| "Cannot open application log")?;
             let len = file
                 .metadata()
-                .map_err(|e| format!("Failed to read metadata for {path:?}: {e}"))?
+                .map_err(|_error| "Cannot inspect application log")?
                 .len();
             if len < max_bytes {
-                return Ok((file, s, len));
+                return Ok((file, len));
             }
         }
         Err("Too many log file sequences for one day".to_owned())
-    }
-
-    /// Create a new file with restricted permissions (owner-only on Unix).
-    fn create_file_with_permissions(&self, path: &Path, seq: u32) -> Result<(File, u32), String> {
-        #[cfg(unix)]
-        let file = {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(path)
-                .map_err(|e| format!("Failed to create log file {path:?}: {e}"))?
-        };
-        #[cfg(not(unix))]
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|e| format!("Failed to create log file {path:?}: {e}"))?;
-
-        Ok((file, seq))
     }
 }
 
@@ -135,88 +105,82 @@ fn today_string() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
-/// Remove log files older than `retention_days` in the given directory.
-pub fn cleanup_old_logs(log_dir: &Path, retention_days: u32) {
-    if retention_days == 0 || !log_dir.exists() {
+#[derive(Clone, Copy)]
+pub(crate) enum LogSource {
+    App,
+    Core,
+}
+
+/// Resolve at cleanup time, after the worker has started. Only daily logs
+/// owned by the two writers qualify for retention cleanup.
+pub(crate) fn cleanup_old_logs(base: &Path, source: LogSource, retention_days: u32) {
+    if retention_days == 0 {
         return;
     }
-    let cutoff = match std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(
-        retention_days as u64 * 86400,
-    )) {
-        Some(t) => t,
-        None => return,
+    let name = match source {
+        LogSource::App => "app",
+        LogSource::Core => "core",
     };
-
-    if let Ok(entries) = fs::read_dir(log_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Ok(metadata) = entry.metadata() {
-                if metadata.is_file() && path.extension().is_some_and(|ext| ext == "log") {
-                    if let Ok(modified) = metadata.modified() {
-                        if modified < cutoff {
-                            let _ = fs::remove_file(&path);
-                        }
-                    }
-                }
-            }
+    let Some(dir) = resolve_safe_logs_subdir(base, &["logs", name], false) else {
+        return;
+    };
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(
+        u64::from(retention_days) * 86400,
+    )) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if super::log_export::log_date(&path).is_none() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_file() && meta.modified().is_ok_and(|time| time < cutoff) {
+            let _ = fs::remove_file(&path);
         }
     }
 }
 
-/// Collect log files matching a date range `[from_date, to_date]` inclusive.
-/// Date format: "YYYY-MM-DD"
-#[must_use]
-pub fn collect_log_files(log_dir: &Path, from_date: &str, to_date: &str) -> Vec<PathBuf> {
-    if !log_dir.exists() {
-        return Vec::new();
-    }
-    let mut result = Vec::new();
-    if let Ok(entries) = fs::read_dir(log_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.ends_with(".log") {
-                        // Extract date from filename: "2026-06-11.log" or "2026-06-11-2.log"
-                        if let Some(file_date) = name.get(..10) {
-                            // Validate date format via byte-level checks
-                            if file_date.len() == 10
-                                && file_date.as_bytes().get(4) == Some(&b'-')
-                                && file_date.as_bytes().get(7) == Some(&b'-')
-                                && file_date.chars().all(|c| c.is_ascii_digit() || c == '-')
-                                && file_date >= from_date
-                                && file_date <= to_date
-                            {
-                                result.push(path);
-                            }
-                        }
-                    }
-                }
-            }
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::backend_event::{codes, BackendEvent, BackendModule};
+    use std::{io, os::unix::fs::symlink, time::SystemTime};
+
+    #[test]
+    fn redirected_rotation_and_cleanup_never_touch_another_directory() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let day = format!("{}.log", today_string());
+        let original = other.path().join(&day);
+        fs::write(&original, "private")?;
+        File::options()
+            .write(true)
+            .open(&original)?
+            .set_modified(SystemTime::UNIX_EPOCH)?;
+        let app = home.path().join("logs/app");
+        fs::create_dir(home.path().join("logs"))?;
+        symlink(other.path(), &app)?;
+        let writer = LogWriter::new(home.path().to_owned(), 1);
+        let event = BackendEvent::warn(BackendModule::Core, codes::CORE_CACHE_LOCKED, "secret");
+        assert!(writer.write_event(&event).is_err());
+        cleanup_old_logs(home.path(), LogSource::App, 1);
+        fs::remove_file(&app)?;
+        fs::create_dir(&app)?;
+        let file = app.join(&day);
+        for link in [symlink::<&PathBuf, &PathBuf>, fs::hard_link] {
+            link(&original, &file)?;
+            assert!(writer.write_event(&event).is_err());
+            assert!(super::super::core_process::open_log_file_for_read(&file).is_err());
+            fs::remove_file(&file)?;
         }
+        writer.write_event(&event).map_err(io::Error::other)?;
+        assert_eq!(fs::read_to_string(original)?, "private");
+        let saved = fs::read_to_string(file)?;
+        assert!(saved.contains("(#1005)") && !saved.contains("secret"));
+        Ok(())
     }
-    result.sort_by(|a, b| {
-        let a_name = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let b_name = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-        let get_seq = |name: &str| -> u32 {
-            // Sequenced files: "2026-06-11-2.log" -> seq=2, "2026-06-11.log" -> seq=1
-            if name.len() > 14 && name.as_bytes().get(10) == Some(&b'-') {
-                name.get(11..name.len() - 4)
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(1)
-            } else {
-                1
-            }
-        };
-
-        let a_date = a_name.get(..10).unwrap_or("");
-        let b_date = b_name.get(..10).unwrap_or("");
-
-        match a_date.cmp(b_date) {
-            std::cmp::Ordering::Equal => get_seq(a_name).cmp(&get_seq(b_name)),
-            ord @ std::cmp::Ordering::Less | ord @ std::cmp::Ordering::Greater => ord,
-        }
-    });
-    result
 }

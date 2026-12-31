@@ -25,6 +25,83 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  kernels-check:
+    name: Verify pinned kernel builds and offline recovery
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Test manifest tooling
+        run: python3 -m unittest discover -s scripts -p test_kernel_manifest.py
+      - name: Exercise dual-stack TUN loss and recovery in a private network
+        run: bash bench/kernel/tun_loss.sh
+      - name: Verify archive, installed files, executable identity and final configs
+        env:
+          ZEPHYR_RELEASE_DIR: ${{ runner.temp }}/kernels
+          ZEPHYR_SINGBOX_DIR: ${{ runner.temp }}/singbox-fixture
+        shell: bash
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -y
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap iproute2
+          python3 scripts/kernel_manifest.py fetch-host-extension "$ZEPHYR_RELEASE_DIR"
+          python3 scripts/kernel_manifest.py fetch-host-xray "$ZEPHYR_RELEASE_DIR"
+          python3 scripts/kernel_manifest.py fetch-host-mihomo "$ZEPHYR_RELEASE_DIR"
+          gzip -dc "$ZEPHYR_RELEASE_DIR"/mihomo-linux-*.gz > "$ZEPHYR_RELEASE_DIR/mihomo"
+          cargo build --locked -p zephyr-kernel-install --features singbox -j 2 --example render_fixture
+          export ZEPHYR_RENDER_FIXTURE="$PWD/target/debug/examples/render_fixture"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="bash $PWD/bench/kernel/isolated.sh --install" \
+            cargo test --locked -p zephyr-kernel-install --features singbox,xray -j 2 --lib -- \
+            --ignored --exact --color never --test-threads=1 \
+            probe::tests::official_native_probe \
+            probe::tests::official_xray_probe \
+            recovery::bundled::image::tests::official_anonymous_check \
+            recovery::bundled::image::tests::official_comparison_checks \
+            recovery::bundled::image::tests::official_isolated_check \
+            recovery::bundled::image::tests::official_bundled_replay \
+            recovery::bundled::image::tests::official_resume_bundled_publication \
+            recovery::bundled::restore::tests::official_offline_restore_keeps_the_original_and_honors_stop \
+            probe::check::tests::official_helper_check_binds_source_and_role \
+            probe::check::tests::official_native_attachment_keeps_bytes_and_lease \
+            probe::check::tests::official_managed_check_binds_build_profile_and_final_dependency \
+            | tee "$RUNNER_TEMP/kernel-check.log"
+          grep -F 'test result: ok. 11 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/kernel-check.log"
+          mkdir -m 700 "$ZEPHYR_SINGBOX_DIR"
+          tar -xzf "$ZEPHYR_RELEASE_DIR"/sing-box-*-linux-*.tar.gz -C "$ZEPHYR_SINGBOX_DIR" \
+            --strip-components=1 --wildcards --no-wildcards-match-slash '*/sing-box' '*/libcronet.so'
+          ZEPHYR_BUNDLED_EXE="$ZEPHYR_RELEASE_DIR/mihomo" ZEPHYR_EXTENSION_EXE="$ZEPHYR_SINGBOX_DIR/sing-box" \
+            cargo test --locked -p zephyr-service -j 2 --lib -- --ignored --exact --color never \
+            build::tests::host_verifies_the_complete_official_build_and_rejects_a_changed_companion \
+            | tee "$RUNNER_TEMP/service-build-check.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/service-build-check.log"
+          # The DNS fixture verifies both extracted file digests before execution.
+          bash bench/kernel/isolated.sh --traffic "$(command -v python3)" -B -m unittest discover -v -s bench/kernel \
+            2>&1 | tee "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_first_dial_waits_and_failure_does_not_move_native_connections .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_dns_inbound .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_mode_and_selection_keep_established_flow .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_rollback_first_flow_waits_for_verified_mode_and_choice .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_first_flow_after_nested_merge_rollback .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_same_source .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_udp_policy .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_stun_destinations .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_handoff_observes_preparation_and_primary_flow .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_shadowsocks_udp_policy .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_tunneled_udp_policy .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_ingress_and_intervals .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_service_records .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_enhanced_mode_case .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_required_hop .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_mixed_payload .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_upstream_hosts .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_independent_aaaa_and_dials .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_root_dot_and_rejection .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+
   # ============================================================
   # 前端：i18n 检查 + ESLint + typecheck + vitest
   # ============================================================
@@ -52,6 +129,14 @@ jobs:
 
       - name: Check i18n completeness
         run: pnpm check:i18n
+
+      - name: Check kernel isolation boundary
+        run: |
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update -y
+            sudo apt-get install -y --no-install-recommends ripgrep
+          fi
+          ./scripts/check-kernel-isolation.sh
 
       - name: Lint JavaScript (ESLint)
         run: pnpm lint
@@ -152,7 +237,7 @@ jobs:
         run: |
           success=0
           for i in 1 2 3; do
-            if sudo apt-get update -y && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils; then
+            if sudo apt-get update -y && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils xvfb xauth bubblewrap iproute2 uidmap; then
               success=1
               break
             elif [ "$i" -lt 3 ]; then
@@ -174,6 +259,88 @@ jobs:
       - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-llvm-cov
+
+      - name: Verify desktop dependency preparation against the pinned build
+        env:
+          ZEPHYR_RELEASE_DIR: ${{ runner.temp }}/kernels
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/bench/kernel/isolated.sh --xvfb
+        shell: bash
+        run: |
+          python3 scripts/kernel_manifest.py fetch-host-extension "$ZEPHYR_RELEASE_DIR"
+          python3 scripts/kernel_manifest.py fetch-host-mihomo "$ZEPHYR_RELEASE_DIR"
+          python3 scripts/kernel_manifest.py fetch-host-xray "$ZEPHYR_RELEASE_DIR"
+          gzip -dc "$ZEPHYR_RELEASE_DIR"/mihomo-linux-*.gz > "$ZEPHYR_RELEASE_DIR/mihomo"
+          chmod 700 "$ZEPHYR_RELEASE_DIR/mihomo"
+          export XDG_DATA_HOME="$RUNNER_TEMP/zephyr-test-data"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/zephyr-test-settings"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/zephyr-test-cache"
+          mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+          cargo llvm-cov -p Zephyr --locked --no-report --lib -j 2 -- \
+            --ignored --exact --color never --test-threads=1 \
+            kernel::providers::tests::official_managed_dependencies_are_pinned_before_check \
+            kernel::supervisor::bundled::tests::official_candidate_check_preserves_the_live_config_and_stream \
+            kernel::supervisor::bundled::tests::official_global_requires_the_requested_proxy_before_activation \
+            kernel::supervisor::bundled::tests::official_primary_requires_exact_accepted_generation \
+            kernel::supervisor::recovery::tests::official_abandoned_admission_removes_plaintext \
+            kernel::supervisor::extension_tests::official_bundled_selection_survives_managed_handoff \
+            kernel::supervisor::extension_tests::official_bundled_selection_with_runtime_mode_change \
+            kernel::prepared::switch::live::official_switch_preview_enforces_frontend_grants \
+            kernel::supervisor::extension_tests::official_bundled_native_managed_chain_restores_only_stable \
+            kernel::supervisor::extension_tests::official_native_recovery \
+            kernel::supervisor::extension_tests::official_cold_recovery_stop_during_last_authorization \
+            kernel::supervisor::extension_tests::official_observing_managed_exit_restores_native \
+            kernel::supervisor::extension_tests::official_cold_retry_reauthorizes_previous_snapshot_at_limit \
+            kernel::supervisor::extension_tests::official_checked_child_retains_lease_until_exit \
+            kernel::supervisor::extension_tests::official_fake_addresses_follow_profile_across_checked_restarts \
+            kernel::supervisor::extension_tests::official_bundled_pool_restart_never_reassigns_a_denied_address \
+            kernel::supervisor::federation::tests::official_helper_proves_each_mapping_without_dialing \
+            | tee "$RUNNER_TEMP/desktop-kernel-check.log"
+          grep -F 'test result: ok. 17 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/desktop-kernel-check.log"
+
+      - name: Verify isolated desktop switches and interrupted commits
+        env:
+          ZEPHYR_RELEASE_DIR: ${{ runner.temp }}/kernels
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/bench/kernel/switch_cases.sh
+        shell: bash
+        run: |
+          cargo llvm-cov -p Zephyr --locked --no-report --lib -j 2 | tee "$RUNNER_TEMP/switch-cases.log"
+          grep -Fx 'Verified 29 isolated desktop switches' "$RUNNER_TEMP/switch-cases.log"
+
+      - name: Verify wake, handoff, Xray controls and supervised federation in an isolated network
+        env:
+          ZEPHYR_RELEASE_DIR: ${{ runner.temp }}/kernels
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/bench/kernel/isolated.sh
+        shell: bash
+        run: |
+          cargo llvm-cov --locked --no-report --lib -p Zephyr -j 2 -- \
+            --ignored --exact --color never --test-threads=1 \
+            core_manager::core::resume::tests::official_wake_requires_a_current_owned_controller \
+            kernel::control::rpc::tests::official_rpc_observes_and_resets_only_the_delivered_group \
+            kernel::supervisor::extension_tests::official_managed_handoff_rechecks_snapshot_after_commit_failure \
+            kernel::supervisor::extension_tests::official_managed_handoff_restarts_after_unexpected_exit \
+            kernel::supervisor::extension_tests::official_cold_retry_reauthorizes_previous_snapshot_at_limit \
+            kernel::supervisor::routed::tests::official_routed_child_checks_the_real_destination_and_retires_controls \
+            kernel::supervisor::routed::tests::official_routed_journal_replays_the_checked_selection_with_a_fresh_endpoint \
+            kernel::supervisor::federation::supervised::official_supervised_federation \
+            kernel::supervisor::federation::supervised::official_supervised_network \
+            kernel::supervisor::federation::supervised::official_supervised_selection \
+            kernel::supervisor::federation::supervised::official_supervised_subscription \
+            kernel::supervisor::federation::supervised::official_supervised_subscription_traffic \
+            kernel::supervisor::federation::supervised::official_supervised_multi_ua \
+            kernel::supervisor::federation::supervised::official_supervised_start_timeout \
+            | tee "$RUNNER_TEMP/supervised.log"
+          grep -F 'test result: ok. 14 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/supervised.log"
+
+      - name: Check desktop wake evidence against isolated TUN loss and misroutes
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/bench/kernel/tun_loss.sh
+        run: cargo llvm-cov --locked --no-report --lib -p Zephyr -j 2
+
+      - name: Verify bundled TUN readback without a webview in an isolated network
+        env:
+          ZEPHYR_RELEASE_DIR: ${{ runner.temp }}/kernels
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/bench/kernel/tun_patch.sh
+        run: cargo llvm-cov --locked --no-report --lib -p Zephyr -j 2
 
       - name: Run Rust tests (debug, with coverage)
         # cargo-llvm-cov runs the same test suite under coverage
@@ -261,6 +428,7 @@ jobs:
             $out = "$env:RUNNER_TEMP\msi-$arch"
             New-Item -ItemType Directory -Force $out | Out-Null
             Set-Content "$out\placeholder.txt" "placeholder"
+            Set-Content "$out\service.txt" "service $arch"
             Push-Location $out
             try {
               & "$wix\candle.exe" -nologo -arch $arch -ext "$wix\WixUtilExtension.dll" $product $fragment
@@ -308,4 +476,5 @@ jobs:
               }
             }
             Write-Host "${arch}: fragment links and its actions are in order"
+            & ./scripts/verify-msi-service.ps1 -Package "$out\check.msi" -ExpectedHash (Get-FileHash "$out\service.txt").Hash
           }

@@ -26,6 +26,7 @@ use crate::core_manager::ensure_app_storage;
 // ---------------------------------------------------------------------------
 
 mod commands_core;
+mod diagnostic;
 mod failover_commands;
 pub(crate) mod host;
 mod kv_commands;
@@ -111,8 +112,8 @@ impl PrismState {
             .ok()
             .map(|paths| paths.app_data_dir.join("prism"));
 
-        // Initialize SmartState using tauri::async_runtime::block_on
-        // This works regardless of whether a tokio runtime is already active
+        // Called during synchronous app setup. Async callers must move
+        // construction to a blocking worker before driving the runtime.
         let smart_state = prism_dir.as_ref().and_then(|dir| {
             std::fs::create_dir_all(dir).ok()?;
             let config = smart_state::SmartStateConfig::new(dir);
@@ -395,7 +396,7 @@ pub(crate) fn remove_native_output_from_response(value: &mut serde_json::Value) 
 }
 
 pub(crate) fn runtime_reload_unconfirmed(app: &AppHandle) -> bool {
-    let state = tauri::Manager::state::<crate::core_manager::MihomoState>(app);
+    let state = tauri::Manager::state::<crate::core_manager::CoreState>(app);
     let unconfirmed = crate::backend_event::lock_best_effort(&state.0).runtime_reload_unconfirmed();
     unconfirmed
 }

@@ -101,6 +101,7 @@ ignore = [
 unmaintained = "workspace"
 
 [licenses]
+# Only listed licenses are accepted. GPL and AGPL are deliberately absent.
 allow = [
   "MIT",
   "Apache-2.0",

@@ -1,0 +1,207 @@
+//! The process holds the pending pair across timeouts, cancellation and late
+//! callbacks. Only a fresh proof for this exact delivery can thaw the writer.
+use super::{delivery::eligible, linux, lock, ManagedChild, Process, ProcessOwner, ProcessRole};
+use crate::kernel::control::ready::Start;
+use rand::RngExt as _;
+use std::{io, os::fd::AsRawFd as _, sync::Arc};
+use tokio::time::Instant;
+use zephyr_kernel::{
+    control::RuntimeFacts,
+    managed::{AuditedConfig, PendingSignal},
+};
+use zephyr_kernel_install::{SignalWrite, StagedSignal};
+
+pub(super) struct Attempt {
+    target: ProcessOwner,
+    pair: Arc<PendingSignal>,
+    sent: bool,
+}
+
+/// Prepared on the blocking pool. Does not own the running child or give
+/// permission to change it after the source generation has been retired.
+pub struct SignalPlan {
+    source: ProcessOwner,
+    target: ProcessOwner,
+    staged: StagedSignal,
+}
+
+impl SignalPlan {
+    /// Exact bytes and dependencies for the private recovery snapshot.
+    #[must_use]
+    pub fn candidate(&self) -> &PendingSignal {
+        self.staged.candidate()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum Dispatch {
+    AwaitingEvidence,
+    Unknown,
+}
+
+/// A sample is deliberately separate from publication. Recheck the operation
+/// and the process under the lifecycle owner's commit guard.
+pub struct SignalProof {
+    attempt: Arc<Attempt>,
+    facts: RuntimeFacts,
+    expires: Instant,
+}
+
+fn stale() -> io::Error {
+    io::Error::other("kernel delivery no longer applicable")
+}
+
+impl Process {
+    fn waiting(&mut self, target: ProcessOwner) -> Option<&Arc<Attempt>> {
+        let owner = self.registration.as_ref()?.owner;
+        if owner.operation != target.operation || !self.owns(owner) {
+            return None;
+        }
+        self.delivery
+            .pending
+            .as_ref()
+            .filter(|p| p.target == target)
+    }
+}
+
+impl ManagedChild {
+    /// No external check here. The pinned kernel validates before its second
+    /// read. A different process, build or dependency set needs a fresh start.
+    pub fn prepare_signal(
+        &self,
+        source: ProcessOwner,
+        target: ProcessOwner,
+        template: &AuditedConfig,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<SignalPlan> {
+        if target.role != ProcessRole::Primary
+            || target.run.session != source.run.session
+            || target.run.instance != source.run.instance
+            || target.run.apply <= source.run.apply
+            || target.operation == source.operation
+            || !eligible(template)
+            || !active()
+        {
+            return Err(stale());
+        }
+        let (checked, previous) = {
+            let mut process = lock(&self.0);
+            if !process.accepts(source) {
+                return Err(stale());
+            }
+            (
+                Arc::clone(process.checked.as_ref().ok_or_else(stale)?),
+                Arc::clone(process.delivery.confirmed.as_ref().ok_or_else(stale)?),
+            )
+        };
+        let secret: String = rand::rng()
+            .sample_iter(rand::distr::Alphanumeric)
+            .take(32)
+            .map(char::from)
+            .collect();
+        let pair = PendingSignal::prepare(previous, template, &secret).ok_or_else(stale)?;
+        let staged = checked.stage_signal(Arc::new(pair), active)?;
+        Ok(SignalPlan {
+            source,
+            target,
+            staged,
+        })
+    }
+
+    /// Called after lifecycle admission. Err is strictly before replacement.
+    /// From rename until proof or verified stop, even a lost signal freezes
+    /// all later writes. Only the process handle held here may receive HUP.
+    pub fn dispatch_signal(&self, plan: SignalPlan) -> io::Result<Dispatch> {
+        let mut process = lock(&self.0);
+        if !process.accepts(plan.source) {
+            return Err(stale());
+        }
+        let pidfd = linux::pidfd(process.child.id()).ok_or_else(stale)?;
+        let pair = Arc::clone(plan.staged.candidate());
+        let Process {
+            registration,
+            checked,
+            delivery,
+            ..
+        } = &mut *process;
+        let reg = registration.as_mut().ok_or_else(stale)?;
+        let current = delivery.confirmed.as_deref().ok_or_else(stale)?;
+        if !std::ptr::eq(current, pair.previous()) {
+            return Err(stale());
+        }
+        let status = plan.staged.replace(checked.as_ref().ok_or_else(stale)?)?;
+        reg.owner.operation = plan.target.operation;
+        let sent = status == SignalWrite::Installed && {
+            // SAFETY: the descriptor was opened while holding our unreaped
+            // child's lock. No user-supplied PID, group or siginfo pointer.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.as_raw_fd(),
+                    libc::SIGHUP,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0_u32,
+                ) == 0
+            }
+        };
+        delivery.pending = Some(Arc::new(Attempt {
+            target: plan.target,
+            pair,
+            sent,
+        }));
+        drop(process);
+        Ok(if sent {
+            Dispatch::AwaitingEvidence
+        } else {
+            Dispatch::Unknown
+        })
+    }
+
+    /// A timeout is inconclusive. Reconciliation can only reread the pending
+    /// pair. It never signals again or reopens the file for writing.
+    pub async fn reconcile_signal(
+        &self,
+        target: ProcessOwner,
+        deadline: Instant,
+    ) -> Option<SignalProof> {
+        let attempt = self
+            .with_process(deadline, |process| process.waiting(target).cloned())
+            .await?;
+        if !attempt.sent {
+            return None;
+        }
+        let facts = self
+            .sample(
+                attempt.pair.next(),
+                Start::Signal {
+                    previous: attempt.pair.previous(),
+                },
+                deadline,
+            )
+            .await?;
+        Some(SignalProof {
+            attempt,
+            facts,
+            expires: deadline,
+        })
+    }
+
+    #[must_use]
+    pub fn commit_signal(&self, proof: SignalProof) -> Option<(Arc<AuditedConfig>, RuntimeFacts)> {
+        let mut process = self.0.try_lock().ok()?;
+        let target = proof.attempt.target;
+        if !Arc::ptr_eq(process.waiting(target)?, &proof.attempt) || Instant::now() >= proof.expires
+        {
+            return None;
+        }
+        let next = Arc::clone(proof.attempt.pair.next());
+        process.registration.as_mut()?.owner = target;
+        process.delivery.confirmed = Some(Arc::clone(&next));
+        process.delivery.pending = None;
+        process.delivery.refresh = None;
+        drop(process);
+        drop(proof.attempt);
+        Some((next, proof.facts))
+    }
+}

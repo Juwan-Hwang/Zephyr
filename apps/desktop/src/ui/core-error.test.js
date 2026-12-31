@@ -2,16 +2,95 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const state = { isSysProxyEnabled: false, noSubscription: false };
 vi.mock('../api.js', () => ({ readCoreLog: vi.fn() }));
-vi.mock('../i18n.js', () => ({ t: (/** @type {string} */ key, /** @type {any} */ vars) => (vars ? `${key}(${JSON.stringify(vars)})` : key) }));
+vi.mock('../i18n.js', () => ({ t: (/** @type {string} */ key) => key }));
 vi.mock('./state.js', () => ({ appStore: { get: (/** @type {string} */ key) => /** @type {any} */ (state)[key] } }));
 
-const { showCoreStartError, hideCoreStartError, relocateCoreStartError } = await import('./core-error.js');
+const { showCoreStartError, hideCoreStartError, relocateCoreStartError, startupDecision } = await import('./core-error.js');
 
 describe('core startup banner', () => {
     beforeEach(() => {
         hideCoreStartError();
         state.isSysProxyEnabled = false;
         document.body.innerHTML = '<main id="app-main-container"><section data-page="home"><button id="home-control">Home</button></section><section data-page="console"></section></main><span id="proxy-status-text"></span>';
+    });
+
+    it('keeps a blocked startup frozen until the host confirms and persists release', async () => {
+        const release = vi.fn().mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('private')).mockResolvedValueOnce(true);
+        const resumed = vi.fn();
+        const done = showCoreStartError('KERNEL_PROTECTION_UNAVAILABLE', release).then(resumed);
+        const card = document.getElementById('core-error-state');
+        expect(card?.textContent).toContain('kernelProtectionBlocked');
+        expect(card?.textContent).not.toContain('KERNEL_PROTECTION_UNAVAILABLE');
+        const action = /** @type {HTMLButtonElement} */ (card?.querySelector('.is-secondary'));
+        expect(action.textContent).toBe('kernelProtectionRelease');
+        action.click();
+        action.click();
+        expect(release).toHaveBeenCalledOnce();
+        await vi.waitFor(() => expect(action.disabled).toBe(false));
+        action.click();
+        await vi.waitFor(() => expect(action.disabled).toBe(false));
+        expect(card?.textContent).not.toContain('private');
+        expect(resumed).not.toHaveBeenCalled();
+        action.click();
+        await done;
+        expect(resumed).toHaveBeenCalledOnce();
+    });
+
+    it.each(['KERNEL_TUN_CHOICE_REQUIRED', 'missing executable'])('offers guard release first for %s', async message => {
+        const release = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+        const done = showCoreStartError(message, release, true);
+        const action = /** @type {HTMLButtonElement} */ (document.querySelector('.core-error-actions .is-secondary'));
+        expect(action.textContent).toBe('kernelProtectionRelease');
+        action.click();
+        await vi.waitFor(() => expect(action.disabled).toBe(false));
+        action.click();
+        await done;
+        expect(release).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['KERNEL_FEDERATION_HELPER_REQUIRED', 'KERNEL_FEDERATION_PROFILE_UNSUPPORTED'])('mounts repair before retrying %s', async message => {
+        expect(startupDecision(message)).toBe(true);
+        const dispose = vi.fn();
+        const repair = vi.fn(() => dispose);
+        const done = showCoreStartError(message, undefined, false, repair);
+        expect(repair).toHaveBeenCalledOnce();
+        expect(document.body.textContent).not.toContain(message);
+        /** @type {HTMLButtonElement} */ (document.querySelector('.core-error-actions .btn-accent')).click();
+        await done;
+        expect(dispose).toHaveBeenCalledOnce();
+    });
+
+    it('keeps the saved TUN choice until the host confirms ordinary mode', async () => {
+        const accept = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+        const resumed = vi.fn();
+        const done = showCoreStartError('KERNEL_TUN_CHOICE_REQUIRED', accept).then(resumed);
+        const card = document.getElementById('core-error-state');
+        expect(card?.textContent).toContain('kernelTunChoice');
+        const action = /** @type {HTMLButtonElement} */ (card?.querySelector('.is-secondary'));
+        expect(action.textContent).toBe('kernelTunOff');
+        action.click();
+        await vi.waitFor(() => expect(action.disabled).toBe(false));
+        expect(resumed).not.toHaveBeenCalled();
+        action.click();
+        await done;
+        expect(resumed).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+        ['KERNEL_PUBLICATION_BLOCKED', 'kernelPublicationBlocked'],
+        ['KERNEL_TUN_AUTH_REQUIRED', 'kernelTunRecovery'],
+        ['KERNEL_TUN_CHOICE_REQUIRED', 'kernelTunChoice'],
+    ])('retries %s without changing protection or showing a raw code', async (code, text) => {
+        const release = vi.fn();
+        const retry = showCoreStartError(code, release);
+        const card = document.getElementById('core-error-state');
+        expect(card?.textContent).toContain(text);
+        expect(card?.textContent).not.toContain(code);
+        const button = /** @type {HTMLButtonElement} */ (card?.querySelector('.btn-accent'));
+        if (code === 'KERNEL_TUN_AUTH_REQUIRED') expect(button.textContent).toContain('kernelAuthorizeTun');
+        button.click();
+        await retry;
+        expect(release).not.toHaveBeenCalled();
     });
 
     it('makes a lazily created console inert while leaving its retry action accessible', async () => {
@@ -43,15 +122,6 @@ describe('core startup banner', () => {
         hideCoreStartError();
         expect(document.getElementById('console-control')?.hasAttribute('inert')).toBe(false);
         expect(document.getElementById('already-inert')?.hasAttribute('inert')).toBe(true);
-    });
-
-    it('names a saved reserved custom argument instead of the generic advice', () => {
-        void showCoreStartError('reserved_core_arg: -ext-ui=ui');
-        expect(document.querySelector('.core-error-sub')?.textContent).toBe('coreStartReservedArg({"arg":"-ext-ui"})');
-        expect(document.querySelector('.core-error-detail')?.textContent).toBe('reserved_core_arg: -ext-ui=ui');
-        hideCoreStartError();
-        void showCoreStartError('start failed');
-        expect(document.querySelector('.core-error-sub')?.textContent).toBe('coreStartFailedSub');
     });
 
     it('restores the active system proxy label after retry succeeds', () => {

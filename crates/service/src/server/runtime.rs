@@ -2,9 +2,9 @@
 //! cores it runs, at most one per account.
 
 use super::launch;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::os::windows::io::OwnedHandle;
-use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use windows_sys::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, NO_ERROR};
 use windows_sys::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
@@ -14,32 +14,13 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use zephyr_service::protocol::{CONTROL_STOP_CORES, SERVICE_NAME};
-use zephyr_service::start_tickets::StartTickets;
+use zephyr_service::session::Account;
 use zephyr_service::win::{last_error, wide};
 
-/// How long a stopped core may take to be gone.
-const CORE_EXIT_WAIT_MS: u32 = 5000;
-
-/// A core the service runs for an account.
-pub struct Core {
-    pub process: OwnedHandle,
-    pub pid: u32,
-    /// The connection that started it; the core stops when it closes.
-    pub connection: u64,
-}
-
-/// The service's state, set up once in `service_main`.
 pub struct Runtime {
-    /// The service status handle (an opaque value, kept as an integer).
     status: usize,
-    /// Every core joins this Job Object: they all end with the service.
     pub job: OwnedHandle,
-    /// The running cores by account SID.
-    cores: Mutex<HashMap<String, Core>>,
-    /// Held for a whole start, so two starts never overlap.
-    pub starting: Mutex<()>,
-    /// Which pending starts are still wanted (see `StartTickets`).
-    pub tickets: StartTickets,
+    pub accounts: BTreeMap<String, Arc<Account<launch::Core>>>,
     stop: (Mutex<bool>, Condvar),
 }
 
@@ -51,95 +32,14 @@ pub fn runtime() -> Option<&'static Runtime> {
 }
 
 impl Runtime {
-    /// Record `core` as `sid`'s core.
-    pub fn insert_core(&self, sid: &str, core: Core) {
-        let replaced = self.lock_cores().insert(sid.to_owned(), core);
-        if let Some(old) = replaced {
-            launch::terminate(&old.process, CORE_EXIT_WAIT_MS);
+    fn stop_all_cores(&self) {
+        for account in self.accounts.values() {
+            let _result = account.stop_all();
         }
     }
 
-    /// Stop `sid`'s core; whether one was running. A core that does not exit
-    /// in time stays recorded and its PID is the error, so nothing replaces
-    /// it while it still runs. Call with `starting` held, so a start in
-    /// progress is not missed.
-    pub fn stop_core(&self, sid: &str) -> Result<bool, u32> {
-        let Some(core) = self.lock_cores().remove(sid) else {
-            return Ok(false);
-        };
-        let running = launch::is_running(&core.process);
-        if launch::terminate(&core.process, CORE_EXIT_WAIT_MS) {
-            return Ok(running);
-        }
-        let pid = core.pid;
-        self.lock_cores().entry(sid.to_owned()).or_insert(core);
-        Err(pid)
-    }
-
-    /// Stop `sid`'s core when `connection` started it (that connection closed).
-    /// Waits for a start in progress, and a new start waits for this: a
-    /// replacement never starts while the old core is still exiting.
-    pub fn stop_core_of_connection(&self, sid: &str, connection: u64) {
-        let _no_start = self.lock_starting();
-        let owned_by_connection = {
-            let mut cores = self.lock_cores();
-            if cores
-                .get(sid)
-                .is_some_and(|core| core.connection == connection)
-            {
-                cores.remove(sid)
-            } else {
-                None
-            }
-        };
-        if let Some(core) = owned_by_connection {
-            super::log::write(&format!(
-                "client of {sid} disconnected; stopping core {}",
-                core.pid
-            ));
-            self.retain_unless_exited(sid, core);
-        }
-    }
-
-    /// Terminate `core`; one that does not exit in time stays recorded as
-    /// `sid`'s core, so status still shows it and a later stop or start
-    /// retries it instead of running a second core beside it.
-    pub fn retain_unless_exited(&self, sid: &str, core: Core) -> bool {
-        if launch::terminate(&core.process, CORE_EXIT_WAIT_MS) {
-            return true;
-        }
-        super::log::write(&format!("core {} of {sid} did not exit", core.pid));
-        self.lock_cores().entry(sid.to_owned()).or_insert(core);
-        false
-    }
-
-    /// `sid`'s core's PID, while it runs.
-    pub fn running_core(&self, sid: &str) -> Option<u32> {
-        self.lock_cores()
-            .get(sid)
-            .filter(|core| launch::is_running(&core.process))
-            .map(|core| core.pid)
-    }
-
-    /// Stop every core, including one being started right now (it waits for
-    /// that start to finish), and cancel the starts still reading their core. A core that does not exit in time stays
-    /// recorded (see `retain_unless_exited`).
-    pub fn stop_all_cores(&self) {
-        let _no_start = self.lock_starting();
-        self.tickets.cancel_all();
-        let cores: Vec<(String, Core)> = self.lock_cores().drain().collect();
-        for (sid, core) in cores {
-            self.retain_unless_exited(&sid, core);
-        }
-    }
-
-    /// Hold off starts (see `starting`).
-    pub fn lock_starting(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.starting.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn lock_cores(&self) -> std::sync::MutexGuard<'_, HashMap<String, Core>> {
-        self.cores.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn stopping(&self) -> bool {
+        *self.stop.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn set_status(&self, state: SERVICE_STATUS_CURRENT_STATE, exit_code: u32) {
@@ -211,31 +111,24 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
         RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(control_handler), std::ptr::null())
     };
     if status.is_null() {
-        super::log::write(&format!(
-            "RegisterServiceCtrlHandlerExW failed: {}",
-            last_error()
-        ));
         return;
     }
-    let job = match launch::create_kill_on_close_job() {
-        Ok(job) => job,
-        Err(e) => {
-            super::log::write(&e);
-            report_early_stop(status);
-            return;
-        }
+    let Ok(job) = launch::create_kill_on_close_job() else {
+        report_early_stop(status);
+        return;
     };
+    let users = super::install::authorized_users();
     let runtime = RUNTIME.get_or_init(|| Runtime {
         status: status as usize,
         job,
-        cores: Mutex::new(HashMap::new()),
-        starting: Mutex::new(()),
-        tickets: StartTickets::default(),
+        accounts: users
+            .iter()
+            .map(|sid| (sid.clone(), Arc::new(Account::for_sid(sid.clone()))))
+            .collect(),
         stop: (Mutex::new(false), Condvar::new()),
     });
     runtime.set_status(SERVICE_START_PENDING, NO_ERROR);
-    if let Err(e) = super::pipe::listen(&super::install::authorized_users()) {
-        super::log::write(&format!("cannot listen: {e}"));
+    if users.is_empty() || super::pipe::listen(&users).is_err() {
         runtime.set_status(
             SERVICE_STOPPED,
             windows_sys::Win32::Foundation::ERROR_SERVICE_SPECIFIC_ERROR,
@@ -243,10 +136,8 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
         return;
     }
     runtime.set_status(SERVICE_RUNNING, NO_ERROR);
-    super::log::write(&format!("service {} running", env!("CARGO_PKG_VERSION")));
     runtime.wait_for_stop();
     runtime.stop_all_cores();
-    super::log::write("service stopped");
     runtime.set_status(SERVICE_STOPPED, NO_ERROR);
 }
 
@@ -284,7 +175,6 @@ unsafe extern "system" fn control_handler(
         }
         SERVICE_CONTROL_INTERROGATE => NO_ERROR,
         CONTROL_STOP_CORES => {
-            super::log::write("stop requested through the service control manager");
             runtime.stop_all_cores();
             NO_ERROR
         }

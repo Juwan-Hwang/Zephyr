@@ -3,9 +3,8 @@
 //! Every call the app makes on the pipe is bounded, so a service that hangs
 //! (stuck in a copy, deadlocked, or a process squatting a stalled pipe) can
 //! never hold up a core start, the UI, or the app's exit. When a bound
-//! passes, the app gives up on the service for now and uses the path it has
-//! without it (see the app's `service_mode`). Pure, so the arithmetic is
-//! tested on every platform.
+//! passes, the connection is spent. A timeout never authorizes a second
+//! launch. Pure, so the arithmetic is tested on every platform.
 
 use crate::protocol::Request;
 use std::time::{Duration, Instant};
@@ -21,22 +20,22 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// ends it, so the answer may take that long; a little more for the pipe.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// `StartCore`: the service may first stop the previous core (up to 5 s),
-/// then copies the core (tens of MB, read as the caller and hashed, which an
-/// antivirus scan can slow down) and starts it. Generous, but still bounded.
+/// Preparation hashes and stages the core as the caller. Neither preparation
+/// nor launch can implicitly stop a previous generation.
 pub const START_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// The app hashing the core it is about to ask the service to start (tens
-/// of MB, which an antivirus scan can slow down), before it connects.
-pub const HASH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long the answer to `request` may take, from sending it.
 #[must_use]
 pub const fn request_timeout(request: &Request) -> Duration {
     match request {
-        Request::StartCore(_) => START_TIMEOUT,
-        Request::StopCore => STOP_TIMEOUT,
-        Request::Hello { .. } | Request::Status => REQUEST_TIMEOUT,
+        Request::PrepareCore(_) | Request::ReprepareRollback { .. } | Request::StartCore(_) => {
+            START_TIMEOUT
+        }
+        Request::StopCore { .. } => STOP_TIMEOUT,
+        Request::Hello { .. }
+        | Request::Guard { .. }
+        | Request::ConfirmCore { .. }
+        | Request::Status { .. } => REQUEST_TIMEOUT,
     }
 }
 
@@ -96,15 +95,39 @@ mod tests {
             request_timeout(&Request::Hello { protocol: 1 }),
             REQUEST_TIMEOUT
         );
-        assert_eq!(request_timeout(&Request::Status), REQUEST_TIMEOUT);
-        assert_eq!(request_timeout(&Request::StopCore), STOP_TIMEOUT);
-        let start = Request::StartCore(StartCore {
-            core_dir: String::new(),
-            args: Vec::new(),
-            log_path: None,
-            expected_core_sha256: None,
-        });
-        assert_eq!(request_timeout(&start), START_TIMEOUT);
+        assert_eq!(request_timeout(&Request::Status {}), REQUEST_TIMEOUT);
+        assert_eq!(
+            request_timeout(&Request::StopCore {
+                instance: std::num::NonZeroU64::MIN
+            }),
+            STOP_TIMEOUT
+        );
+        let start = StartCore {
+            kernel: zephyr_kernel::KernelKind::Mihomo,
+            instance: std::num::NonZeroU64::MIN,
+            build: [0; 32],
+            delivery: [0; 32],
+            startup: crate::protocol::Startup::Delivered,
+        };
+        assert_eq!(
+            request_timeout(&Request::PrepareCore(start.clone())),
+            START_TIMEOUT
+        );
+        assert_eq!(
+            request_timeout(&Request::ReprepareRollback {
+                start: start.clone(),
+                ticket: std::num::NonZeroU64::MIN,
+            }),
+            START_TIMEOUT
+        );
+        assert_eq!(
+            request_timeout(&Request::ConfirmCore {
+                start: start.clone(),
+                fallback: None
+            }),
+            REQUEST_TIMEOUT
+        );
+        assert_eq!(request_timeout(&Request::StartCore(start)), START_TIMEOUT);
         // The bounds the app was asked for: ~2 s to connect, ~5 s an answer,
         // longer only where the service itself waits.
         assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(2));

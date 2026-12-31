@@ -82,10 +82,11 @@ function onSubscriptionUpdated(event) {
     // window would queue a reload that a startup rebuild finishing later
     // would run during shutdown.
     if (_registration === null) return;
-    const payload = /** @type {{ name?: unknown, profileChanged?: unknown } | null | undefined} */ (event?.payload);
+    const payload = /** @type {{ name?: unknown, profileChanged?: unknown, hostManaged?: unknown } | null | undefined} */ (event?.payload);
     const name = typeof payload?.name === 'string' && payload.name ? payload.name : null;
-    // Usage figures alone leave the running core as it is.
-    announce(name, Boolean(name) && payload?.profileChanged === true);
+    // A managed refresh belongs to the original run, even if another core
+    // is active by the time this notification reaches the webview.
+    announce(name, Boolean(name) && payload?.profileChanged === true && payload.hostManaged !== true);
 }
 
 /**

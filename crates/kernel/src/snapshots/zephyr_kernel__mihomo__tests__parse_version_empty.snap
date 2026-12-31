@@ -1,0 +1,5 @@
+---
+source: crates/kernel/src/mihomo.rs
+expression: "version_text(\"\")"
+---
+

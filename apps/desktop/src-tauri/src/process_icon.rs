@@ -383,6 +383,10 @@ const fn refresh_network_mounts() {}
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn network_mounts() -> Option<std::sync::Arc<[PathBuf]>> {
+    #[cfg(all(test, target_os = "linux"))]
+    if tests::linux::LOCAL_FIXTURE.get() {
+        return Some(std::sync::Arc::from([]));
+    }
     let cached = MOUNTS.lock().ok().and_then(|guard| {
         guard
             .as_ref()
@@ -2135,15 +2139,38 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    mod linux {
+    pub(super) mod linux {
         use super::super::platform::{
             build_index, exec_program, icon_names_for, is_shared_dir, match_desktop_entry,
             parse_desktop, pick, resolve_icon, runs_in_terminal, DesktopEntry,
         };
         use std::path::{Path, PathBuf};
 
+        // These fixtures model local desktop applications even if the test
+        // runner hosts its temporary directory on a network filesystem.
+        // Keep the synthetic mount table scoped to this thread and test.
+        std::thread_local! {
+            pub(in crate::process_icon) static LOCAL_FIXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+
+        struct LocalFixture;
+
+        impl LocalFixture {
+            fn enter() -> Self {
+                assert!(!LOCAL_FIXTURE.replace(true));
+                Self
+            }
+        }
+
+        impl Drop for LocalFixture {
+            fn drop(&mut self) {
+                LOCAL_FIXTURE.set(false);
+            }
+        }
+
         #[test]
         fn skips_desktop_links_whose_target_cannot_be_checked() {
+            let _local = LocalFixture::enter();
             let tmp = tempfile::tempdir().unwrap();
             let apps = tmp.path().join("applications");
             std::fs::create_dir_all(&apps).unwrap();
@@ -2243,6 +2270,7 @@ mod tests {
 
         #[test]
         fn matches_desktop_entries_and_resolves_hicolor_icons() {
+            let _local = LocalFixture::enter();
             let tmp = tempfile::tempdir().unwrap();
             let apps = tmp.path().join("applications");
             std::fs::create_dir_all(&apps).unwrap();
@@ -2348,6 +2376,7 @@ mod tests {
 
         #[test]
         fn shared_launchers_do_not_lend_their_icon() {
+            let _local = LocalFixture::enter();
             let tmp = tempfile::tempdir().unwrap();
             let apps = tmp.path().join("applications");
             std::fs::create_dir_all(&apps).unwrap();
@@ -2436,6 +2465,7 @@ mod tests {
 
         #[test]
         fn a_command_run_in_a_terminal_does_not_lend_its_icon_to_the_terminal() {
+            let _local = LocalFixture::enter();
             let tmp = tempfile::tempdir().unwrap();
             let apps = tmp.path().join("applications");
             std::fs::create_dir_all(&apps).unwrap();
@@ -2477,6 +2507,7 @@ mod tests {
 
         #[test]
         fn a_desktop_id_listed_twice_counts_once_and_disagreeing_ids_match_nothing() {
+            let _local = LocalFixture::enter();
             let tmp = tempfile::tempdir().unwrap();
             let user = tmp.path().join("user/applications");
             let system = tmp.path().join("system/applications");
@@ -2515,6 +2546,7 @@ mod tests {
 
         #[test]
         fn exec_names_the_program_and_try_exec_only_backs_up_a_launcher() {
+            let _local = LocalFixture::enter();
             let tmp = tempfile::tempdir().unwrap();
             let check = tmp.path().join("app-check");
             let app = tmp.path().join("real-app");
@@ -2550,6 +2582,7 @@ mod tests {
 
         #[test]
         fn an_applications_folder_does_not_lend_its_only_app_icon() {
+            let _local = LocalFixture::enter();
             let tmp = tempfile::tempdir().unwrap();
             let home = tmp.path().join("home");
             let dir = home.join("Applications");
@@ -2575,6 +2608,7 @@ mod tests {
 
         #[test]
         fn symlinked_home_dirs_still_count_as_shared() {
+            let _local = LocalFixture::enter();
             let tmp = tempfile::tempdir().unwrap();
             let real = tmp.path().join("real-home");
             std::fs::create_dir_all(real.join(".local/bin")).unwrap();
@@ -2595,6 +2629,7 @@ mod tests {
 
         #[test]
         fn an_iconless_app_still_claims_its_directory_share() {
+            let _local = LocalFixture::enter();
             let tmp = tempfile::tempdir().unwrap();
             let apps = tmp.path().join("applications");
             std::fs::create_dir_all(&apps).unwrap();
@@ -2624,6 +2659,7 @@ mod tests {
 
         #[test]
         fn shared_and_ambiguous_dirs_do_not_match_by_directory() {
+            let _local = LocalFixture::enter();
             let tmp = tempfile::tempdir().unwrap();
             let home = tmp.path().join("home");
             let user_bin = home.join(".local/bin");

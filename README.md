@@ -3,13 +3,13 @@
 <h1>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="apps/desktop/src-tauri/icons/lockup-white.svg">
-  <img src="apps/desktop/src-tauri/icons/lockup.svg" alt="Zephyr - 现代 Mihomo GUI 客户端 Logo" width="420">
+  <img src="apps/desktop/src-tauri/icons/lockup.svg" alt="Zephyr 多内核桌面代理客户端" width="420">
 </picture>
 </h1>
 
 **安全至上 · 极简美学 · 轻量高效**
 
-*一款 Mihomo GUI。*
+*多内核桌面代理客户端，默认使用 Mihomo。*
 
 [![Stars](https://badgen.net/github/stars/Juwan-Hwang/Zephyr?icon=github&color=blue)](https://github.com/Juwan-Hwang/Zephyr/stargazers)
 [![Release](https://badgen.net/github/release/Juwan-Hwang/Zephyr?icon=git&color=cyan)](https://github.com/Juwan-Hwang/Zephyr/releases)
@@ -83,13 +83,28 @@ Zephyr 正受到开发者与用户的关注。
 
 ### 核心能力
 
-- **Mihomo 核心管理** — 启动、停止、重启代理核心
+- **内核管理** — 默认使用 Mihomo，按需安装 sing-box 和 Xray 扩展
 - **多配置管理** — 创建、编辑、切换 YAML 配置
 - **订阅管理** — URL、文件、拖拽导入，Base64 自动解码
 - **代理模式切换** — 规则、全局、直连三种模式
 - **系统代理** — Windows / macOS / Linux 原生系统代理管理
 - **TUN 模式** — 系统级代理
 - **连接与流量** — 实时连接列表、连接关闭、上下行速度、历史趋势
+
+### 选择与切换内核
+
+在**设置 → 内核**查看运行状态、配置覆盖和全局默认值。Full 仅随附 Mihomo，Lite 需已有内核资源。扩展独立运行。安装固定版本时，Zephyr 按 [kernels.toml](kernels.toml) 中的 SHA-256 校验下载包、可执行文件与配套库。更新到上游最新版时，Zephyr 用 GitHub 发布信息中的 SHA-256 校验下载包，再在本地计算解包文件的摘要。需要固定版本的运行模式可能拒绝这类更新。已安装不代表当前配置可用，本机握手成功也不代表外网可达。
+
+- **托管配置**：从 Mihomo YAML 或订阅开始。有配置覆盖时，修改全局默认值不会切换当前内核。临时试用可选“仅切换，不改偏好”。可用选项取决于平台、权限和当前会话。
+- **预览**：缺少扩展时可能触发下载。确认前请检查受影响的规则、节点选择和重连提示。跨进程切换可能中断现有连接。若显示“撤销上次切换”，撤销时仍需重新验证旧配置。
+- **原生配置**：“原样运行 sing-box 配置”保留文件原始字节。仅选择可信文件，尤其要检查网络访问和外部日志输出。原生运行不自动设置系统代理，不提供托管 TUN 或提权；部分控制不可用。
+- **按需辅助内核**：Windows、macOS 和 Linux 默认开启，可在内核设置中关闭。Mihomo 使用需要补齐节点的 TCP 配置时须已安装并核验 sing-box。只有选中或命中依赖节点才启动辅助进程，无会话和待处理请求且空闲 60 秒后回收。关闭会断开辅助连接；辅助核故障不回落直连。自动订阅可能追加一次 SFM 请求；只需首答时请选择仅主请求。
+
+系统代理仅影响遵循代理设置的应用。Windows、macOS 和 Linux 的托管 TUN 默认启用全机断线保护。`protect_during_disconnect` 为 `true` 时必须建立系统保护，`false` 则明确关闭。无法核实时拒绝启动和下载。保护会在内核或界面退出后继续阻断直连；请在内核状态中确认解除后再卸载。解除会保存 `false`。
+
+Windows 和 macOS 使用 v11 宿主协议，Linux 断线保护使用 v12。Windows 使用 WFP，全机保护绑定到启用它的账户。服务信任该账户下的进程，桌面确认框不能阻止同一账户的其他程序解除保护。切换到其他账户使用托管 TUN 前，请先用原账户解除保护。macOS 要求标准 PF 通配锚且无遗留状态；Linux 需要 nftables、cgroup v2、pkexec 和 root 安装的 `/usr/libexec/zephyr-service`（deb/rpm 随包，AppImage 需另装）。首次启用前请先安装内核并保留本地恢复入口。测试范围与中断测量见[本地验证说明](bench/kernel/README.md)。
+
+Linux Full 版升级后，如果已启用 TUN 但本地 Mihomo 和固定版本不符，可在启动受阻时点“重试”。确认后会离线恢复随包版本并请求网络权限，可能降级 Mihomo。原文件保留在 `core/before-protected-tun-*/`，无需解除断线保护。
 
 ### Prism Engine
 
@@ -114,7 +129,7 @@ Zephyr 采用纵深防御策略：
 |------|----------|----------|
 | **加密** | 机器绑定加密 | 以硬件指纹派生密钥加密订阅元数据；代理配置支持可选加密（v2.3.7+） |
 | **网络** | SSRF 防护 | 订阅与规则 URL 下载前进行 DNS 验证；重定向至内网地址将被拦截 |
-| **网络** | DNS 防泄漏 | TUN 模式自动注入 `dns-hijack`，将全部 DNS 流量劫持至 Mihomo |
+| **网络** | DNS 路由 | 托管 Mihomo TUN 使用 `dns-hijack` 处理匹配的 DNS 请求 |
 | **配置** | 配置清洗 | 递归移除危险 YAML 字段，限制 provider 路径遍历 |
 | **脚本** | 运行时隔离 | 脚本运行时不提供网络、文件系统、子进程与 Worker 等宿主 API，并受时间、内存等资源限制约束 |
 | **输入** | 输入验证 | IPC 命令入口进行长度、格式及 UTF-8 安全校验 |
@@ -168,7 +183,7 @@ Zephyr 采用纵深防御策略：
 | 编辑器 | CodeMirror 6 | Prism DSL 编辑体验 |
 | 规则引擎 | clash-prism-* | 规则补丁、插件、脚本沙箱、智能选择 |
 | 包管理 | pnpm workspace | `apps/*` + `packages/*` monorepo |
-| 代理核心 | Mihomo | Clash Meta 内核 |
+| 代理核心 | Mihomo、sing-box、Xray | 独立进程；只有 Mihomo 随 Full 分发 |
 
 ---
 

@@ -9,6 +9,7 @@ dependencies = [
  "aes-gcm",
  "arboard",
  "base64 0.23.1",
+ "block2",
  "chrono",
  "clash-prism-core",
  "clash-prism-extension",
@@ -16,25 +17,35 @@ dependencies = [
  "clash-prism-script",
  "clash-prism-smart",
  "dashmap",
+ "dispatch2",
  "flate2",
  "futures-util",
  "glib",
+ "gtk",
  "hex",
  "hmac",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "insta",
  "libc",
  "minisign",
  "mockall",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "pbkdf2",
  "plist",
  "rand",
  "regex",
  "reqwest",
+ "rfd",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "sha2",
- "tar",
+ "system-configuration",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
@@ -46,7 +57,9 @@ dependencies = [
  "tauri-plugin-window-state",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
+ "tower",
  "unicode-normalization",
  "url",
  "uuid",
@@ -54,6 +67,8 @@ dependencies = [
  "windows-sys 0.101.0",
  "winreg",
  "zephyr-core",
+ "zephyr-kernel",
+ "zephyr-kernel-install",
  "zephyr-service",
  "zephyr-unlock",
  "zip",
@@ -181,6 +196,12 @@ dependencies = [
  "wl-clipboard-rs",
  "x11rb",
 ]
+
+[[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
 name = "askama"
@@ -3853,6 +3874,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "prost"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
+dependencies = [
+ "bytes",
+ "prost-derive",
+]
+
+[[package]]
+name = "prost-derive"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
+dependencies = [
+ "anyhow",
+ "itertools",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4323,6 +4367,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "saphyr-parser"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8af5472a0fd13242ab1e30a2ae6290d5b875a095dd17b21c26d01d556cf766bd"
+dependencies = [
+ "arraydeque",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4809,6 +4863,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
+name = "submorph"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00b770bdb484b3f7545feb1530359b7da6aa21da04ad1c5c5a9e6b82c522ac0b"
+dependencies = [
+ "base64 0.23.1",
+ "percent-encoding",
+ "regex",
+ "saphyr-parser",
+ "serde_json",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4974,7 +5041,6 @@ checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
 dependencies = [
  "filetime",
  "libc",
- "xattr",
 ]
 
 [[package]]
@@ -6844,16 +6910,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
-name = "xattr"
-version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
-dependencies = [
- "libc",
- "rustix",
-]
-
-[[package]]
 name = "xkeysym"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7041,16 +7097,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "zephyr-kernel"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "insta",
+ "memchr",
+ "prost",
+ "saphyr-parser",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2",
+ "submorph",
+ "thiserror 2.0.21",
+ "toml",
+ "url",
+ "zephyr-core",
+]
+
+[[package]]
+name = "zephyr-kernel-install"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "flate2",
+ "hex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "windows-sys 0.61.2",
+ "zephyr-kernel",
+ "zip",
+]
+
+[[package]]
 name = "zephyr-service"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "libc",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
  "tauri-winres",
  "tempfile",
  "windows-sys 0.101.0",
+ "zephyr-kernel",
 ]
 
 [[package]]

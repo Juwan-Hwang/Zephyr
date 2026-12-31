@@ -3,6 +3,9 @@
   "productName": "Zephyr",
   "version": "1.2.0",
   "identifier": "com.zephyr.desktop",
+  "plugins": {
+    "deep-link": { "desktop": { "schemes": ["zephyr", "clash"] } }
+  },
   "build": {
     "beforeDevCommand": "pnpm run dev:frontend",
     "beforeBuildCommand": "pnpm run build:frontend",
@@ -30,13 +33,6 @@
     ],
     "security": {
       "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:* ipc://localhost http://ipc.localhost; frame-ancestors 'none'; form-action 'none'; base-uri 'self'"
-    }
-  },
-  "plugins": {
-    "deep-link": {
-      "desktop": {
-        "schemes": ["clash"]
-      }
     }
   },
   "bundle": {

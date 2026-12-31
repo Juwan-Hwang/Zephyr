@@ -8,7 +8,11 @@ let progressHandler = null;
 const invoke = vi.fn(async (/** @type {string} */ cmd) => {
     const r = responses[cmd];
     if (r instanceof Error) throw r;
-    return typeof r === 'function' ? r() : r;
+    const value = typeof r === 'function' ? await r() : r;
+    if (cmd !== 'get_latest_version') return value;
+    const current = responses.get_core_version;
+    if (current instanceof Error) throw current;
+    return { current_version: current, update_available: value.version !== current, ...value };
 });
 vi.mock('../api.js', () => ({
     invoke: (/** @type {string} */ cmd, /** @type {any} */ args) => invoke(cmd, args),
@@ -55,6 +59,54 @@ beforeEach(() => {
 });
 
 describe('update dialog', () => {
+    it.each([['upd-install', 'full'], ['upd-lite', 'lite']])('allows %s when TUN blocks the core alone', async (button, variant) => {
+        responses.get_latest_version = { version: 'v1.20.0', install_allowed: false };
+        responses.get_latest_client_version = { version: '1.3.0' };
+        openUpdateDialog();
+        await flush();
+        expect(document.querySelector('.upd-sub')?.textContent).toContain('TUN');
+        click(button);
+        await flush();
+        expect(calls('update_core')).toBe(0);
+        expect(invoke).toHaveBeenCalledWith('update_client', { variant });
+        expect(phase()).toBe('done');
+    });
+
+    it('does not report a blocked core as current when the client release changes', async () => {
+        responses.get_latest_version = { version: 'v1.20.0', install_allowed: false };
+        responses.get_latest_client_version = { version: '1.3.0' };
+        responses.update_client = 'Already up to date';
+        openUpdateDialog();
+        await flush();
+        click('upd-install');
+        await flush();
+        expect(phase()).toBe('done');
+        expect(document.getElementById('update-dialog')?.textContent).toContain('The app is up to date');
+        expect(document.querySelector('.upd-sub')?.textContent).toContain('TUN');
+    });
+
+    it('shows the blocked version without offering an unusable install', async () => {
+        responses.get_latest_version = { version: 'v1.20.0', install_allowed: false };
+        openUpdateDialog();
+        await flush();
+        expect(document.querySelector('.upd-new')?.textContent).toBe('v1.20.0');
+        expect(document.getElementById('upd-install')).toBeNull();
+        expect(document.getElementById('upd-later')).not.toBeNull();
+    });
+
+    it.each([
+        ['v1.19.36', 'v1.19.34', true, 'available'],
+        ['v1.19.34', 'v1.19.36', false, 'latest'],
+    ])('ignores the cached display label %s during an update check', async (cached, actual, newer, expected) => {
+        responses.get_core_version = cached;
+        responses.get_latest_version = { version: 'v1.19.35', current_version: actual, update_available: newer };
+        openUpdateDialog();
+        await flush();
+        expect(phase()).toBe(expected);
+        expect(calls('get_core_version')).toBe(0);
+        expect(calls('update_core')).toBe(0);
+    });
+
     it('checks only the core in a Flatpak build', async () => {
         responses.get_flatpak_mode = true;
         // Even if a client release existed, Flatpak mode ignores client updates.

@@ -13,7 +13,10 @@
  * @module ui/proxy-groups
  */
 
-import { getProxies, getConfig, SPECIAL_PROXY_NAMES } from '../api.js';
+import { SPECIAL_PROXY_NAMES } from '../api.js';
+import { getProxies, getConfig } from '../kernel-client.js';
+import { supportsRead } from '../kernel-client/capabilities.js';
+import { appStore } from './state.js';
 import { getRunConfigCached } from './run-config-cache.js';
 
 /**
@@ -534,8 +537,9 @@ export async function fetchProxyGroups(options = {}) {
     // If no category-4 entry exists, providers haven't finished downloading.
     // This approach correctly handles any local proxy name (🟢 直连, 🔴 拒绝,
     // etc.) without needing to enumerate them.
-    const hasProxyProviders = !!(runConfig && runConfig['proxy-providers']
-        && Object.keys(runConfig['proxy-providers']).length > 0);
+    const hasProxyProviders = supportsRead(appStore.get('kernelInfo'), 'proxyProvidersApi')
+        && !!(runConfig && runConfig['proxy-providers']
+            && Object.keys(runConfig['proxy-providers']).length > 0);
     const includeAllGroups = buildIncludeAllSet(runConfig);
     const isIncludeAllGroup = uiGroupName
         ? (uiGroupName === 'GLOBAL' || includeAllGroups.has(uiGroupName))

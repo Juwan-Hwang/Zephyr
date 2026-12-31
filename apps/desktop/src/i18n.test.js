@@ -27,6 +27,25 @@ import { Bus, Events } from './ui/events.js';
 // ═══════════════════════════════════════════════════════════════════════════════
 
 describe('translations', () => {
+    it('localizes extension operations, review counts and the Japanese metadata warning', () => {
+        const keys = Object.keys(translations.en).filter(key => key.startsWith('kernelExt'));
+        expect(translations.ja.subMetadataUnavailable).toContain('メタデータ');
+        for (const [locale, messages] of Object.entries(translations)) {
+            for (const key of [...keys, 'kernelRunNative', 'kernelNativeStarted', 'kernelNativeFailed']) {
+                expect(messages[key], locale + ' ' + key).toBeTruthy();
+                if (locale !== 'en') expect(messages[key]).not.toBe(translations.en[key]);
+            }
+            for (const field of ['Dropped', 'Stale', 'Impacts', 'UnsafeRule']) {
+                expect(messages['kernelExt' + field]).toContain('@@n@@');
+            }
+            expect(messages.kernelExtDownloading).toContain('@@percent@@');
+            expect(messages.kernelExtUnsafePath).toContain('@@path@@');
+            for (const field of ['changed', 'missing', 'dropped']) {
+                expect(messages.kernelChoiceCounts).toContain('@@' + field + '@@');
+            }
+        }
+    });
+
     it('has en translations', () => {
         expect(translations.en).toBeDefined();
         expect(typeof translations.en).toBe('object');

@@ -1,18 +1,19 @@
-use crate::core_manager::MihomoState;
+use crate::core_manager::CoreState;
+use crate::kernel::prepared::{catalog, Previews};
 use crate::{persist_settings, SettingsState};
 use std::fs::{self, File};
-use std::path::PathBuf;
 use tauri::{AppHandle, Manager as _};
 use tauri_plugin_dialog::DialogExt as _;
 
 use super::core_process::ensure_app_storage;
 use super::crypto::{
     cleanup_metadata_cache, load_metadata, lock_metadata, metadata_for_config, read_profile_file,
-    save_metadata, save_profile_file,
+    save_profile_file,
 };
 use super::secure_io::write_file_secure;
 use super::ConfigInfo;
 use zephyr_core::config::sanitizer::{sanitize_config_file_name, validate_path_within_dir};
+use zephyr_kernel::KernelSelection;
 
 /// Common validation for config update commands.
 /// Returns sanitized name and app paths if valid.
@@ -48,19 +49,130 @@ pub async fn list_configs(app: AppHandle) -> Result<Vec<ConfigInfo>, String> {
 }
 
 fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
-    let mut configs = Vec::new();
     let paths = ensure_app_storage(app)?;
 
     // Clean up stale metadata entries
     cleanup_metadata_cache(&paths);
+    let settings = app
+        .state::<SettingsState>()
+        .0
+        .lock()
+        .map_err(|_lock| "KERNEL_PREFERENCE_BUSY")?
+        .clone();
+    let mut rows = list_profiles(&paths, settings.kernel);
+    let Some(previews) = app.try_state::<Previews>() else {
+        return Ok(rows);
+    };
+    if !previews.catalog.empty() {
+        if let Some(snapshot) = catalog::Snapshot::capture(app, &settings) {
+            for row in &mut rows {
+                if !row.metadata_unavailable {
+                    row.kernel_evidence = snapshot.report(
+                        &previews.catalog,
+                        &paths.profiles_dir,
+                        &row.name,
+                        row.kernel,
+                        &settings,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
 
+#[derive(serde::Serialize)]
+pub(crate) struct Analysis {
+    name: String,
+    effective_kernel: KernelSelection,
+    kernel: Option<zephyr_kernel::KernelKind>,
+    kernel_evidence: catalog::Report,
+}
+
+#[tauri::command]
+pub(crate) async fn analyze_profile_kernels(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    names: Vec<String>,
+) -> Result<Vec<Analysis>, &'static str> {
+    let url = window.url().map_err(|_error| "unavailable")?;
+    if !crate::kernel::commands::main_document(window.label(), &url)
+        || names.is_empty()
+        || names.len() > 12
+    {
+        return Err("denied");
+    }
+    tokio::task::spawn_blocking(move || analyze_batch(&app, names))
+        .await
+        .map_err(|_worker| "unavailable")?
+}
+
+fn analyze_batch(app: &AppHandle, names: Vec<String>) -> Result<Vec<Analysis>, &'static str> {
+    let previews = app.state::<Previews>();
+    let _worker = previews.catalog.worker.try_lock().map_err(|_busy| "busy")?;
+    let paths = ensure_app_storage(app).map_err(|_storage| "unavailable")?;
+    let settings = app
+        .state::<SettingsState>()
+        .0
+        .lock()
+        .map_err(|_lock| "busy")?
+        .clone();
+    let Some(snapshot) = catalog::Snapshot::capture(app, &settings) else {
+        return Ok(Vec::new());
+    };
     let metadata = {
         let _metadata = lock_metadata();
-        load_metadata(&paths)
+        super::crypto::ListingMetadata::read(&paths).ok_or("unavailable")?
+    };
+    let mut output = Vec::new();
+    for name in names {
+        if !sanitize_config_file_name(name.clone()).is_ok_and(|clean| clean == name)
+            || is_reserved_config_name(&name)
+            || actual_entry_name(&paths.profiles_dir, &name) != name
+        {
+            continue;
+        }
+        let Some(record) = metadata.lookup(&paths.profiles_dir, &name) else {
+            continue;
+        };
+        let kernel = record.and_then(|item| item.kernel);
+        if let Some(kernel_evidence) = snapshot.report(
+            &previews.catalog,
+            &paths.profiles_dir,
+            &name,
+            kernel,
+            &settings,
+            true,
+        ) {
+            output.push(Analysis {
+                name,
+                kernel,
+                effective_kernel: settings.kernel.for_profile(kernel),
+                kernel_evidence,
+            });
+        }
+    }
+    Ok(output)
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum KernelSource {
+    Default,
+    Override,
+    Unknown,
+}
+
+fn list_profiles(paths: &super::AppPaths, default: KernelSelection) -> Vec<ConfigInfo> {
+    let mut configs = Vec::new();
+    let metadata = {
+        let _metadata = lock_metadata();
+        super::crypto::ListingMetadata::read(paths)
     };
 
     let Ok(entries) = fs::read_dir(&paths.profiles_dir) else {
-        return Ok(configs);
+        return configs;
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -73,37 +185,98 @@ fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
         if name == "run_config.yaml" {
             continue;
         }
-        let (url, sub_info, last_updated, auto_update_interval, user_agent, allow_private_network) =
-            if let Some(meta) = metadata_for_config(&metadata, &paths.profiles_dir, name) {
-                (
-                    meta.url.clone(),
-                    meta.sub_info.clone(),
-                    meta.last_updated,
-                    meta.auto_update_interval,
-                    meta.user_agent.clone(),
-                    meta.allow_private_network,
-                )
-            } else {
-                // Fallback to reading old comments
-                let (url, sub_info) = legacy_header_info(&path);
-                (url, sub_info, None, None, None, false)
-            };
-
+        let record = metadata
+            .as_ref()
+            .and_then(|view| view.lookup(&paths.profiles_dir, name));
+        let meta = record.flatten();
+        let (url, sub_info) = match record {
+            Some(Some(item)) => (item.url.clone(), item.sub_info.clone()),
+            Some(None) => legacy_header_info(&path),
+            None => (None, None),
+        };
         let url_display = url.as_ref().map(|u| mask_url(u));
-
+        let kernel = meta.and_then(|item| item.kernel);
         configs.push(ConfigInfo {
             name: name.to_owned(),
             url,
             url_display,
             sub_info,
-            last_updated,
-            auto_update_interval,
-            user_agent,
-            allow_private_network,
+            last_updated: meta.and_then(|item| item.last_updated),
+            auto_update_interval: meta.and_then(|item| item.auto_update_interval),
+            user_agent: meta.and_then(|item| item.user_agent.clone()),
+            allow_private_network: meta.is_some_and(|item| item.allow_private_network),
+            kernel,
+            effective_kernel: record.map(|_| default.for_profile(kernel)),
+            kernel_evidence: None,
+            kernel_source: match record {
+                None => KernelSource::Unknown,
+                Some(_) if kernel.is_some() => KernelSource::Override,
+                Some(_) => KernelSource::Default,
+            },
+            fetch_as: meta.map_or_else(super::FetchAs::default, |item| item.fetch_as),
+            graft: meta.and_then(|item| item.graft),
+            metadata_unavailable: record.is_none(),
         });
     }
     configs.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(configs)
+    configs
+}
+
+// A partial listing or a stale backup cannot authorize a destructive action.
+fn kernel_overrides(
+    paths: &super::AppPaths,
+    kind: zephyr_kernel::KernelKind,
+) -> Result<Vec<String>, &'static str> {
+    const UNAVAILABLE: &str = "KERNEL_PROFILE_UNAVAILABLE";
+    let metadata: super::crypto::ProfilesMetadata =
+        match super::crypto::read_metadata_raw(paths).map_err(|_read| UNAVAILABLE)? {
+            None => return Ok(Vec::new()),
+            Some((_, true)) => return Err(UNAVAILABLE),
+            Some((raw, false)) => serde_json::from_value(raw).map_err(|_decode| UNAVAILABLE)?,
+        };
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&paths.profiles_dir).map_err(|_dir| UNAVAILABLE)? {
+        let path = entry.map_err(|_read| UNAVAILABLE)?.path();
+        path.symlink_metadata().map_err(|_stat| UNAVAILABLE)?;
+        if !is_profile_entry(&path) {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .ok_or(UNAVAILABLE)?;
+        if name != "run_config.yaml"
+            && metadata_for_config(&metadata, &paths.profiles_dir, name)
+                .is_some_and(|record| record.kernel == Some(kind))
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
+pub(crate) fn retire_profile_pin<T>(
+    paths: &super::AppPaths,
+    kind: zephyr_kernel::KernelKind,
+    ask: impl FnOnce(&[String]) -> bool,
+    retire: impl FnOnce() -> T,
+) -> Result<Option<T>, &'static str> {
+    let guard = lock_metadata();
+    let names = kernel_overrides(paths, kind)?;
+    if names.is_empty() {
+        return Ok(Some(retire()));
+    }
+    drop(guard);
+    if !ask(&names) {
+        return Ok(None);
+    }
+    // Keep writers out through the lease check and atomic retirement only.
+    let _guard = lock_metadata();
+    if kernel_overrides(paths, kind)? != names {
+        return Err("KERNEL_PROFILE_CHANGED");
+    }
+    Ok(Some(retire()))
 }
 
 /// Whether a `profiles` directory entry is a YAML profile.
@@ -185,8 +358,6 @@ pub async fn update_config_url(
     name: String,
     new_url: String,
 ) -> Result<(), String> {
-    let (paths, safe_name) = validate_config_for_update(&app, &name)?;
-
     // Trim whitespace before validation and storage
     let trimmed_url = new_url.trim();
 
@@ -196,24 +367,26 @@ pub async fn update_config_url(
         return Err("URL must use http:// or https://".to_owned());
     }
 
-    let _guard = lock_metadata();
-    let mut metadata = load_metadata(&paths);
-    // Update the entry the file is already stored under, if any: on a
-    // case-insensitive volume it may sit under a different spelling
-    // (`work.yaml` for `Work.yaml`), and inserting under the request
-    // spelling would leave a second record beside it — the listing
-    // would then prefer the new, empty record and hide the saved
-    // interval and subscription info. Same rule as
-    // `update_subscription_ua`.
-    let entry_key =
-        super::crypto::metadata_key_for_config(&metadata, &paths.profiles_dir, &safe_name)
-            .map(str::to_owned)
-            .unwrap_or_else(|| safe_name.clone());
-    let entry = metadata.configs.entry(entry_key).or_default();
-    entry.url = Some(trimmed_url.to_owned());
-    save_metadata(&paths, &metadata)?;
+    let url = trimmed_url.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _transform = crate::lock_profile_transform();
+        let (paths, safe_name) = validate_config_for_update(&app, &name)?;
+        let _guard = lock_metadata();
+        save_subscription_url_raw(&paths, &safe_name, &url)
+    })
+    .await
+    .map_err(|_worker| "Subscription URL save task failed".to_owned())?
+}
 
-    Ok(())
+fn save_subscription_url_raw(paths: &super::AppPaths, name: &str, url: &str) -> Result<(), String> {
+    save_subscription_metadata_field_raw(
+        paths,
+        name,
+        "url",
+        serde_json::Value::String(super::crypto::obfuscate_string(url)?),
+        None,
+        "Subscription URL",
+    )
 }
 
 /// Update the auto-update interval for a subscription.
@@ -241,7 +414,7 @@ pub async fn update_subscription_interval(
     .map_err(|error| format!("Subscription interval save task failed: {error}"))?
 }
 
-fn save_subscription_metadata_field_raw(
+pub(super) fn save_subscription_metadata_field_raw(
     paths: &super::AppPaths,
     name: &str,
     field: &str,
@@ -249,8 +422,18 @@ fn save_subscription_metadata_field_raw(
     fallback_url: Option<&str>,
     backup_warn_subject: &str,
 ) -> Result<(), String> {
-    let (mut raw, _recovered_backup) = read_deletion_metadata(paths)?
+    let (mut raw, recovered_backup) = read_deletion_metadata(paths)?
         .unwrap_or_else(|| (serde_json::json!({ "configs": {} }), false));
+    if field == "url"
+        && recovered_backup
+        && paths
+            .profiles_dir
+            .join("metadata.json")
+            .try_exists()
+            .map_err(|_io| "Metadata unavailable")?
+    {
+        return Err("Cannot replace URL until primary metadata is repaired".to_owned());
+    }
     let metadata: super::crypto::ProfilesMetadata = serde_json::from_value(raw.clone())
         .map_err(|error| format!("Failed to read typed metadata: {error}"))?;
     let entry_key = super::crypto::metadata_key_for_config(&metadata, &paths.profiles_dir, name)
@@ -261,10 +444,23 @@ fn save_subscription_metadata_field_raw(
         .and_then(serde_json::Value::as_object_mut)
         .ok_or("Metadata configs must be an object")?;
     if !configs.contains_key(&entry_key) {
-        let url = fallback_url
+        let (legacy_url, info) = legacy_header_info(&paths.profiles_dir.join(name));
+        let url = if field == "url" {
+            None
+        } else {
+            fallback_url
+                .or(legacy_url.as_deref())
+                .map(super::crypto::obfuscate_string)
+                .transpose()?
+        };
+        let sub_info = info
+            .as_deref()
             .map(super::crypto::obfuscate_string)
             .transpose()?;
-        configs.insert(entry_key.clone(), serde_json::json!({ "url": url }));
+        configs.insert(
+            entry_key.clone(),
+            serde_json::json!({ "url": url, "sub_info": sub_info }),
+        );
     }
     let value = configs
         .get_mut(&entry_key)
@@ -277,6 +473,9 @@ fn save_subscription_metadata_field_raw(
     let entry = value
         .as_object_mut()
         .ok_or("Subscription metadata must be an object")?;
+    if field == "url" {
+        entry.remove("graft");
+    }
     entry.insert(field.to_owned(), field_value);
     let content = serde_json::to_string_pretty(&raw).map_err(|error| error.to_string())?;
     super::secure_io::write_file_secure_atomic(
@@ -372,6 +571,25 @@ pub async fn update_subscription_private_network(
     name: String,
     allow: bool,
 ) -> Result<(), String> {
+    update_subscription_option(app, name, "allow_private_network", serde_json::json!(allow)).await
+}
+
+/// Configure which subscription dialects are fetched on refresh.
+#[tauri::command]
+pub async fn update_subscription_fetch_as(
+    app: AppHandle,
+    name: String,
+    mode: super::FetchAs,
+) -> Result<(), String> {
+    update_subscription_option(app, name, "fetch_as", serde_json::json!(mode)).await
+}
+
+async fn update_subscription_option(
+    app: AppHandle,
+    name: String,
+    field: &'static str,
+    value: serde_json::Value,
+) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let paths = ensure_app_storage(&app)?;
         let safe_name = sanitize_config_file_name(name).map_err(|error| error.to_string())?;
@@ -387,14 +605,14 @@ pub async fn update_subscription_private_network(
         save_subscription_metadata_field_raw(
             &paths,
             &safe_name,
-            "allow_private_network",
-            serde_json::json!(allow),
+            field,
+            value,
             fallback_url.as_deref(),
-            "Private-network setting",
+            "Subscription option",
         )
     })
     .await
-    .map_err(|error| format!("Subscription private-network save task failed: {error}"))?
+    .map_err(|error| format!("Subscription option save task failed: {error}"))?
 }
 
 /// Strip `.yaml`/`.yml` 扩展名（大小写不敏感），返回剩余部分；无扩展名则原样返回。
@@ -469,7 +687,7 @@ fn delete_fallback_names(clean_name: &str) -> Vec<String> {
 /// (creation and listing both treat only the exact `run_config.yaml`
 /// as reserved), while the runtime config's own spelling stays
 /// protected.
-fn is_reserved_config_name(stored_name: &str) -> bool {
+pub(super) fn is_reserved_config_name(stored_name: &str) -> bool {
     stored_name == "run_config.yaml"
 }
 
@@ -1531,19 +1749,19 @@ fn rename_config_blocking(
             drop(guard);
         }
 
-        // Sync runtime MihomoState.last_config_path under the same
+        // Sync runtime CoreState.last_config_path under the same
         // transform lock: two overlapping renames must publish in
         // file-move order. Published after the lock, the first one's
         // write could land after the second's and point the runtime
         // at a file that no longer exists. Only when the runtime
         // still points at the old file; the runtime path keeps the
         // spelling the file was selected under, so any of the old
-        // spellings counts. Locking MihomoState under the transform
+        // spellings counts. Locking CoreState under the transform
         // guard follows the established order (transform first, then
         // the state lock, as the backup commit does); nothing takes
-        // the transform lock while holding MihomoState.
+        // the transform lock while holding CoreState.
         if last_config_updated {
-            let mihomo = app.state::<MihomoState>();
+            let mihomo = app.state::<CoreState>();
             if let Ok(mut guard) = mihomo.0.lock() {
                 // Same comparison as the settings migration above
                 // (`is_same_config_name`): the runtime path keeps the
@@ -1571,6 +1789,147 @@ fn rename_config_blocking(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_kernel_removal_rechecks_explicit_overrides_and_never_edits_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::super::AppPaths {
+            profiles_dir: dir.path().to_owned(),
+            core_dir: dir.path().to_owned(),
+            app_data_dir: dir.path().to_owned(),
+        };
+        let kind = zephyr_kernel::KernelKind::SingBox;
+        let path = dir.path().join("metadata.json");
+        for name in ["inactive.yaml", "default.yml", "other.yaml"] {
+            fs::write(dir.path().join(name), "rules: []").unwrap();
+        }
+        let metadata = serde_json::json!({"configs": {
+            "inactive.yaml": {"kernel":kind}, "other.yaml": {"kernel":"mihomo"},
+            "deleted.yaml": {"kernel":kind}
+        }})
+        .to_string();
+        assert_eq!(
+            retire_profile_pin(&paths, kind, |_| panic!(), || 1),
+            Ok(Some(1))
+        );
+        fs::write(&path, &metadata).unwrap();
+        let default = KernelSelection::MIHOMO.for_profile(Some(kind));
+        assert!(list_profiles(&paths, default)
+            .iter()
+            .take(2)
+            .all(|p| p.effective_kernel == Some(default)));
+        let confirm = |names: &[String]| {
+            assert_eq!(names, ["inactive.yaml"]);
+            true
+        };
+        assert_eq!(
+            retire_profile_pin(&paths, kind, |_| false, || panic!()),
+            Ok(None)
+        );
+        assert_eq!(retire_profile_pin(&paths, kind, confirm, || 2), Ok(Some(2)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), metadata);
+        let changed = |names: &[String]| {
+            let _guard = lock_metadata();
+            fs::write(dir.path().join("deleted.yaml"), "rules: []").unwrap();
+            confirm(names)
+        };
+        assert_eq!(
+            retire_profile_pin(&paths, kind, changed, || panic!()),
+            Err("KERNEL_PROFILE_CHANGED")
+        );
+        fs::write(dir.path().join("metadata.json.bak"), &metadata).unwrap();
+        fs::write(&path, "broken").unwrap();
+        assert_eq!(
+            retire_profile_pin(&paths, kind, |_| panic!(), || panic!()),
+            Err("KERNEL_PROFILE_UNAVAILABLE")
+        );
+    }
+
+    #[test]
+    fn profile_kernel_listing_preserves_files_and_isolates_unknown_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::super::AppPaths {
+            profiles_dir: dir.path().to_owned(),
+            core_dir: dir.path().to_owned(),
+            app_data_dir: dir.path().to_owned(),
+        };
+        let names = ["a.yaml", "b.yml", "c.yaml"];
+        for name in names {
+            fs::write(dir.path().join(name), "# URL: https://example.org/old").unwrap();
+        }
+        let path = dir.path().join("metadata.json");
+        let family = zephyr_kernel::KernelKind::SingBox;
+        let mixed = serde_json::json!({"configs": {
+            "a.yaml": {"kernel":"unknown"}, "b.yml": {"user_agent":"fixture"},
+            "c.yaml": {"kernel":family,"graft":{"variants":1,"added":2,"verifiedVersion":true,"extra":"private"}}
+        }})
+        .to_string();
+        for text in [mixed.as_str(), "broken"] {
+            fs::write(&path, text).unwrap();
+            let rows = list_profiles(&paths, KernelSelection::MIHOMO);
+            assert_eq!(
+                rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+                names
+            );
+            let [a, b, c] = rows.as_slice() else {
+                panic!("missing profile")
+            };
+            assert!(a.metadata_unavailable && a.url.is_none());
+            assert_eq!(a.kernel_source, KernelSource::Unknown);
+            assert_eq!(a.effective_kernel, None);
+            if text == "broken" {
+                assert!(rows
+                    .iter()
+                    .all(|row| row.metadata_unavailable && row.url.is_none()));
+            } else {
+                assert!(!b.metadata_unavailable && !c.metadata_unavailable);
+                assert_eq!(b.user_agent.as_deref(), Some("fixture"));
+                assert_eq!(b.kernel_source, KernelSource::Default);
+                assert_eq!(b.effective_kernel, Some(KernelSelection::MIHOMO));
+                assert_eq!(c.kernel, Some(family));
+                assert_eq!(c.kernel_source, KernelSource::Override);
+                assert_eq!(c.effective_kernel.unwrap().kind, family);
+                let row = serde_json::to_value(c).unwrap();
+                assert_eq!(
+                    row["graft"],
+                    serde_json::json!({"variants":1,"added":2,"verifiedVersion":true})
+                );
+            }
+            assert!(super::super::crypto::load_metadata_strict(&paths).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn profile_kernel_listing_resolves_a_hundred_rows_without_a_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::super::AppPaths {
+            profiles_dir: dir.path().to_owned(),
+            core_dir: dir.path().to_owned(),
+            app_data_dir: dir.path().to_owned(),
+        };
+        for index in 0..100 {
+            fs::write(dir.path().join(format!("{index:02}.yaml")), "rules: []").unwrap();
+        }
+        fs::write(
+            dir.path().join("metadata.json"),
+            r#"{"configs":{"00.yaml":{"kernel":"mihomo"},"01.yaml":{"kernel":"sing-box"}}}"#,
+        )
+        .unwrap();
+        let default = KernelSelection::MIHOMO.for_profile(Some(zephyr_kernel::KernelKind::SingBox));
+        let rows = list_profiles(&paths, default);
+        assert_eq!(rows.len(), 100);
+        assert!(rows.iter().all(|row| row.kernel_evidence.is_none()));
+        assert_eq!(rows[0].effective_kernel, Some(KernelSelection::MIHOMO));
+        assert_eq!(rows[0].kernel_source, KernelSource::Override);
+        assert_eq!(rows[1].kernel_source, KernelSource::Override);
+        assert!(rows[1..]
+            .iter()
+            .all(|row| row.effective_kernel == Some(default)));
+        assert!(rows[2..]
+            .iter()
+            .all(|row| row.kernel_source == KernelSource::Default));
+    }
 
     // ── mask_url tests ─────────────────────────────────────────────────────
 
@@ -2114,6 +2473,49 @@ port: 7890
     }
 
     #[test]
+    fn profile_kernel_url_edit_rejects_unknown_family_and_preserves_both_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::core_manager::AppPaths {
+            app_data_dir: dir.path().to_path_buf(),
+            core_dir: dir.path().to_path_buf(),
+            profiles_dir: dir.path().to_path_buf(),
+        };
+        let primary = dir.path().join("metadata.json");
+        let backup = dir.path().join("metadata.json.bak");
+        let original = r#"{"future":7,"configs":{"a.yaml":{"kernel":"singbox","url":"opaque"},"b.yaml":{"user_agent":"ua","auto_update_interval":60,"extra":true}}}"#;
+        let _guard = lock_metadata();
+        fs::write(&primary, original).unwrap();
+        let next = "https://example.org/private";
+        for fallback in [None, Some(r#"{"configs":{}}"#)] {
+            if let Some(doc) = fallback {
+                fs::write(&backup, doc).unwrap();
+            }
+            assert!(save_subscription_url_raw(&paths, "b.yaml", next).is_err());
+            assert!(super::super::crypto::load_metadata_strict(&paths).is_err());
+            assert_eq!(fs::read_to_string(&primary).unwrap(), original);
+            assert_eq!(fs::read_to_string(&backup).ok().as_deref(), fallback);
+        }
+        let valid = original.replace("singbox", zephyr_kernel::KernelKind::SingBox.id());
+        fs::write(&primary, &valid).unwrap();
+        save_subscription_url_raw(&paths, "b.yaml", next).unwrap();
+        let (mut saved, _) = read_deletion_metadata(&paths).unwrap().unwrap();
+        let url = saved["configs"]["b.yaml"]
+            .as_object_mut()
+            .unwrap()
+            .remove("url")
+            .unwrap();
+        assert_ne!(url, next);
+        assert_eq!(
+            super::super::crypto::deobfuscate_string(url.as_str().unwrap()).unwrap(),
+            next
+        );
+        assert_eq!(
+            saved,
+            serde_json::from_str::<serde_json::Value>(&valid).unwrap()
+        );
+    }
+
+    #[test]
     fn raw_metadata_field_update_preserves_other_ciphertext_and_rejects_corrupt_file() {
         let dir = tempfile::tempdir().unwrap();
         let paths = crate::core_manager::AppPaths {
@@ -2471,15 +2873,6 @@ pub fn open_log_folder(app: AppHandle) -> Result<String, String> {
     Ok(logs_dir.to_string_lossy().into_owned())
 }
 
-/// Check whether `haystack` contains `needle` using byte-slice windows search.
-/// Zero-allocation alternative to `str::contains()` for `&[u8]` data.
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub async fn export_logs(
@@ -2488,43 +2881,26 @@ pub async fn export_logs(
     from_date: String,
     to_date: String,
     level: Option<String>,
-) -> Result<String, String> {
-    let paths = ensure_app_storage(&app)?;
-    let logs_base = paths.app_data_dir.join("logs");
-
-    // Collect files based on log_type
-    let mut files_to_export: Vec<(String, PathBuf)> = Vec::new(); // (relative_path, absolute_path)
-
-    let mut dirs_to_check = Vec::new();
-    if log_type == "app" || log_type == "all" {
-        dirs_to_check.push("app");
-    }
-    if log_type == "core" || log_type == "all" {
-        dirs_to_check.push("core");
-    }
-
-    for subdir in dirs_to_check {
-        let dir = logs_base.join(subdir);
-        for path in super::log_writer::collect_log_files(&dir, &from_date, &to_date) {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            files_to_export.push((format!("{subdir}/{name}"), path));
-        }
-    }
-
-    if files_to_export.is_empty() {
-        return Err("No log files found for the selected date range".to_owned());
-    }
+) -> Result<(), String> {
+    let base = ensure_app_storage(&app)?.app_data_dir;
+    let summary = tokio::task::spawn_blocking(move || {
+        super::log_export::Summary::collect(
+            &base,
+            &log_type,
+            &from_date,
+            &to_date,
+            level.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_error| "Log summary task failed")??;
 
     // Use dialog to pick save location (async via oneshot channel)
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
         .add_filter("ZIP", &["zip"])
-        .set_file_name("zephyr-logs.zip")
+        .set_file_name("zephyr-diagnostics.zip")
         .save_file(move |path| {
             let _ = tx.send(path);
         });
@@ -2538,122 +2914,8 @@ pub async fn export_logs(
         .ok_or_else(|| "Invalid save path".to_owned())?
         .to_path_buf();
 
-    // Run heavy zip creation on a dedicated blocking thread
-    let level_clone = level.clone();
-    tokio::task::spawn_blocking(move || -> Result<String, String> {
-        use std::io::Write as _;
-        use zip::write::SimpleFileOptions;
-
-        let zip_file =
-            File::create(&save_path).map_err(|e| format!("Failed to create zip file: {e}"))?;
-        let mut zip_writer = zip::ZipWriter::new(zip_file);
-        let zip_options =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-
-        for (relative_path, abs_path) in &files_to_export {
-            zip_writer
-                .start_file(relative_path.as_str(), zip_options)
-                .map_err(|e| format!("Failed to add file to zip: {e}"))?;
-
-            let mut file = File::open(abs_path)
-                .map_err(|e| format!("Failed to open log file {abs_path:?}: {e}"))?;
-
-            if let Some(lvl) = &level_clone {
-                let lvl_lower = lvl.to_lowercase();
-                if lvl_lower.is_empty() || lvl_lower == "all" {
-                    std::io::copy(&mut file, &mut zip_writer)
-                        .map_err(|e| format!("Failed to copy log file to zip: {e}"))?;
-                } else {
-                    use std::io::BufRead as _;
-                    let mut reader = std::io::BufReader::new(file);
-                    let mut buf = Vec::new();
-                    let mut lower_buf = Vec::new();
-                    // Track whether the current multi-line log entry matched the filter.
-                    // Continuation lines (no severity marker) follow their parent entry.
-                    let mut current_entry_matched = false;
-                    while reader
-                        .read_until(b'\n', &mut buf)
-                        .map_err(|e| format!("Failed to read line: {e}"))?
-                        > 0
-                    {
-                        // Zero-allocation severity matching: reuse a single buffer,
-                        // fill with ASCII-lowercased bytes, then byte-slice windows search.
-                        // Search the full line — lower_buf is reused across iterations so
-                        // capacity stabilizes quickly with no extra heap allocations.
-                        lower_buf.clear();
-                        lower_buf.extend(buf.iter().map(u8::to_ascii_lowercase));
-                        let search_buf = &lower_buf;
-
-                        // Match severity in three formats:
-                        //   plaintext: [fatal], [error], etc.
-                        //   logfmt:    level=fatal, level=error, etc.
-                        //   JSON:      "level":"fatal", "level": "error", etc.
-                        let is_fatal = contains_bytes(search_buf, b"[fatal]")
-                            || contains_bytes(search_buf, b"level=fatal")
-                            || contains_bytes(search_buf, b"\"level\":\"fatal\"")
-                            || contains_bytes(search_buf, b"\"level\": \"fatal\"");
-                        let is_error = contains_bytes(search_buf, b"[error]")
-                            || contains_bytes(search_buf, b"level=error")
-                            || contains_bytes(search_buf, b"\"level\":\"error\"")
-                            || contains_bytes(search_buf, b"\"level\": \"error\"");
-                        let is_warn = contains_bytes(search_buf, b"[warn]")
-                            || contains_bytes(search_buf, b"level=warn")
-                            || contains_bytes(search_buf, b"[warning]")
-                            || contains_bytes(search_buf, b"level=warning")
-                            || contains_bytes(search_buf, b"\"level\":\"warn\"")
-                            || contains_bytes(search_buf, b"\"level\": \"warn\"")
-                            || contains_bytes(search_buf, b"\"level\":\"warning\"")
-                            || contains_bytes(search_buf, b"\"level\": \"warning\"");
-                        let is_info = contains_bytes(search_buf, b"[info]")
-                            || contains_bytes(search_buf, b"level=info")
-                            || contains_bytes(search_buf, b"\"level\":\"info\"")
-                            || contains_bytes(search_buf, b"\"level\": \"info\"");
-                        let is_debug = contains_bytes(search_buf, b"[debug]")
-                            || contains_bytes(search_buf, b"level=debug")
-                            || contains_bytes(search_buf, b"\"level\":\"debug\"")
-                            || contains_bytes(search_buf, b"\"level\": \"debug\"");
-                        let is_trace = contains_bytes(search_buf, b"[trace]")
-                            || contains_bytes(search_buf, b"level=trace")
-                            || contains_bytes(search_buf, b"\"level\":\"trace\"")
-                            || contains_bytes(search_buf, b"\"level\": \"trace\"");
-
-                        // Determine if this line is a new log entry (has any severity marker)
-                        // or a continuation line (stack trace, multi-line payload, etc.)
-                        let is_new_entry =
-                            is_fatal || is_error || is_warn || is_info || is_debug || is_trace;
-
-                        if is_new_entry {
-                            current_entry_matched = match lvl_lower.as_str() {
-                                "fatal" => is_fatal,
-                                "error" => is_fatal || is_error,
-                                "warn" => is_fatal || is_error || is_warn,
-                                "info" => is_fatal || is_error || is_warn || is_info,
-                                "debug" => is_fatal || is_error || is_warn || is_info || is_debug,
-                                _ => true,
-                            };
-                        }
-                        // else: continuation line — keep current_entry_matched from parent
-
-                        if current_entry_matched {
-                            zip_writer
-                                .write_all(&buf)
-                                .map_err(|e| format!("Failed to write line to zip: {e}"))?;
-                        }
-                        buf.clear();
-                    }
-                }
-            } else {
-                std::io::copy(&mut file, &mut zip_writer)
-                    .map_err(|e| format!("Failed to copy log file to zip: {e}"))?;
-            }
-        }
-
-        zip_writer
-            .finish()
-            .map_err(|e| format!("Failed to finalize zip: {e}"))?;
-
-        Ok(save_path.to_string_lossy().into_owned())
-    })
-    .await
-    .map_err(|e| format!("Export task panicked: {e}"))?
+    tokio::task::spawn_blocking(move || summary.save(&save_path))
+        .await
+        .map_err(|_error| "Log export task failed")?
+        .map_err(|_error| "Could not save diagnostic summary".to_owned())
 }

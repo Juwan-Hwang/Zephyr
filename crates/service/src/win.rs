@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Services::{
 /// installer runs elevated with that user's environment, and the service
 /// binary it registers must not land in a folder that user controls).
 #[must_use]
-pub fn program_data() -> std::path::PathBuf {
+pub fn program_data() -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt as _;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{
@@ -56,9 +56,7 @@ pub fn program_data() -> std::path::PathBuf {
         // SAFETY: allocated by the shell with CoTaskMemAlloc; freed once.
         unsafe { CoTaskMemFree(path.cast()) };
     }
-    found
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"))
+    found.filter(|dir| dir.is_absolute())
 }
 
 /// `value` as a NUL-terminated UTF-16 string.

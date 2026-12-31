@@ -1471,18 +1471,18 @@ fn override_apply_all_locked(
 ) -> Result<Vec<OverrideLog>, String> {
     // Get current active profile ID for scope filtering
     let current_profile_id: Option<String> = {
-        let mihomo_state = state.app.state::<crate::MihomoState>();
-        let lock = match mihomo_state.0.lock() {
+        let core_state = state.app.state::<crate::CoreState>();
+        let lock = match core_state.0.lock() {
             Ok(l) => l,
             Err(e) => {
                 emit_warn!(
                     Override,
                     OVERRIDE_APPLY_FAILED,
-                    "MihomoState lock poisoned, overrides not applied: {e}"
+                    "CoreState lock poisoned, overrides not applied: {e}"
                 );
                 // Not an empty success: nothing was applied, and the
                 // caller (restart recovery) has to count it as a failure.
-                return Err(format!("MihomoState lock poisoned: {e}"));
+                return Err(format!("CoreState lock poisoned: {e}"));
             }
         };
         lock.last_config_path().map(String::from)
@@ -1570,7 +1570,7 @@ fn override_apply_all_locked(
     if removed.is_empty() {
         cleanup_rollback.disarm();
     } else {
-        let prepared = crate::prism::commands_core::prepare_clean_runtime_base_with_live(
+        let (prepared, source) = crate::prism::commands_core::prepare_clean_runtime_base_with_live(
             &state.app,
             selections
                 .as_ref()
@@ -1580,7 +1580,7 @@ fn override_apply_all_locked(
         let path = crate::core_manager::ensure_app_storage(&state.app)?
             .core_dir
             .join("run_config.yaml");
-        crate::prism::pipeline::write_runtime_candidate(&path, &prepared)
+        crate::prism::pipeline::write_clean_runtime_candidate(&path, &prepared, source)
             .map_err(|error| cleanup_rollback.with_restore_error(error))?;
     }
     if js_scripts.is_empty() && prism_patches.is_empty() && removed.is_empty() {
@@ -1987,7 +1987,7 @@ pub(crate) fn prepare_rebuild_overrides_locked(
 }
 
 fn override_profile(state: &PrismState) -> Result<Option<String>, String> {
-    let mihomo = state.app.state::<crate::MihomoState>();
+    let mihomo = state.app.state::<crate::CoreState>();
     let core = mihomo
         .0
         .lock()
@@ -2411,7 +2411,7 @@ fn failed_apply_log(script_id: String, script_name: String, error: String) -> Ov
 /// Uses the unified `fetch_url_content` function from `fetch_util` for consistent
 /// security measures (SSRF protection, DNS pinning, redirect validation).
 async fn download_remote_content(app: &tauri::AppHandle, url: &str) -> Result<String, String> {
-    let mut content = fetch_url_content(url, Some(app)).await?;
+    let mut content = fetch_url_content(url, app).await?;
     // Strip UTF-8 BOM in-place to avoid interfering with content detection
     if content.starts_with('\u{feff}') {
         content.drain(..'\u{feff}'.len_utf8());

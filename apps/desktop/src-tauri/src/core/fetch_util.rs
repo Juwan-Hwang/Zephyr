@@ -16,6 +16,10 @@
  */
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+pub(crate) mod managed;
+pub(super) mod verified;
+
 use super::{ProxyEndpoint, MAX_RESPONSE_SIZE};
 pub use zephyr_core::config::fetch_util::{
     check_redirect_target, LOCAL_DNS_SSRF_MARKER, SSRF_BLOCK_MARKER,
@@ -33,9 +37,9 @@ pub enum DownloadError {
     /// Direct response returned a 4xx client error: a deterministic origin answer
     /// that must not be retried through the proxy.
     HttpStatus(u16, String),
-    /// A failure decided by the response, not the route: a body over
-    /// `MAX_RESPONSE_SIZE` or a redirect chain over the hop limit. The proxy tier
-    /// would get the same response and fail the same way, so it is not tried.
+    /// The decoded body exceeded its byte budget. Do not retry via another route.
+    SizeLimit(usize),
+    /// Other final response failures, including an excessive redirect chain.
     RouteIndependent(String),
     Transport(String),
 }
@@ -43,6 +47,7 @@ pub enum DownloadError {
 impl std::fmt::Display for DownloadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::SizeLimit(limit) => write!(f, "Response exceeded size limit of {limit} bytes"),
             Self::Ssrf(msg)
             | Self::LocalDnsSsrf(msg)
             | Self::HttpStatus(_, msg)
@@ -314,6 +319,16 @@ pub(crate) fn safe_redirect_policy(
 /// - Optional DNS pinning (`resolve_pin`)
 /// - `.no_proxy()` by default to prevent system proxy leaks
 pub fn build_http_client(config: HttpClientConfig) -> Result<reqwest::Client, String> {
+    build_client(config, Purpose::Text)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Text,
+    Dependency(u64),
+}
+
+fn build_client(config: HttpClientConfig, purpose: Purpose) -> Result<reqwest::Client, String> {
     // .no_proxy() by default to prevent system proxy leaks (SSRF attack surface reduction).
     // A proxy is only added if explicitly configured via config.proxy_url.
     let mut client_builder = reqwest::Client::builder()
@@ -331,8 +346,9 @@ pub fn build_http_client(config: HttpClientConfig) -> Result<reqwest::Client, St
             allowed_private_host: config.allowed_private_host.clone(),
             fake_ip_ranges: config.fake_ip_ranges.clone(),
         }));
-    } else {
-        // Disable automatic redirects on proxied clients to enforce hop-by-hop destination validation
+    }
+    if config.proxy_url.is_some() || matches!(purpose, Purpose::Dependency(_)) {
+        // Check every hop before it can access another source or use a proxy.
         client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
     }
 
@@ -374,6 +390,15 @@ pub(crate) async fn read_active_runtime_config(
     let app_handle = app?;
     if !super::subscription::is_core_running(app_handle) {
         return None;
+    }
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    {
+        use tauri::Manager as _;
+        let state = app_handle.state::<super::CoreState>();
+        let core = state.0.lock().ok()?;
+        if core.extension_session().is_some() {
+            return crate::kernel::providers::download_ranges(&core).map(|ranges| (None, ranges));
+        }
     }
     let paths = super::resolve_app_paths(app_handle).ok()?;
     let content = tokio::time::timeout_at(
@@ -611,15 +636,14 @@ pub(crate) async fn verify_proxy_destination(
 ///
 /// # Arguments
 /// * `url` - The URL to fetch
-/// * `app` - Optional `AppHandle` to look up runtime core proxy port and check core status
+/// * `host_app` - Host network policy and runtime proxy state
 ///
 /// # Returns
 /// * `Ok(String)` - The response body as a string
 /// * `Err(String)` - Error message if fetch failed
-pub async fn fetch_url_content(
-    url: &str,
-    app: Option<&tauri::AppHandle>,
-) -> Result<String, String> {
+pub async fn fetch_url_content(url: &str, host_app: &tauri::AppHandle) -> Result<String, String> {
+    crate::kernel::prepared::native::startup::require_outbound(host_app).await?;
+    let app = Some(host_app);
     let trimmed_url = url.trim();
     // Basic URL validation (scheme, host format) without DNS resolution
     // DNS resolution is deferred to allow proxy to handle it
@@ -688,6 +712,7 @@ pub async fn fetch_url_content(
         direct_conn_timeout_secs,
         direct_body_deadline,
         &fake_ip_ranges,
+        Purpose::Text,
     )
     .await;
 
@@ -704,7 +729,7 @@ pub async fn fetch_url_content(
     };
 
     match direct_outcome {
-        Ok(content) => Ok(content),
+        Ok(content) => Ok(String::from_utf8_lossy(&content).into_owned()),
         Err(DownloadError::Ssrf(direct_err)) => {
             crate::emit_warn!(
                 Subscription,
@@ -727,7 +752,8 @@ pub async fn fetch_url_content(
             // final origin answer. Retrying through the proxy would only repeat it.
             Err(direct_err)
         }
-        Err(DownloadError::RouteIndependent(direct_err)) => {
+        Err(err @ (DownloadError::RouteIndependent(_) | DownloadError::SizeLimit(_))) => {
+            let direct_err = err.to_string();
             crate::emit_warn!(
                 Subscription,
                 SUB_DIRECT_DOWNLOAD_FAILED,
@@ -759,9 +785,10 @@ pub async fn fetch_url_content(
             {
                 return match e {
                     DownloadError::Ssrf(msg) | DownloadError::LocalDnsSsrf(msg) => Err(msg),
-                    DownloadError::Transport(msg)
-                    | DownloadError::HttpStatus(_, msg)
-                    | DownloadError::RouteIndependent(msg) => {
+                    msg @ (DownloadError::Transport(_)
+                    | DownloadError::HttpStatus(..)
+                    | DownloadError::SizeLimit(_)
+                    | DownloadError::RouteIndependent(_)) => {
                         Err(format!("Direct: {direct_err}; Proxy: skipped, {msg}"))
                     }
                 };
@@ -784,11 +811,108 @@ pub async fn fetch_url_content(
                 app,
                 overall_deadline,
                 &fake_ip_ranges,
+                Purpose::Text,
             )
             .await
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .map_err(|proxy_err| format!("Direct: {direct_err}; Proxy: {proxy_err}"))
         }
     }
+}
+
+/// A dependency may be binary. Keep transport details and signed URLs out
+/// of errors and leave fallback decisions to the preparation owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DependencyError {
+    SizeLimit,
+    Policy,
+    Response,
+    Transport,
+    Deadline,
+}
+
+impl From<DownloadError> for DependencyError {
+    fn from(error: DownloadError) -> Self {
+        match error {
+            DownloadError::Ssrf(_) | DownloadError::LocalDnsSsrf(_) => Self::Policy,
+            DownloadError::SizeLimit(_) => Self::SizeLimit,
+            DownloadError::RouteIndependent(_) => Self::Response,
+            DownloadError::HttpStatus(status, _) if !is_route_dependent_status(status) => {
+                Self::Response
+            }
+            DownloadError::Transport(_) | DownloadError::HttpStatus(_, _) => Self::Transport,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum DependencyRoute<'a> {
+    /// Only an independent, exact grant can authorize a private source.
+    Direct {
+        approved_private_url: Option<&'a str>,
+    },
+    /// The caller must own a confirmed, normal-mode endpoint for this run.
+    Proxy(ProxyEndpoint),
+}
+
+pub async fn fetch_dependency(
+    app: Option<&tauri::AppHandle>,
+    url: &str,
+    route: DependencyRoute<'_>,
+    deadline: tokio::time::Instant,
+    ranges: &zephyr_core::config::FakeIpRanges,
+    max_bytes: u64,
+) -> Result<Vec<u8>, DependencyError> {
+    let (host, port, private) =
+        validate_url_basic(url).map_err(|_error| DependencyError::Policy)?;
+    let parsed = reqwest::Url::parse(url).map_err(|_error| DependencyError::Policy)?;
+    if ranges.contains_host_literal(&host)
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || (private
+            && !matches!(route, DependencyRoute::Direct { approved_private_url: Some(allowed) } if allowed == url))
+    {
+        return Err(DependencyError::Policy);
+    }
+    let request = async {
+        match route {
+            DependencyRoute::Direct { .. } => try_direct_download(
+                url,
+                &host,
+                port,
+                is_literal_private_host(&host),
+                private,
+                deadline,
+                5,
+                deadline,
+                ranges,
+                Purpose::Dependency(max_bytes),
+            )
+            .await
+            .map_err(DependencyError::from),
+            DependencyRoute::Proxy(endpoint) => {
+                verify_proxy_destination(app, &host, port, deadline, ranges).await?;
+                try_proxy_download(
+                    url,
+                    endpoint,
+                    app,
+                    deadline,
+                    ranges,
+                    Purpose::Dependency(max_bytes),
+                )
+                .await
+                .map_err(DependencyError::from)
+            }
+        }
+    };
+    let bytes = tokio::time::timeout_at(deadline, request)
+        .await
+        .map_err(|_elapsed| DependencyError::Deadline)??;
+    if bytes.is_empty() {
+        return Err(DependencyError::Response);
+    }
+    Ok(bytes)
 }
 
 /// Basic URL validation without DNS resolution.
@@ -814,7 +938,8 @@ async fn try_direct_download(
     conn_timeout_secs: u64,
     body_deadline: tokio::time::Instant,
     fake_ip_ranges: &zephyr_core::config::FakeIpRanges,
-) -> Result<String, DownloadError> {
+    purpose: Purpose,
+) -> Result<Vec<u8>, DownloadError> {
     let private_suffix_host = user_entered_private && !trusted_private_literal;
     let resolve_pin = if trusted_private_literal {
         None
@@ -851,7 +976,7 @@ async fn try_direct_download(
         fake_ip_ranges: fake_ip_ranges.clone(),
         ..Default::default()
     };
-    let client = build_http_client(config).map_err(DownloadError::Transport)?;
+    let client = build_client(config, purpose).map_err(DownloadError::Transport)?;
     fetch_body(
         &client,
         url,
@@ -861,6 +986,7 @@ async fn try_direct_download(
         None,
         allowed_private_host.as_deref(),
         fake_ip_ranges,
+        purpose,
     )
     .await
 }
@@ -924,11 +1050,14 @@ async fn try_proxy_download(
     app: Option<&tauri::AppHandle>,
     deadline: tokio::time::Instant,
     fake_ip_ranges: &zephyr_core::config::FakeIpRanges,
-) -> Result<String, String> {
+    purpose: Purpose,
+) -> Result<Vec<u8>, DownloadError> {
     let proxy_url = proxy_endpoint.proxy_url();
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        return Err("skipped due to deadline exhaustion".to_owned());
+        return Err(DownloadError::Transport(
+            "skipped due to deadline exhaustion".to_owned(),
+        ));
     }
     let timeout_secs = remaining.as_secs().max(1);
 
@@ -940,7 +1069,7 @@ async fn try_proxy_download(
         connect_timeout_secs: timeout_secs,
         ..Default::default()
     };
-    let client = build_http_client(config)?;
+    let client = build_client(config, purpose).map_err(DownloadError::Transport)?;
     fetch_body(
         &client,
         url,
@@ -950,9 +1079,9 @@ async fn try_proxy_download(
         app,
         None,
         fake_ip_ranges,
+        purpose,
     )
     .await
-    .map_err(|e| e.to_string())
 }
 
 /// Format an error and its source chain into a combined string.
@@ -1061,6 +1190,26 @@ fn classify_send_error(chain: &str) -> DownloadError {
     }
 }
 
+/// A private grant is for one exact URL. Even a relative redirect on that
+/// server would allow the remote document to choose a different resource.
+fn check_dependency_redirect(
+    current: &reqwest::Url,
+    location: &str,
+    private: bool,
+) -> Result<(), DownloadError> {
+    let denied = || DownloadError::Ssrf("Unauthorized dependency redirect".to_owned());
+    let next = current.join(location).map_err(|_err| denied())?;
+    if private
+        || (current.scheme() == "https" && next.scheme() != "https")
+        || !next.username().is_empty()
+        || next.password().is_some()
+        || next.fragment().is_some()
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 /// Fetch body from a response with size limiting.
 ///
 /// `header_deadline` bounds connection setup and response headers (including
@@ -1075,7 +1224,8 @@ async fn fetch_body(
     app: Option<&tauri::AppHandle>,
     allowed_private_host: Option<&str>,
     fake_ip_ranges: &zephyr_core::config::FakeIpRanges,
-) -> Result<String, DownloadError> {
+    purpose: Purpose,
+) -> Result<Vec<u8>, DownloadError> {
     let mut current_url = url.to_owned();
     let mut redirect_count = 0;
     let response = loop {
@@ -1102,6 +1252,9 @@ async fn fetch_body(
                 .map_err(|_err| {
                     DownloadError::Transport("Invalid Location header encoding".to_owned())
                 })?;
+            if matches!(purpose, Purpose::Dependency(_)) {
+                check_dependency_redirect(resp.url(), loc, allowed_private_host.is_some())?;
+            }
             let next_url = validate_redirect_hop(
                 &current_url,
                 loc,
@@ -1123,6 +1276,14 @@ async fn fetch_body(
         break resp;
     };
 
+    read_response(response, body_deadline, purpose).await
+}
+
+async fn read_response(
+    response: reqwest::Response,
+    body_deadline: tokio::time::Instant,
+    purpose: Purpose,
+) -> Result<Vec<u8>, DownloadError> {
     if !response.status().is_success() {
         let status = response.status();
         // Keep the `HTTP ` token: classify_sub_error recognizes HTTP failures
@@ -1137,14 +1298,30 @@ async fn fetch_body(
         };
     }
 
+    // An unsolicited partial success could silently truncate a rule list.
+    if matches!(purpose, Purpose::Dependency(_))
+        && (response.status() != reqwest::StatusCode::OK
+            || response
+                .headers()
+                .contains_key(reqwest::header::CONTENT_RANGE))
+    {
+        return Err(DownloadError::RouteIndependent(
+            "Incomplete dependency".to_owned(),
+        ));
+    }
+
+    let limit = match purpose {
+        Purpose::Text => MAX_RESPONSE_SIZE,
+        Purpose::Dependency(max_bytes) => usize::try_from(max_bytes)
+            .unwrap_or(usize::MAX)
+            .min(MAX_RESPONSE_SIZE),
+    };
     // Check Content-Length before reading body
     // Use unwrap_or(usize::MAX) so that on 32-bit systems where u64 > usize::MAX,
     // the check correctly triggers an error instead of passing.
     if let Some(len) = response.content_length() {
-        if usize::try_from(len).unwrap_or(usize::MAX) > MAX_RESPONSE_SIZE {
-            return Err(DownloadError::RouteIndependent(format!(
-                "Response body exceeds maximum size of {MAX_RESPONSE_SIZE} bytes"
-            )));
+        if usize::try_from(len).unwrap_or(usize::MAX) > limit {
+            return Err(DownloadError::SizeLimit(limit));
         }
     }
 
@@ -1156,7 +1333,7 @@ async fn fetch_body(
     let initial_capacity = content_length
         .and_then(|l| usize::try_from(l).ok())
         .unwrap_or(0)
-        .min(MAX_RESPONSE_SIZE);
+        .min(limit);
     let mut bytes = Vec::with_capacity(initial_capacity);
 
     let mut stream = response.bytes_stream();
@@ -1169,21 +1346,161 @@ async fn fetch_body(
     {
         let chunk = chunk_result
             .map_err(|e| DownloadError::Transport(format!("Failed to read chunk: {e}")))?;
-        if bytes.len() + chunk.len() > MAX_RESPONSE_SIZE {
-            return Err(DownloadError::RouteIndependent(format!(
-                "Response exceeded size limit of {MAX_RESPONSE_SIZE} bytes"
-            )));
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            return Err(DownloadError::SizeLimit(limit));
         }
         bytes.extend_from_slice(&chunk);
     }
 
-    // Use lossy UTF-8 conversion for compatibility with malformed remote content
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn private_dependency_requires_exact_grant_and_preserves_binary() -> std::io::Result<()> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/rules?private=token", server.local_addr()?);
+        let ranges = zephyr_core::config::FakeIpRanges::default();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        for route in [
+            DependencyRoute::Direct {
+                approved_private_url: None,
+            },
+            DependencyRoute::Direct {
+                approved_private_url: Some("http://localhost/"),
+            },
+            DependencyRoute::Proxy(ProxyEndpoint::http(1)),
+        ] {
+            assert_eq!(
+                fetch_dependency(None, &url, route, deadline, &ranges, u64::MAX).await,
+                Err(DependencyError::Policy)
+            );
+        }
+        let receive = async {
+            let (mut conn, _) = server.accept().await?;
+            let mut bytes = [0; 2048];
+            let _count = conn.read(&mut bytes).await?;
+            conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nSRS\x00\xff",
+            )
+            .await
+        };
+        let download = fetch_dependency(
+            None,
+            &url,
+            DependencyRoute::Direct {
+                approved_private_url: Some(&url),
+            },
+            deadline,
+            &ranges,
+            5,
+        );
+        let (sent, result) =
+            tokio::time::timeout_at(deadline, async { tokio::join!(receive, download) }).await?;
+        sent?;
+        assert_eq!(result, Ok(b"SRS\x00\xff".to_vec()));
+        Ok(())
+    }
+
+    #[test]
+    fn dependency_redirect_checks_precede_follow_up_dns() {
+        let base = reqwest::Url::parse("https://example.org/file?secret=1").unwrap();
+        assert!(check_dependency_redirect(&base, "../next", false).is_ok());
+        assert!(check_dependency_redirect(&base, "../next", true).is_err());
+        for next in [
+            "http://example.org",
+            "//user:pass@example.org/",
+            "/#fragment",
+        ] {
+            assert!(check_dependency_redirect(&base, next, false).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn private_dependency_stops_on_oversized_headers_or_chunk_before_eof(
+    ) -> std::io::Result<()> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for response in [
+            "Content-Length: 6\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n",
+        ] {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/list", server.local_addr()?);
+            let ranges = zephyr_core::config::FakeIpRanges::default();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let send = async {
+                let (mut conn, _) = server.accept().await?;
+                let mut request = [0; 2048];
+                let _count = conn.read(&mut request).await?;
+                conn.write_all(format!("HTTP/1.1 200 OK\r\n{response}").as_bytes())
+                    .await?;
+                // Keep the incomplete response open until the client decides.
+                Ok::<_, std::io::Error>(conn)
+            };
+            let download = fetch_dependency(
+                None,
+                &url,
+                DependencyRoute::Direct {
+                    approved_private_url: Some(&url),
+                },
+                deadline,
+                &ranges,
+                5,
+            );
+            let (socket, result) =
+                tokio::time::timeout_at(deadline, async { tokio::join!(send, download) }).await?;
+            drop(socket?);
+            assert_eq!(result, Err(DependencyError::SizeLimit));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_dependency_does_not_follow_or_accept_partial_responses() -> std::io::Result<()>
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for (status, issue) in [
+            ("302 Found\r\nLocation: /another", DependencyError::Policy),
+            ("206 Partial Content", DependencyError::Response),
+            (
+                "200 OK\r\nContent-Range: bytes 0-0/5",
+                DependencyError::Response,
+            ),
+        ] {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/allowed", server.local_addr()?);
+            let ranges = zephyr_core::config::FakeIpRanges::default();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let receive = async {
+                let (mut conn, _) = server.accept().await?;
+                let mut request = [0; 2048];
+                let _count = conn.read(&mut request).await?;
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 1\r\nConnection: close\r\n\r\na");
+                conn.write_all(response.as_bytes()).await
+            };
+            let download = fetch_dependency(
+                None,
+                &url,
+                DependencyRoute::Direct {
+                    approved_private_url: Some(&url),
+                },
+                deadline,
+                &ranges,
+                u64::MAX,
+            );
+            let (sent, result) =
+                tokio::time::timeout_at(deadline, async { tokio::join!(receive, download) })
+                    .await?;
+            sent?;
+            assert_eq!(result, Err(issue));
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_format_host_port() {

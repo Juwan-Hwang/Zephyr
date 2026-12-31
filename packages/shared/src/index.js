@@ -15,6 +15,32 @@
 
 export const CORE = Object.freeze({
     START_CORE: "start_core",
+    GET_KERNEL_INFO: "get_kernel_info",
+    RELEASE_DISCONNECT_REQUIREMENT: "release_disconnect_requirement",
+    RESTORE_DISCONNECT_PROTECTION: "restore_disconnect_protection",
+    ACCEPT_ORDINARY_START: "accept_ordinary_start",
+    SET_KERNEL_PREFERENCE: "set_kernel_preference",
+    GET_KERNEL_SESSION: "get_kernel_session",
+    KERNEL_BALANCER: "kernel_balancer",
+    KERNEL_REFRESH: "kernel_refresh",
+    KERNEL_DIAGNOSTICS: "kernel_diagnostics",
+    ANALYZE_PROFILE_KERNELS: "analyze_profile_kernels",
+    LIST_KERNELS: "list_kernels",
+    CHECK_KERNEL_UPDATE: "check_kernel_update",
+    INSTALL_KERNEL: "install_kernel",
+    UNINSTALL_KERNEL: "uninstall_kernel",
+    CANCEL_KERNEL_INSTALL: "cancel_kernel_install",
+    PREVIEW_NATIVE_KERNEL: "preview_native_kernel",
+    PREFLIGHT_KERNEL: "preflight_kernel",
+    SWITCH_KERNEL: "switch_kernel",
+    UNDO_KERNEL_SWITCH: "undo_kernel_switch",
+    ACTIVATE_KERNEL_PROFILE: "activate_kernel_profile",
+    SWITCH_BUNDLED_TUN: "switch_bundled_tun",
+    RESET_HOSTED_TUN: "reset_hosted_tun",
+    PREFLIGHT_NATIVE_KERNEL: "preflight_native_kernel",
+    ACTIVATE_NATIVE_KERNEL: "activate_native_kernel",
+    CANCEL_KERNEL_PREFLIGHT: "cancel_kernel_preflight",
+    PROBE_KERNEL: "probe_kernel",
     STOP_CORE: "stop_core",
     GET_CORE_VERSION: "get_core_version",
     GET_CORE_UPTIME: "get_core_uptime",
@@ -37,6 +63,7 @@ export const CONFIG_FILES = Object.freeze({
     UPDATE_SUBSCRIPTION_INTERVAL: "update_subscription_interval",
     UPDATE_SUBSCRIPTION_UA: "update_subscription_ua",
     UPDATE_SUBSCRIPTION_PRIVATE_NETWORK: "update_subscription_private_network",
+    UPDATE_SUBSCRIPTION_FETCH_AS: "update_subscription_fetch_as",
     UPDATE_PROXY_SELECTION: "update_proxy_selection",
     UPDATE_PRIMARY_GROUP_PREFERENCE: "update_primary_group_preference",
     UPDATE_SUBSCRIPTION_USER_AGENT: "update_subscription_user_agent",
@@ -75,7 +102,7 @@ export const CRYPTO = Object.freeze({
 // TUN
 // ---------------------------------------------------------------------------
 
-export const TUN = Object.freeze({
+const tunCommands = {
     SET_TUN_ENABLED: "set_tun_enabled",
     APPLY_RUNTIME_TUN: "apply_runtime_tun",
     // Live mode and node owners. `patch_settings` rejects a non-null `mode`, so
@@ -92,19 +119,18 @@ export const TUN = Object.freeze({
     KILL_ALL_AS_ROOT: "kill_all_mihomo_as_root_cmd",
     DISABLE_CMD: "disable_tun_cmd",
     GRANT_LINUX_PERMISSION: "grant_linux_tun_permission",
-    // Windows: TUN needs an elevated core. The TUN service runs it after a
-    // one-time install through UAC; the fallback relaunches the whole app
-    // through UAC (the counterpart of the two commands above).
-    IS_PROCESS_ELEVATED: "is_process_elevated",
-    CAN_ELEVATE_AS_SELF: "can_elevate_as_self",
-    RESTART_AS_ADMIN: "restart_as_admin_cmd",
-    CAN_RUN_TUN: "can_run_tun",
-    GET_TUN_PRIVILEGE: "get_tun_privilege",
     GET_TUN_SERVICE_STATUS: "get_tun_service_status",
     INSTALL_TUN_SERVICE: "install_tun_service",
     UNINSTALL_TUN_SERVICE: "uninstall_tun_service",
+    // Desktop token only. A service-owned device has independent evidence.
+    IS_PROCESS_ELEVATED: "is_process_elevated",
     APPLY_WINDOWS_TCP_OPTIMIZATIONS: "apply_windows_tcp_optimizations",
+};
+Object.defineProperty(tunCommands, "KILL_ALL_KERNELS_AS_ROOT", {
+    value: tunCommands.KILL_ALL_AS_ROOT,
+    enumerable: false,
 });
+export const TUN = Object.freeze(tunCommands);
 
 // ---------------------------------------------------------------------------
 // Tray
@@ -162,8 +188,6 @@ export const SETTINGS = Object.freeze({
     GET_SETTINGS: "get_settings",
     SAVE_SETTINGS: "save_settings",
     PATCH_SETTINGS: "patch_settings",
-    // The first custom core argument the app reserves (it sets it itself),
-    // or null; the same rule the Windows TUN service applies.
     FIND_RESERVED_CORE_ARG: "find_reserved_core_arg",
     SET_UI_SCALE: "set_ui_scale",
     GET_THIRD_PARTY_LICENSES: "get_third_party_licenses",

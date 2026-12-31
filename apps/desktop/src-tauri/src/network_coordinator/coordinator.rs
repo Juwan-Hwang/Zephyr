@@ -397,7 +397,9 @@ pub fn start_coordinator(app: &AppHandle) -> NetworkCoordinatorHandle {
     };
 
     tauri::async_runtime::spawn(async move {
-        coordinator_actor_loop(app_clone, event_rx, shared).await;
+        if crate::kernel::prepared::native::startup::wait_for_scheduler(&app_clone).await {
+            coordinator_actor_loop(app_clone, event_rx, shared).await;
+        }
     });
 
     // Start native OS event listener
@@ -800,6 +802,7 @@ async fn handle_stable_network_check(
     };
 
     if observed_changed {
+        crate::kernel::supervisor::network::invalidate();
         if let Ok(mut m) = shared.metrics.lock() {
             m.state_transitions += 1;
         }
@@ -1154,9 +1157,12 @@ async fn run_prism_apply_task(
     //    be detected here. The frontend mitigates via WS disconnection and
     //    API failure detection.
     let is_core_running = {
-        if let Some(mihomo_state) = app.try_state::<crate::MihomoState>() {
-            if let Ok(mut guard) = mihomo_state.0.lock() {
-                match guard.process_mut() {
+        if let Some(core_state) = app.try_state::<crate::CoreState>() {
+            if let Ok(guard) = core_state.0.lock() {
+                if guard.extension_session().is_some() {
+                    return ApplyOutcome::Deferred;
+                }
+                match guard.process() {
                     Some(child) => match child.try_wait() {
                         Ok(None) => true,
                         Ok(Some(_)) => false,
@@ -1168,7 +1174,7 @@ async fn run_prism_apply_task(
                 emit_warn!(
                     System,
                     SYS_NETWORK_COORDINATOR_ERROR,
-                    "MihomoState mutex poisoned — cannot verify core running state"
+                    "CoreState mutex poisoned — cannot verify core running state"
                 );
                 false
             }

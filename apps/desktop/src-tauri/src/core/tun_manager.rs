@@ -1,3 +1,7 @@
+#[cfg(target_os = "macos")]
+use crate::kernel::supervisor::macos_root;
+#[cfg(any(test, target_os = "macos"))]
+use crate::kernel::supervisor::{receipt, OwnedPid};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::{AppHandle, Manager as _};
@@ -68,79 +72,258 @@ fn tun_config_lock_error(error: &str) -> String {
     format!("{marker}: {error}")
 }
 
-/// Apply only the live TUN value, serialized with full runtime DNS reloads.
-/// The caller confirms it through the controller before recording a preference.
+const TUN_RETIRED: &str = "TUN_RECORD_RETIRED: the observed core is no longer current";
+const TUN_UNKNOWN: &str = "TUN_UPDATE_UNCONFIRMED: controller did not confirm the change";
+const TUN_REFUSED: &str = "Core rejected TUN mode change";
+
+// Windows owns both directions through a checked host handoff. Neither a
+// matching RunRef nor a stopped retry authorizes an independent device write.
+fn require_inline_tun() -> Result<(), String> {
+    if cfg!(any(windows, target_os = "macos")) {
+        return Err(TUN_RETIRED.to_owned());
+    }
+    Ok(())
+}
+
+fn read_runtime_tun(writer: &crate::kernel::control::Writer<'_>) -> Option<bool> {
+    let (status, bytes) = writer
+        .send(
+            &zephyr_kernel::ClashRequest::get_configs(),
+            Duration::from_secs(5),
+        )
+        .ok()?;
+    if !status.is_success() {
+        return None;
+    }
+    reported_tun_value(&bytes)
+}
+
+fn reset_preference(app: &AppHandle) -> Result<(), String> {
+    crate::commit_settings(app, |settings| settings.tun_enabled = None)?;
+    clear_live_tun_override();
+    schedule_tun_refresh(app);
+    Ok(())
+}
+
+pub(crate) fn stopped_for_tun_reset(core: &super::CoreData) -> bool {
+    use crate::kernel::commands::SessionHint;
+    core.extension_session().is_none()
+        && core.last_port().is_none()
+        && SessionHint::sample(core) == Some(SessionHint::Stopped)
+}
+
+/// A restore-defaults action may only forget an already disabled device.
+/// Neither an earlier controller read nor the receipt alone proves this.
 #[tauri::command]
-pub async fn apply_runtime_tun(
+pub(crate) async fn reset_hosted_tun(
     app: AppHandle,
-    enable: bool,
-    expected_instance: Option<u64>,
+    window: tauri::WebviewWindow,
+    run: Option<crate::kernel::commands::ExpectedRun>,
+    expected_instance: u64,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))
-            .map_err(|error| tun_config_lock_error(&error))?;
-        if crate::prism::pipeline::core_start_in_progress() {
-            return Err("TUN_UPDATE_BUSY: core startup or reload is in progress".to_owned());
+    use super::core_process::{user_stop_count, user_stopped_since};
+    use crate::kernel::{commands, prepared::native::startup};
+    if !cfg!(any(windows, target_os = "macos", target_os = "linux"))
+        || !commands::main_document(window.label(), &window.url().map_err(|_url| TUN_RETIRED)?)
+    {
+        return Err(TUN_RETIRED.to_owned());
+    }
+    let stop = user_stop_count();
+    if let Some(expected) = run {
+        if !startup::wait_for_device_publish(&app).await || user_stopped_since(stop) {
+            return Err(TUN_RETIRED.to_owned());
         }
-        let state = app.state::<super::MihomoState>();
-        let (port, secret, instance) = {
-            let core = crate::backend_event::lock_best_effort(&state.0);
-            if expected_instance.is_some_and(|expected| expected != core.instance_revision()) {
-                return Err("TUN_RECORD_RETIRED: the observed core is no longer current".to_owned());
+        return commands::write_bundled(app, window, expected, TUN_UNKNOWN, move |host, writer| {
+            #[cfg(any(windows, target_os = "macos"))]
+            crate::kernel::reload::require_ordinary_writer(host, None)?;
+            if read_runtime_tun(writer) != Some(false)
+                || !writer.current()
+                || user_stopped_since(stop)
+                || !host
+                    .state::<super::CoreState>()
+                    .0
+                    .lock()
+                    .is_ok_and(|core| core.instance_revision() == expected_instance)
+            {
+                return Err(TUN_UNKNOWN.to_owned());
             }
-            require_confirmed_tun_runtime(&core)?;
-            (
-                core.last_port().ok_or("Core is stopped")?,
-                core.last_secret().to_owned(),
-                core.started_at(),
-            )
-        };
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(1))
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|error| error.to_string())?;
-        client
-            .patch(format!("http://127.0.0.1:{port}/configs"))
-            .bearer_auth(&secret)
-            .json(&serde_json::json!({ "tun": { "enable": enable } }))
-            .send()
-            .map_err(|error| {
-                if crate::config_manager::reload_may_still_land(&error) {
-                    let mut core = crate::backend_event::lock_best_effort(&state.0);
-                    let same_instance = core.last_port() == Some(port)
-                        && core.last_secret() == secret
-                        && core.started_at() == instance;
-                    if same_instance {
-                        core.mark_runtime_reload_unconfirmed();
-                    }
-                    drop(core);
-                    if same_instance {
-                        crate::speed_test::speed_test_cancel(None);
-                        crate::speed_test::lookup_exit_ip_cancel();
-                        crate::speed_test::notify_reloaded(&app);
-                    }
-                    format!("TUN_UPDATE_UNCONFIRMED: {}", error.without_url())
-                } else {
-                    error.without_url().to_string()
-                }
-            })?
-            .error_for_status()
-            .map_err(|error| error.without_url().to_string())?;
-        let core = crate::backend_event::lock_best_effort(&state.0);
-        if core.last_port() != Some(port)
-            || core.last_secret() != secret
-            || core.started_at() != instance
-            || crate::prism::pipeline::core_start_in_progress()
+            reset_preference(host)
+        })
+        .await;
+    }
+    let start = super::CORE_START_LOCK
+        .try_lock()
+        .map_err(|_busy| TUN_RETIRED)?;
+    let mode = super::subscription::lock_mode_for_user().await?;
+    tokio::task::spawn_blocking(move || {
+        let _start = start;
+        let _mode = mode;
+        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(3))?;
+        // On Linux the mode flag can come from the last config on disk,
+        // not a privileged process surviving the desktop's child slot.
+        if (cfg!(any(windows, target_os = "macos")) && is_tun_mode())
+            || is_tun_toggling()
+            || !startup::stopped_reset_allowed(&app)
         {
-            return Err("TUN_UPDATE_UNCONFIRMED: core changed during TUN update".to_owned());
+            return Err(TUN_RETIRED.to_owned());
+        }
+        let state = app.state::<super::CoreState>();
+        let core = state.0.lock().map_err(|_lock| TUN_RETIRED)?;
+        if core.instance_revision() != expected_instance
+            || !stopped_for_tun_reset(&core)
+            || user_stopped_since(stop)
+        {
+            return Err(TUN_RETIRED.to_owned());
         }
         drop(core);
-        Ok(())
+        reset_preference(&app)
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|_worker| TUN_UNKNOWN)?
+}
+
+/// The webview can disappear after the PATCH. Invalidate prior observations
+/// before the GET, without holding the state mutex during controller I/O.
+fn acknowledged_tun(
+    state: &super::CoreState,
+    expected: crate::kernel::state::RunRef,
+    read: impl FnMut() -> Option<bool>,
+) -> Result<Option<bool>, String> {
+    #[cfg(target_os = "linux")]
+    let bind = crate::kernel::guard::pending().then_some(crate::kernel::guard::sync_device);
+    #[cfg(not(target_os = "linux"))]
+    let bind =
+        None::<fn(bool, Option<crate::kernel::supervisor::OwnedPid>) -> Result<(), &'static str>>;
+    confirm_tun_patch(state, expected, read, bind)
+}
+
+fn confirm_tun_patch(
+    state: &super::CoreState,
+    expected: crate::kernel::state::RunRef,
+    mut read: impl FnMut() -> Option<bool>,
+    bind: Option<
+        impl FnOnce(bool, Option<crate::kernel::supervisor::OwnedPid>) -> Result<(), &'static str>,
+    >,
+) -> Result<Option<bool>, String> {
+    let publish = |value| {
+        let mut core = crate::backend_event::lock_best_effort(&state.0);
+        let applied = core
+            .applied
+            .as_mut()
+            .filter(|config| config.run == expected)
+            .ok_or(TUN_RETIRED)?;
+        applied.record_tun_patch(value);
+        drop(core);
+        Ok::<_, &str>(())
+    };
+    publish(None)?;
+    let mut actual = read();
+    if let Some(bind_device) = bind {
+        // A controller observation alone cannot confirm protected traffic.
+        // Complete the retry here even if the originating WebView has gone.
+        actual = actual.or_else(read);
+        let owner = {
+            let core = crate::backend_event::lock_best_effort(&state.0);
+            if core.run_ref() != Some(expected) {
+                return Err(TUN_RETIRED.to_owned());
+            }
+            core.process()
+                .and_then(crate::kernel::supervisor::ManagedChild::identity)
+        };
+        if bind_device(actual.unwrap_or(false), owner).is_err() || actual.is_none() {
+            let mut core = crate::backend_event::lock_best_effort(&state.0);
+            if core.run_ref() != Some(expected) {
+                return Err(TUN_RETIRED.to_owned());
+            }
+            core.mark_runtime_reload_unconfirmed();
+            drop(core);
+            return Err(TUN_UNKNOWN.to_owned());
+        }
+    }
+    if actual.is_some() {
+        publish(actual)?;
+    }
+    Ok(actual)
+}
+
+fn send_tun_patch(
+    state: &super::CoreState,
+    writer: &crate::kernel::control::Writer<'_>,
+    enable: bool,
+    on_unconfirmed: impl FnOnce(),
+) -> Result<Option<bool>, String> {
+    use crate::kernel::control::DispatchError;
+    let request = zephyr_kernel::ClashDialect::Mihomo
+        .patch_tun(enable)
+        .ok_or(TUN_RETIRED)?;
+    let expected = crate::backend_event::lock_best_effort(&state.0)
+        .run_ref()
+        .ok_or(TUN_RETIRED)?;
+    match writer.send(&request, Duration::from_secs(5)) {
+        Ok((status, _body)) if status.is_success() => {
+            let result = acknowledged_tun(state, expected, || read_runtime_tun(writer));
+            if result.as_ref().is_err_and(|error| error == TUN_UNKNOWN) {
+                on_unconfirmed();
+            }
+            result
+        }
+        Ok((_status, _body)) => Err(TUN_REFUSED.to_owned()),
+        Err(DispatchError::Unsent) => Err(TUN_RETIRED.to_owned()),
+        Err(DispatchError::Unconfirmed) => {
+            // A timed-out PATCH may still land. Revoke this delivery before unlocking.
+            let mut core = crate::backend_event::lock_best_effort(&state.0);
+            if core.run_ref() != Some(expected) {
+                return Err(TUN_RETIRED.to_owned());
+            }
+            core.mark_runtime_reload_unconfirmed();
+            drop(core);
+            on_unconfirmed();
+            Err(TUN_UNKNOWN.to_owned())
+        }
+    }
+}
+
+/// Serialize with handoff, mode recovery and config writes.
+#[tauri::command]
+pub(crate) async fn apply_runtime_tun(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    enable: bool,
+    run: crate::kernel::commands::ExpectedRun,
+) -> Result<Option<bool>, String> {
+    use crate::kernel::commands;
+    commands::write_bundled(app, window, run, TUN_UNKNOWN, move |host, writer| {
+        require_inline_tun()?;
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        crate::kernel::supervisor::federation::require_standalone(host)?;
+        #[cfg(target_os = "linux")]
+        crate::kernel::guard::ensure(host, enable)?;
+        let state = host.state::<super::CoreState>();
+        let result = send_tun_patch(&state, writer, enable, || {
+            crate::speed_test::speed_test_cancel(None);
+            crate::speed_test::lookup_exit_ip_cancel();
+            crate::speed_test::notify_reloaded(host);
+        });
+        if result.is_ok() || result.as_ref().is_err_and(|error| error == TUN_UNKNOWN) {
+            schedule_tun_refresh(host);
+        }
+        result
+    })
+    .await
+    .map_err(|error| match error.as_str() {
+        TUN_UNKNOWN | TUN_REFUSED | TUN_RETIRED | crate::kernel::guard::UNAVAILABLE => error,
+        commands::STALE_WRITE => TUN_RETIRED.to_owned(),
+        _ => tun_config_lock_error(&error),
+    })
+}
+
+// The webview can vanish before the IPC returns. Queue the repaint from the
+// native worker, but never wait for the menu thread under the lifecycle locks.
+fn schedule_tun_refresh(host: &AppHandle) {
+    let app = host.clone();
+    drop(tauri::async_runtime::spawn_blocking(move || {
+        refresh_tray_after_reconcile(&app);
+    }));
 }
 
 /// TUN state the running core has confirmed after an override hot-reload,
@@ -284,8 +467,6 @@ pub fn restore_live_tun_override_if_current(
     compare_and_set_live_tun_override(snapshot, expected_epoch)
 }
 
-#[cfg(target_os = "macos")]
-use zephyr_core::config::tun::{extract_secret_from_yaml, set_secret_in_yaml};
 use zephyr_core::config::tun::{
     extract_tun_enabled_from_yaml, update_tun_in_yaml as core_update_tun_in_yaml,
 };
@@ -300,7 +481,7 @@ fn update_tun_in_yaml(content: &str, enable: bool) -> Result<String, String> {
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn get_tun_log_path() -> String {
-    "/Library/Logs/Zephyr/tun.log".to_string()
+    receipt::log_path(macos_root::uid())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -379,16 +560,26 @@ impl From<String> for RootStartError {
     }
 }
 
-/// PIDs of root-owned processes running *this app's* managed core.
-///
-/// Readiness decisions during a root restart must be scoped to app-owned
-/// processes: an unrelated root mihomo service that happens to (re)start or
-/// hold the controller port must not make the app's core look started.
+/// Absence and observation failure have different recovery semantics. Never
+/// restore an old config over an inaccessible, possibly live replacement.
 #[cfg(target_os = "macos")]
-pub(super) async fn get_managed_root_pids_async(core_path: std::path::PathBuf) -> Vec<i32> {
-    tokio::task::spawn_blocking(move || managed_root_mihomo_pids(Some(&core_path)))
+pub(super) async fn managed_root(core_path: &std::path::Path) -> Result<Option<OwnedPid>, String> {
+    let exe = core_path.to_owned();
+    tokio::task::spawn_blocking(move || macos_root::recorded(&exe))
         .await
-        .unwrap_or_default()
+        .map_err(|err| format!("Cannot inspect kernel launch record: {err}"))?
+}
+
+/// A heartbeat must not block the webview or hold lifecycle locks across
+/// receipt I/O. An unavailable, late or malformed record grants no access.
+#[cfg(target_os = "macos")]
+pub(crate) async fn current_root() -> Option<OwnedPid> {
+    let exe = last_root_core_exe()?;
+    let owner = tokio::time::timeout(Duration::from_secs(1), managed_root(&exe))
+        .await
+        .ok()?
+        .ok()??;
+    is_tun_mode().then_some(owner)
 }
 
 /// Write back the run config the still-running core was started with, after a
@@ -426,18 +617,27 @@ fn root_script_failure(
     original_config: &str,
     stop_epoch: u64,
     staged_candidate: Option<&std::sync::Mutex<Vec<u8>>>,
+    writer: Option<zephyr_kernel_install::BundledWriter>,
 ) -> RootStartError {
     restore_run_config(config_file, original_config, stop_epoch, staged_candidate);
     let mut err = String::new();
     if let Some(mut stderr) = child.stderr.take() {
         let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
     }
+    // Only the explicit Apple event cancellation code proves that the
+    // authorization dialog was dismissed before the command was run.
+    if err.trim_end().ends_with("(-128)") {
+        if let Some(writer) = writer {
+            let _ = writer.unsent();
+        }
+        return RootStartError::Canceled("canceled".to_owned());
+    }
     if err.contains("canceled") || err.contains("User canceled") {
         RootStartError::Canceled("canceled".to_owned())
     } else if err.is_empty() {
         RootStartError::ExecutionFailed("osascript failed".to_owned())
     } else {
-        RootStartError::ExecutionFailed(format!("osascript failed: {err}"))
+        RootStartError::ExecutionFailed("Privileged launch failed".to_owned())
     }
 }
 
@@ -529,31 +729,45 @@ pub fn cancel_pending_root_start() {
 
 /// Restart mihomo core with root privileges on macOS for TUN mode
 /// This is required because creating /dev/utun devices needs root access
-/// Returns the secret for frontend to update
+/// Return the controller credential and the owner verified at launch to the host.
 #[cfg(target_os = "macos")]
 pub async fn restart_core_as_root(
     app: &AppHandle,
     enable_tun: bool,
     stop_epoch: u64,
     staged_candidate: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-) -> Result<String, RootStartError> {
-    restart_core_as_root_with_config(app, enable_tun, stop_epoch, Some(staged_candidate))
+) -> Result<(String, OwnedPid), RootStartError> {
+    if !enable_tun {
+        return Err(RootStartError::ExecutionFailed(
+            "Expected a TUN launch".to_owned(),
+        ));
+    }
+    restart_core_as_root_with_config(app, stop_epoch, RootDelivery::Installed(staged_candidate))
         .await
-        .map(|(secret, _)| secret)
+        .map(|(secret, _, owner)| (secret, owner))
+}
+
+#[cfg(target_os = "macos")]
+enum RootDelivery {
+    Installed(std::sync::Arc<std::sync::Mutex<Vec<u8>>>),
+    Toggle {
+        previous: std::sync::Arc<crate::kernel::state::AcceptedText>,
+        checked: String,
+        installed: zephyr_kernel_install::recovery::OrdinaryLaunch,
+    },
 }
 
 #[cfg(target_os = "macos")]
 async fn restart_core_as_root_with_config(
     app: &AppHandle,
-    enable_tun: bool,
     stop_epoch: u64,
-    staged_candidate: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
-) -> Result<(String, String), RootStartError> {
+    delivery: RootDelivery,
+) -> Result<(String, String, OwnedPid), RootStartError> {
     let paths = resolve_app_paths(app)?;
     let core_path = get_core_exe_path(app)?;
     ensure_executable(&core_path)?;
 
-    let config_dir_str = paths.core_dir.to_string_lossy();
+    let launch_paths = zephyr_kernel::Kernel::default().paths(&core_path, &paths.core_dir);
 
     // Update TUN config in run_config.yaml before starting
     let config_file = paths.core_dir.join("run_config.yaml");
@@ -572,112 +786,78 @@ async fn restart_core_as_root_with_config(
 
     let api_port = zephyr_core::process::parse_external_controller_port(content.clone());
 
-    // Keep the current secret, or generate one when it is missing or empty: an
-    // empty secret would let any unauthenticated controller pass the probe.
-    let secret = extract_secret_from_yaml(&content)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| generate_secret());
-
-    // Update TUN setting, then the top-level controller secret (nested
-    // `secret:` keys in proxy/listener blocks stay untouched).
-    let updated = update_tun_in_yaml(&content, enable_tun)
-        .and_then(|toggled| set_secret_in_yaml(&toggled, &secret).map_err(|e| e.to_string()))?;
-
-    let staging_path = config_file.clone();
-    let staging_content = updated.clone();
-    let staging_candidate = staged_candidate.as_ref().map(std::sync::Arc::clone);
-    tokio::task::spawn_blocking(move || {
-        let _reconcile = crate::prism::pipeline::acquire_reload_reconcile_lock();
-        write_tun_config_tracking_candidate(
-            &staging_path,
-            &staging_content,
-            stop_epoch,
-            staging_candidate.as_deref(),
-        )
-    })
-    .await
-    .map_err(|error| format!("TUN staging task failed: {error}"))?
-    .map_err(|error| format!("Failed to write config: {error}"))?;
-
-    // Build the command: kill all mihomo (including root), wait, then start new
-    // All in one osascript with administrator privileges
-    let log_path = get_tun_log_path();
-
-    // Security: Unlink if log_path is a pre-existing symlink to prevent privilege escalation via root redirection.
-    if let Ok(meta) = tokio::fs::symlink_metadata(&log_path).await {
-        if meta.file_type().is_symlink() {
-            let _ = tokio::fs::remove_file(&log_path).await;
+    let (secret, updated, staged_candidate) = match delivery {
+        RootDelivery::Installed(checked) => {
+            let bytes = checked
+                .lock()
+                .map_err(|_lock| "Candidate unavailable".to_owned())?;
+            let secret =
+                super::root_candidate::credential(&content, &bytes).map_err(str::to_owned)?;
+            drop(bytes);
+            (secret, content.clone(), Some(checked))
         }
+        RootDelivery::Toggle {
+            previous,
+            checked,
+            installed,
+        } => {
+            installed
+                .confirm(&paths.core_dir, &core_path)
+                .map_err(|_io| "Kernel changed during TUN preflight".to_owned())?;
+            if content != previous.delivered() {
+                return Err(RootStartError::ExecutionFailed(
+                    "Runtime configuration changed during TUN preflight".to_owned(),
+                ));
+            }
+            let secret = zephyr_core::config::tun::extract_secret_from_yaml(&checked)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "Missing TUN credential".to_owned())?;
+            (secret, checked, None)
+        }
+    };
+
+    // Verify the previous launch before staging a replacement. An inaccessible
+    // identity must leave the old configuration and process untouched.
+    let uid = macos_root::uid();
+    let helper = std::env::current_exe().map_err(|error| error.to_string())?;
+    let previous = managed_root(&core_path).await?;
+    let tracked = {
+        let state = app.state::<super::CoreState>();
+        let core = crate::backend_event::lock_best_effort(&state.0);
+        core.process()
+            .map(|child| {
+                child
+                    .identity()
+                    .ok_or("Unverified running kernel".to_owned())
+            })
+            .transpose()?
+    };
+    let mut prefix = String::new();
+    for target in previous.into_iter().chain(tracked) {
+        prefix.push_str(&stop_command(target, &core_path, uid, &helper)?);
+    }
+    let script = privileged_script(&prefix, &launch_paths, uid, &helper)?;
+
+    let reservation = crate::kernel::supervisor::pool::PrivilegedPool::prepare(
+        &paths.app_data_dir.join("kernels"),
+        &paths.core_dir,
+        &updated,
+    )?;
+    // Ordinary starts already installed the checked bytes under the writer
+    // guard. Never replace that file a second time before authorization.
+    if staged_candidate.is_none() {
+        let staging_path = config_file.clone();
+        let staging_content = updated.clone();
+        tokio::task::spawn_blocking(move || {
+            let _reconcile = crate::prism::pipeline::acquire_reload_reconcile_lock();
+            write_tun_config_unless_stopped(&staging_path, &staging_content, stop_epoch)
+        })
+        .await
+        .map_err(|_join| "TUN staging task failed".to_owned())??;
     }
 
-    // CRITICAL: Escape paths in two phases — shell first, then AppleScript
-    // 1. Shell-escape: replace ' with '\'' for single-quote context (end quote, escaped quote, start quote)
-    // 2. AppleScript-escape: replace \ with \\ and " with \" to prevent breaking the outer "do shell script" literal
-    let escaped_config_dir = shell_escape_single(&config_dir_str);
-    let escaped_log_path = shell_escape_single(&log_path);
-
-    // Launch the managed core by its ABSOLUTE path (not `./name` after `cd`):
-    // `ps comm` then reports the absolute executable path, so managed-process
-    // detection can match it exactly instead of relying on the legacy
-    // working-directory probe for root-owned processes.
-    let core_path_str = core_path.to_string_lossy();
-    let escaped_core_path = shell_escape_single(&core_path_str);
-    let uid = unsafe { libc::getuid() };
-    // Terminate only this app's managed core processes (root- and user-owned):
-    // an unrelated root mihomo service must never be killed by a TUN start.
-    // The scan runs `ps` twice (plus `lsof` per legacy candidate), so it goes
-    // through `spawn_blocking` like every other process probe here.
-    let core_path_for_scan = core_path.clone();
-    let (confirmed_pids, legacy_pids) = tokio::task::spawn_blocking(move || {
-        let confirmed = managed_mihomo_pids_scoped(&core_path_for_scan, false);
-        let confirmed_set: std::collections::HashSet<i32> = confirmed.iter().copied().collect();
-        let legacy = legacy_candidate_pids()
-            .into_iter()
-            .filter(|pid| !confirmed_set.contains(pid))
-            .collect::<Vec<_>>();
-        (confirmed, legacy)
-    })
-    .await
-    .unwrap_or_default();
-    // The PIDs were collected before the authorization dialog, so the script
-    // re-verifies each one before SIGKILL: confirmed PIDs must still show the
-    // managed executable; otherwise (for both loops) the legacy launch identity
-    // must still hold — the app's core directory as working directory (`lsof`
-    // works here because the script runs as root) plus argv[0] named
-    // `mihomo`/`zephyr-mihomo` and the managed `run_config.yaml` argument.
-    let (confirmed_cmd, legacy_cmd) = build_pid_kill_commands(
-        &confirmed_pids,
-        &legacy_pids,
-        &escaped_core_path,
-        &escaped_config_dir,
-    );
-    let mut kill_parts: Vec<String> = Vec::new();
-    if !confirmed_cmd.is_empty() {
-        // nosemgrep: rust-oscript-privilege-escalation — escaped paths + numeric PIDs
-        // nosemgrep: rust-oscript-command-pattern — escaped values prevent injection
-        kill_parts.push(confirmed_cmd);
-    }
-    if !legacy_cmd.is_empty() {
-        // nosemgrep: rust-oscript-privilege-escalation — escaped paths + numeric PIDs
-        // nosemgrep: rust-osascript-command-pattern — escaped values prevent injection
-        kill_parts.push(legacy_cmd);
-    }
-    let kill_prefix = kill_parts.join(" ");
-    let script = format!(
-        // nosemgrep: rust-osascript-privilege-escalation — paths are shell-escaped via replace("'", "'\\''")
-        // nosemgrep: rust-osascript-command-pattern — escaped values prevent injection
-        r#"do shell script "{kill_prefix}sleep 0.3; [ -L '/Library/Logs/Zephyr' ] && rm -f '/Library/Logs/Zephyr'; mkdir -p -m 0755 '/Library/Logs/Zephyr'; chown root:wheel '/Library/Logs/Zephyr' 2>/dev/null; chmod 0755 '/Library/Logs/Zephyr'; rm -f '{escaped_log_path}'; : > '{escaped_log_path}'; chown {uid} '{escaped_log_path}'; chmod 600 '{escaped_log_path}'; cd '{escaped_config_dir}' && '{escaped_core_path}' -d '.' -f 'run_config.yaml' >> '{escaped_log_path}' 2>&1 &" with administrator privileges"#,
-    );
-
-    // Spawn osascript without waiting for it to complete
-    // The & at the end of the shell command makes mihomo run in background
-    // but osascript might still wait, so we use spawn() instead of output()
-    // Snapshot managed root PIDs before the script so only processes this app
-    // starts count as "new" (an unrelated root mihomo service must not make the
-    // app's core look started).
-    let initial_root_pids: Vec<i32> = get_managed_root_pids_async(core_path.clone()).await;
     let spawned = spawn_recorded_root_script(
-        std::process::Command::new("osascript")
+        std::process::Command::new("/usr/bin/osascript")
             .arg("-e")
             .arg(&script)
             .stdin(std::process::Stdio::null())
@@ -713,6 +893,9 @@ async fn restart_core_as_root_with_config(
         }
     };
 
+    // A root launch receipt proves process identity, but provides no wait
+    // status for the kernel itself. Never seal its database on script exit.
+    let pool_writer = reservation.dispatched();
     // Wait a bit for osascript to potentially show errors (like user cancel)
     tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
 
@@ -726,6 +909,7 @@ async fn restart_core_as_root_with_config(
                     &content,
                     stop_epoch,
                     staged_candidate.as_deref(),
+                    pool_writer,
                 ));
             }
         }
@@ -748,7 +932,7 @@ async fn restart_core_as_root_with_config(
     const ROOT_START_POST_SCRIPT_POLL_LIMIT: u8 = 4;
 
     // Wait for osascript to finish and root mihomo to appear (poll for up to 30 seconds to allow time for password entry)
-    let mut started = false;
+    let mut started = None;
     let mut script_finished = false;
     // Consecutive polls that saw a finished script and no new root process.
     let mut polls_after_script_finished = 0_u8;
@@ -765,18 +949,10 @@ async fn restart_core_as_root_with_config(
                             &content,
                             stop_epoch,
                             staged_candidate.as_deref(),
+                            pool_writer,
                         ));
                     }
                     script_finished = true;
-                    // This run re-verified every legacy candidate as root, just
-                    // like the standalone kill does. Recording them matters
-                    // because this script is not only a kill: a foreign root
-                    // core skipped here would otherwise be handed to the kill
-                    // script again by any later verified kill — this function's
-                    // own failure paths, `disable_tun_cmd`, `stop_core` — and
-                    // put a second administrator dialog in front of the user for
-                    // a process that would be skipped again anyway.
-                    remember_privileged_legacy_checked(&legacy_pids);
                 }
                 Ok(None) => {
                     // Password dialog is still showing or script is still executing,
@@ -786,27 +962,28 @@ async fn restart_core_as_root_with_config(
             }
         }
 
-        // Authenticated, not a bare TCP connect: the probe has to tell our own core
-        // apart from whatever else happens to be listening on `api_port`. An
-        // unauthenticated connect is satisfied by any listener, so a core that
-        // failed to bind its own API would be reported as a successful start.
-        let is_ready = if api_port > 0 {
-            super::core_process::authenticated_health_check_once(
-                api_port,
-                &secret,
-                std::time::Duration::from_millis(500),
-            )
-            .await
-        } else {
-            true
+        // Receipt publication precedes exec. While osascript is pending a
+        // transient image mismatch is neither readiness nor evidence of exit.
+        let Ok(current) = managed_root(&core_path).await else {
+            polls_after_script_finished = 0;
+            continue;
         };
-        let current_root_pids = get_managed_root_pids_async(core_path.clone()).await;
-        let new_root_running = current_root_pids
-            .iter()
-            .any(|pid| !initial_root_pids.contains(pid));
-        let ready_now = new_root_running && is_ready;
+        let new_root_running = current.is_some() && current != previous;
+        // Do not send the new secret to a listener left over from a previous
+        // launch. Receipt publication alone cannot identify the accepted TCP
+        // connection. Recheck the same owner after both challenges.
+        let ready_now = new_root_running
+            && (api_port == 0
+                || crate::kernel::control::ready::root_health(
+                    current,
+                    api_port,
+                    &secret,
+                    Duration::from_millis(500),
+                )
+                .await)
+            && managed_root(&core_path).await.as_ref() == Ok(&current);
         if ready_now {
-            started = true;
+            started = current;
             break;
         }
 
@@ -829,11 +1006,7 @@ async fn restart_core_as_root_with_config(
         }
     }
 
-    if started {
-        // The new core only launches after the kill prefix, so the prefix has
-        // already re-verified every legacy candidate as root even when the core
-        // answered before `osascript` exited.
-        remember_privileged_legacy_checked(&legacy_pids);
+    if started.is_some() {
         if script_finished {
             drop(pending_script);
         } else {
@@ -864,20 +1037,17 @@ async fn restart_core_as_root_with_config(
 
         // Brief grace wait to check if root core appeared just as timeout hit
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let current_root_pids = get_managed_root_pids_async(core_path.clone()).await;
-        let new_root_present = current_root_pids
-            .iter()
-            .any(|pid| !initial_root_pids.contains(pid));
+        let current = managed_root(&core_path)
+            .await
+            .map_err(RootStartError::ScriptRanStartTimeout)?;
+        let new_root_present = current.is_some() && current != previous;
 
         if new_root_present {
-            // New root mihomo started right at the deadline; proceed to verify port
+            // The new launch appeared at the deadline. Pin that exact receipt.
+            started = current;
         } else if script_finished {
-            let core_path_for_kill = core_path.clone();
-            let kill_res = tokio::task::spawn_blocking(move || {
-                kill_managed_root_mihomo_as_root_verified(Some(&core_path_for_kill))
-            })
-            .await;
-            if kill_res.ok().and_then(Result::ok).is_some() {
+            // Never terminate a predecessor or a later arrival on this path.
+            if current.is_none() {
                 set_tun_mode(false);
             }
             return Err(RootStartError::ScriptRanStartTimeout(
@@ -904,35 +1074,25 @@ async fn restart_core_as_root_with_config(
             // of a previously running PID is therefore treated as "the script
             // ran" too, so the caller does not restore the previous run state
             // on top of a core that is already gone.
-            let mut script_actually_ran = false;
+            let mut transition = None;
             for _ in 0..6 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                let late_root_pids = get_managed_root_pids_async(core_path.clone()).await;
-                if late_root_pids
-                    .iter()
-                    .any(|pid| !initial_root_pids.contains(pid))
-                {
-                    script_actually_ran = true;
-                    break;
-                }
-                if initial_root_pids
-                    .iter()
-                    .any(|pid| !late_root_pids.contains(pid))
-                {
-                    // The old root core is gone, so the script's kill ran. The
-                    // fresh core may have crashed right after; either way the
-                    // previous run config must not be restored.
-                    script_actually_ran = true;
+                let observed = managed_root(&core_path)
+                    .await
+                    .map_err(RootStartError::ScriptRanStartTimeout)?;
+                if observed != previous {
+                    // A new PID or a departed predecessor proves a transition.
+                    transition = Some(observed);
                     break;
                 }
             }
-            if script_actually_ran {
+            if let Some(observed) = transition {
                 // The script ran: treat it as the start-timeout path so the
                 // caller does not restore the previous run config while a root
                 // core with the new config is running.
                 let core_path_for_kill = core_path.clone();
                 let kill_res = tokio::task::spawn_blocking(move || {
-                    kill_managed_root_mihomo_as_root_verified(Some(&core_path_for_kill))
+                    stop_failed_launch(&core_path_for_kill, observed)
                 })
                 .await;
                 if kill_res.ok().and_then(Result::ok).is_some() {
@@ -955,45 +1115,48 @@ async fn restart_core_as_root_with_config(
         }
     }
 
-    // Wait for port to be bound (or verify root daemon liveness if controller is disabled)
-    let mut bound = false;
-    if api_port == 0 {
+    // Bind the final readiness check to the same new process on both sides
+    // of authentication. Never trust a replacement that arrived mid-probe.
+    let mut bound = None;
+    for _ in 0..10 {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        bound = get_managed_root_pids_async(core_path.clone())
+        let before = managed_root(&core_path)
             .await
-            .iter()
-            .any(|pid| !initial_root_pids.contains(pid));
-    } else {
-        // Authenticated for the same reason as the start poll above: a bare
-        // connect is satisfied by any listener on `api_port`.
-        for _ in 0..10 {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            if super::core_process::authenticated_health_check_once(
+            .map_err(RootStartError::ScriptRanPortBindTimeout)?;
+        if !receipt::confirms(started, before) {
+            break;
+        }
+        if api_port == 0
+            || crate::kernel::control::ready::root_health(
+                before,
                 api_port,
                 &secret,
                 std::time::Duration::from_millis(500),
             )
             .await
+        {
+            if before
+                == managed_root(&core_path)
+                    .await
+                    .map_err(RootStartError::ScriptRanPortBindTimeout)?
             {
-                bound = true;
-                break;
+                bound = before;
             }
+            break;
         }
     }
-
-    if !bound {
+    let Some(owner) = bound else {
         let core_path_for_kill = core_path.clone();
-        let kill_res = tokio::task::spawn_blocking(move || {
-            kill_managed_root_mihomo_as_root_verified(Some(&core_path_for_kill))
-        })
-        .await;
+        let kill_res =
+            tokio::task::spawn_blocking(move || stop_failed_launch(&core_path_for_kill, started))
+                .await;
         if kill_res.ok().and_then(Result::ok).is_some() {
             set_tun_mode(false);
         }
         return Err(RootStartError::ScriptRanPortBindTimeout(
             "Root mihomo started but its controller did not answer in time".to_owned(),
         ));
-    }
+    };
 
     // Mark TUN mode as active
     set_tun_mode(true);
@@ -1001,7 +1164,7 @@ async fn restart_core_as_root_with_config(
     // still identify it if the binary is replaced or removed.
     record_root_core_exe(&core_path);
 
-    Ok((secret, updated))
+    Ok((secret, updated, owner))
 }
 
 /// On non-macOS platforms, this is a no-op
@@ -1088,6 +1251,195 @@ mod tests {
     }
 
     #[test]
+    fn tun_reset_requires_a_confirmed_empty_slot() {
+        let mut core = super::super::CoreData::new();
+        assert!(stopped_for_tun_reset(&core));
+        core.set_last_port(Some(9090));
+        assert!(!stopped_for_tun_reset(&core));
+        core.set_last_port(None);
+        core.set_started_at(Some(std::time::Instant::now()));
+        assert!(!stopped_for_tun_reset(&core));
+        core.set_started_at(None);
+        core.mark_runtime_reload_unconfirmed();
+        assert!(!stopped_for_tun_reset(&core));
+    }
+
+    #[test]
+    fn tun_evidence_requires_the_exact_boolean_in_a_complete_response() {
+        let enabled = br#"{"tun":{"enable":true}}"#;
+        assert_eq!(reported_tun_value(enabled), Some(true));
+        assert_eq!(
+            reported_tun_value(br#"{"tun":{"enable":false}}"#),
+            Some(false)
+        );
+        for invalid in [
+            "{}",
+            r#"{"tun":{"enable":"true"}}"#,
+            r#"{"tun":{"enable":true}"#,
+        ] {
+            assert_eq!(reported_tun_value(invalid.as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn observed_device_precedes_ordinary_launch_suppression_only_while_running() {
+        use crate::tray::TrayTun;
+        use zephyr_kernel::control::{Fact, RuntimeFacts};
+        let mut core = super::super::CoreData::new();
+        for (fact, shown) in [(Fact::Expected(true), false), (Fact::Observed(true), true)] {
+            core.set_runtime_facts(RuntimeFacts {
+                tun_enabled: fact,
+                ..RuntimeFacts::UNKNOWN
+            });
+            let status = |running| TrayTun::snapshot(&core, running).resolve(|| None, || false);
+            assert_eq!(status(true), Some(shown));
+            assert_eq!(status(false), Some(false));
+        }
+    }
+
+    #[test]
+    fn protected_patch_retries_readback_and_never_publishes_an_unbound_device() {
+        let mut core = super::super::CoreData::new();
+        core.set_confirmed_runtime_config(Some("tun: {enable: false}".to_owned()));
+        let run = core.run_ref().unwrap();
+        let state = super::super::CoreState(std::sync::Mutex::new(core));
+        let mut reads = [None, Some(true)].into_iter();
+        let result = confirm_tun_patch(
+            &state,
+            run,
+            || reads.next().unwrap(),
+            Some(|enabled: bool, _| {
+                assert!(enabled);
+                assert_eq!(
+                    state
+                        .0
+                        .lock()
+                        .unwrap()
+                        .runtime_facts()
+                        .tun_enabled
+                        .confirmed(),
+                    None
+                );
+                Ok(())
+            }),
+        );
+        assert_eq!(result, Ok(Some(true)));
+        let result = confirm_tun_patch(&state, run, || Some(true), Some(|_, _| Err("attach")));
+        assert_eq!(result.unwrap_err(), TUN_UNKNOWN);
+        assert!(state.0.lock().unwrap().runtime_reload_unconfirmed());
+    }
+
+    #[test]
+    fn acknowledged_tun_hides_prior_facts_until_native_readback() {
+        use crate::tray::TrayTun;
+        use zephyr_kernel::control::{Fact, RuntimeFacts};
+        let mut core = super::super::CoreData::new();
+        core.set_confirmed_runtime_config(Some("tun: {enable: false}".to_owned()));
+        core.set_runtime_facts(RuntimeFacts {
+            tun_enabled: Fact::Kernel(false),
+            ..RuntimeFacts::UNKNOWN
+        });
+        let run = core.run_ref().unwrap();
+        let state = super::super::CoreState(std::sync::Mutex::new(core));
+        let facts = || state.0.lock().unwrap().runtime_facts().tun_enabled;
+        let tray = || TrayTun::snapshot(&state.0.lock().unwrap(), true);
+        assert_eq!(tray(), TrayTun::Running);
+        for value in [Some(true), None, Some(false)] {
+            let observed = acknowledged_tun(&state, run, || {
+                assert_eq!(facts(), Fact::Unknown);
+                assert_eq!(tray(), TrayTun::Patched(None));
+                value
+            });
+            assert_eq!(observed, Ok(value));
+            assert_eq!(tray(), TrayTun::Patched(value));
+            assert_eq!(facts(), value.map_or(Fact::Unknown, Fact::Kernel));
+            assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+        }
+        let retired = confirm_tun_patch(
+            &state,
+            run,
+            || {
+                state
+                    .0
+                    .lock()
+                    .unwrap()
+                    .set_confirmed_runtime_config(Some("rules: []".to_owned()));
+                Some(true)
+            },
+            Some(|_, _| panic!("retired owner")),
+        );
+        assert_eq!(retired.unwrap_err(), TUN_RETIRED);
+        assert_eq!(tray(), TrayTun::Running);
+        assert!(state
+            .0
+            .lock()
+            .unwrap()
+            .applied()
+            .unwrap()
+            .tun_patch
+            .is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires bench/kernel/tun_patch.sh and the pinned mihomo build"]
+    async fn official_tun_patch_without_webview() -> std::io::Result<()> {
+        use crate::kernel::{
+            control::{ClashApi, Writer},
+            supervisor::bundled::{tests::switch_fixture, Capture},
+        };
+        use std::{fs, sync::Mutex};
+        let parent = std::env::var_os("ZEPHYR_PARENT_NET").expect("use tun_patch.sh");
+        assert_ne!(fs::read_link("/proc/self/ns/net")?.as_os_str(), parent);
+        let home = tempfile::tempdir()?;
+        let core = switch_fixture(home.path(), 1, false, 1).await?;
+        let state = super::super::CoreState(Mutex::new(core));
+        tokio::task::spawn_blocking(move || {
+            let core = state.0.lock().unwrap();
+            let run = core.run_ref().unwrap();
+            let peer = core.process().unwrap().primary_peer(run);
+            let port = core.last_port().unwrap();
+            let secret = core.last_secret().to_owned();
+            drop(core);
+            let current = || state.0.lock().unwrap().run_ref() == Some(run);
+            let writer = Writer::new(ClashApi::new(port, &secret), &peer, &current);
+            let interfaces = || {
+                fs::read_to_string("/proc/net/dev")
+                    .unwrap()
+                    .lines()
+                    .skip(2)
+                    .count()
+            };
+            assert_eq!(interfaces(), 1);
+            assert_eq!(read_runtime_tun(&writer), Some(false));
+            for enable in [true, false] {
+                let observed = send_tun_patch(&state, &writer, enable, || {});
+                assert_eq!(observed, Ok(Some(enable)));
+                let core = state.0.lock().unwrap();
+                assert_eq!(core.runtime_facts().tun_enabled.confirmed(), Some(enable));
+                assert_eq!(
+                    crate::tray::TrayTun::snapshot(&core, true),
+                    crate::tray::TrayTun::Patched(Some(enable))
+                );
+                assert_eq!(Capture::read(&core).is_some(), !enable);
+                drop(core);
+                // The controller can acknowledge shutdown before Linux
+                // unregisters the interface. Never send a second PATCH.
+                let expected = 1 + usize::from(enable);
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while interfaces() != expected && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(interfaces(), expected);
+                assert!(current());
+            }
+        })
+        .await
+        .unwrap();
+        Ok(())
+    }
+
+    #[test]
     fn recording_tun_replaces_tagged_enable_keys() {
         let source = "tun: {!custom enable: false, dns-hijack: ['any:53']}\n";
         let updated = record_tun_in_yaml(source, true).unwrap();
@@ -1145,21 +1497,6 @@ mod tests {
         assert!(require_current_tun_record(&core, Some(core.instance_revision()), false).is_ok());
     }
 
-    #[test]
-    fn saved_tun_pref_reads_only_a_set_preference() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("settings.json");
-        assert_eq!(saved_tun_pref(&file), None);
-        std::fs::write(&file, r#"{"tun_enabled": true, "mode": "rule"}"#).unwrap();
-        assert_eq!(saved_tun_pref(&file), Some(true));
-        std::fs::write(&file, r#"{"tun_enabled": false}"#).unwrap();
-        assert_eq!(saved_tun_pref(&file), Some(false));
-        std::fs::write(&file, r#"{"tun_enabled": null}"#).unwrap();
-        assert_eq!(saved_tun_pref(&file), None);
-        std::fs::write(&file, "not json").unwrap();
-        assert_eq!(saved_tun_pref(&file), None);
-    }
-
     /// Assert that every `"` inside an `AppleScript` `do shell script "..."`
     /// literal is escaped as `\"` (a bare `"` would end the literal early and
     /// make `osascript` fail with a syntax error).
@@ -1182,99 +1519,164 @@ mod tests {
         }
     }
 
-    /// Shared expectations for both kill loops: the working directory may only
-    /// authorise a SIGKILL together with the legacy launch identity (argv[0]
-    /// named `mihomo`/`zephyr-mihomo` plus the managed `run_config.yaml`
-    /// argument), and every shell-visible quote must be escaped for `AppleScript`.
-    fn assert_rechecks_legacy_identity(snippet: &str) {
-        assert!(snippet.contains("if [ \\\"$cwd\\\" = '/Applications/Zephyr.app/Contents/MacOS/core' ] && [ \\\"$cfg\\\" = 1 ] && [ \\\"$named\\\" = 1 ]; then ok=1; fi;"));
-        assert!(snippet.contains("exe=${args%% *}; base=${exe##*/};"));
-        assert!(snippet.contains(
-            "case \\\"$args\\\" in *run_config.yaml|*'run_config.yaml '*) cfg=1;; esac;"
+    #[test]
+    fn privileged_signals_require_cwd_image_and_native_birth_time() {
+        let exe = std::path::Path::new("/managed's dir/zephyr-mihomo");
+        let helper =
+            std::path::Path::new("/Applications/User's \"Zephyr\".app/Contents/MacOS/Zephyr");
+        let command = stop_command(
+            OwnedPid {
+                pid: 42,
+                started_at: 123456789,
+            },
+            exe,
+            501,
+            helper,
+        )
+        .unwrap();
+        let script = stop_script(&command);
+        assert_applescript_quotes_escaped(&script);
+        let before = command.split_once("kill -TERM 42").unwrap().0;
+        assert!(before.contains("/usr/sbin/lsof -a -p 42 -d cwd"));
+        assert!(before.contains("/bin/ps -ww -p 42 -o comm="));
+        assert!(before.contains("--kernel-process-time 42"));
+        assert!(before.ends_with("= '123456789' ] && "));
+        assert!(before.contains("/usr/bin/sudo -n -u '#501' -- "));
+        assert!(stop_command(
+            OwnedPid {
+                pid: 1,
+                started_at: 123
+            },
+            exe,
+            501,
+            helper
+        )
+        .is_err());
+        assert!(stop_command(
+            OwnedPid {
+                pid: 42,
+                started_at: 0
+            },
+            exe,
+            501,
+            helper
+        )
+        .is_err());
+        assert!(record_and_exec(0, helper).is_err());
+        let wrapper = record_and_exec(501, helper).unwrap();
+        assert_applescript_quotes_escaped(&format!(
+            "do shell script \"{wrapper}\" with administrator privileges"
         ));
-        assert!(snippet.contains(
-            "if [ \\\"$base\\\" = 'mihomo' ] || [ \\\"$base\\\" = 'zephyr-mihomo' ]; then named=1; fi;"
-        ));
-        // `-ww` keeps a long absolute argv[0] (and therefore the managed config
-        // argument) from being truncated away.
-        assert!(snippet.contains("args=$(ps -ww -p $p -o args= 2>/dev/null)"));
-        for var in ["$cwd", "$cfg", "$named", "$base", "$args", "$ok"] {
-            assert!(
-                snippet.contains(&format!("\\\"{var}\\\"")),
-                "unescaped {var} inside the AppleScript literal: {snippet}"
+        assert!(wrapper.contains("/private/var/run/zephyr-501.kernel"));
+        assert!(wrapper.contains("/bin/mv -f"));
+        assert!(wrapper.contains("exec "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn privileged_stop_waits_for_exit_without_modifying_other_routes() {
+        let exe = std::path::Path::new("/managed/core");
+        let target = OwnedPid {
+            pid: 42,
+            started_at: 123,
+        };
+        let body = stop_command(target, exe, 501, std::path::Path::new("/helper")).unwrap();
+        let script = stop_script(&body);
+        let shell = script
+            .strip_prefix("do shell script \"")
+            .unwrap()
+            .strip_suffix("\" with administrator privileges")
+            .unwrap()
+            .replace("\\\"", "\"")
+            .replace("/bin/ps -ww -p 42 -o comm=", "printf /managed/core")
+            .replace("/usr/sbin/lsof -a -p 42 -d cwd -Fn", "printf n/managed")
+            .replace(
+                "/usr/bin/sudo -n -u '#501' -- '/helper' --kernel-process-time 42",
+                "printf %s \"$birth\"",
+            )
+            .replace("/bin/ps -p 42 -o stat=", "printf %s \"$state\"")
+            .replace("/bin/sleep 0.1", ":")
+            .replace("kill -", "mock_signal -");
+        assert!(!shell.contains("route"));
+        assert!(!shell.contains("kill "));
+        assert!(!shell.contains("sudo"));
+        // Normal shutdown and failed-start cleanup share the same script.
+        // Neither a route that predates startup nor a new VPN taking over a
+        // prefix can be inferred to belong to the process being stopped.
+        let run = |birth: &str, state: &str| {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    r#"mock_signal() {{
+                        case "$1:$2" in
+                            -0:42) [ "$state" != gone ] ;;
+                            -TERM:42) echo TERM; if [ "$state" = clean ]; then state=gone; fi ;;
+                            *) echo unexpected; exit 1 ;;
+                        esac
+                    }}
+                    {shell}"#
+                ))
+                .env("birth", birth)
+                .env("state", state)
+                .output()
+                .unwrap()
+        };
+        for (birth, state, success, signalled) in [
+            ("123", "clean", true, true),
+            ("123", "gone", true, false),
+            ("123", "Z", true, true),
+            ("123", "S", false, true),
+            ("456", "clean", false, false),
+        ] {
+            let output = run(birth, state);
+            assert_eq!(output.status.success(), success, "{state}: {output:?}");
+            assert_eq!(
+                output.stdout,
+                if signalled { "TERM\n" } else { "" }.as_bytes()
             );
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn test_pid_kill_commands_escape_applescript_quotes() {
-        // Both snippets are embedded into `do shell script "..."`, so the shell
-        // command-substitution quotes must be escaped for `AppleScript`.
-        let (confirmed, legacy) = build_pid_kill_commands(
-            &[1234, 5678],
-            &[9012],
-            "/Applications/Zephyr.app/Contents/MacOS/zephyr-mihomo",
-            "/Applications/Zephyr.app/Contents/MacOS/core",
+    fn privileged_wrapper_preserves_pid_and_arguments_or_fails_before_exec() {
+        // Exercise the actual shell quoting with a stand-in for the timestamp
+        // probe. No elevated command, administrator prompt or kernel is run.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("launch record");
+        let receipt_file = shell_escape_single(path.to_str().unwrap());
+        let wrapper = record_and_exec(501, std::path::Path::new("/dir's name/Zephyr"))
+            .unwrap()
+            .replace(&receipt::receipt_path(501), &receipt_file)
+            .replace(
+                r#"/usr/bin/sudo -n -u \"$2\" -- \"$3\" --kernel-process-time $$"#,
+                r#"printf %s \"$TEST_BIRTH\""#,
+            )
+            .replace("\\\\", "\\")
+            .replace("\\\"", "\"");
+        assert!(!wrapper.contains("/usr/bin/sudo"));
+        let run = |token: &str| {
+            std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!(r#"{wrapper} /bin/sh -c 'echo $$ "$1"' test 'literal $1'"#),
+                ])
+                .env("TEST_BIRTH", token)
+                .output()
+                .unwrap()
+        };
+        for bad in ["", "0", "123 456", "1;false"] {
+            assert!(!run(bad).status.success());
+            assert!(!path.exists());
+        }
+        let output = run("123456789");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let record = receipt::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(record.started_at, 123456789);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{} literal $1\n", record.pid)
         );
-
-        assert!(confirmed.contains("for p in 1234 5678"));
-        assert!(legacy.contains("for p in 9012"));
-        assert!(legacy.contains("$(lsof -a -p $p -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')"));
-        assert!(legacy.contains("sed -n 's/^n//p'"));
-
-        // The confirmed loop must accept every PID discovery confirmed: the
-        // executable path (`comm`) directly, or the app's core directory as the
-        // working directory (a relative `./mihomo` launch). A working directory
-        // alone is never enough — see `assert_rechecks_legacy_identity`, which
-        // pins the guard on both loops. Without the `comm` branch a relative
-        // launch would be skipped and the verified wait would time out; with a
-        // bare `cwd` branch a recycled PID in the core directory would be killed.
-        assert!(confirmed.contains("comm=$(ps -ww -p $p -o comm= 2>/dev/null)"));
-        assert!(confirmed.contains("if [ \\\"$comm\\\" = '/Applications/Zephyr.app/Contents/MacOS/zephyr-mihomo' ] || [ \\\"$exe\\\" = '/Applications/Zephyr.app/Contents/MacOS/zephyr-mihomo' ]; then ok=1; fi;"));
-        // Only the confirmed loop may kill on `argv[0]` alone, too.
-        assert!(!legacy.contains("\\\"$exe\\\" ="));
-        // Only the confirmed loop may kill on the executable path.
-        assert!(!legacy.contains("\\\"$comm\\\" ="));
-        assert_rechecks_legacy_identity(&confirmed);
-        assert_rechecks_legacy_identity(&legacy);
-
-        // A successful kill marks the run so the caller can skip the TUN route
-        // teardown when nothing was actually terminated (a foreign candidate
-        // that the working-directory check skipped).
-        assert!(confirmed.contains("kill -9 $p 2>/dev/null && killed=1"));
-        assert!(legacy.contains("kill -9 $p 2>/dev/null && killed=1"));
-
-        // Empty lists produce empty commands (so the script stays valid).
-        let (none_conf, none_leg) = build_pid_kill_commands(&[], &[], "/opt/core", "/opt/core");
-        assert!(none_conf.is_empty());
-        assert!(none_leg.is_empty());
-    }
-
-    #[test]
-    fn test_managed_root_kill_script_escapes_applescript_quotes() {
-        let exe = std::path::Path::new("/Applications/Zephyr.app/Contents/MacOS/zephyr-mihomo");
-
-        // Both loops present: the full script must contain no unescaped `"`
-        // inside the AppleScript literal.
-        let script = build_managed_root_kill_script(exe, &[1234], &[5678])
-            .expect("script expected for non-empty PID lists");
-        assert_applescript_quotes_escaped(&script);
-        // The routes are only removed when a loop actually killed something.
-        assert!(script.starts_with("do shell script \"killed=0; "));
-        assert!(script.contains("if [ \\\"$killed\\\" = 1 ]; then route delete 0.0.0.0/1"));
-        assert!(script.contains("route delete 128.0.0.0/1"));
-
-        // Confirmed-only and legacy-only variants must also stay escaped.
-        let confirmed_only = build_managed_root_kill_script(exe, &[1234], &[])
-            .expect("script expected for confirmed PIDs");
-        assert_applescript_quotes_escaped(&confirmed_only);
-
-        let legacy_only = build_managed_root_kill_script(exe, &[], &[5678])
-            .expect("script expected for legacy candidates");
-        assert_applescript_quotes_escaped(&legacy_only);
-
-        // Nothing to kill: no script at all.
-        assert!(build_managed_root_kill_script(exe, &[], &[]).is_none());
     }
 
     #[test]
@@ -1441,257 +1843,22 @@ mod tests {
     }
 }
 
-/// PIDs of processes running this app's managed core.
-///
-/// A process counts as managed when either:
-/// - its executable is exactly the app's configured managed core, or
-/// - it is a legacy launch (`mihomo` or `zephyr-mihomo` with `-d .` and a
-///   `run_config.yaml` argument) whose working directory is the app's core
-///   directory (verified with `lsof`).
-///
-/// When `root_only` is set, only root-owned processes match. Unrelated mihomo
-/// services — regardless of name or arguments — never match.
-#[cfg(target_os = "macos")]
-fn managed_mihomo_pids_scoped(managed_exe_path: &std::path::Path, root_only: bool) -> Vec<i32> {
-    let core_dir = managed_exe_path
-        .parent()
-        .unwrap_or(managed_exe_path)
-        .to_path_buf();
-    let user_matches = |user: &str| !root_only || user == "root";
-    let mut pids: Vec<i32> = Vec::new();
-
-    // 1. Exact executable path match. `-ww`: BSD `ps` caps output at 79
-    // columns when stdout is not a terminal, and a truncated `comm` path never
-    // equals the managed path.
-    if let Ok(output) = std::process::Command::new("ps")
-        .args(["-ww", "-axo", "pid,user,comm"])
-        .output()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        pids.extend(text.lines().filter_map(|line| {
-            let trimmed = line.trim_start();
-            let (pid_str, rest) = trimmed.split_once(char::is_whitespace)?;
-            let (user, comm) = rest.trim_start().split_once(char::is_whitespace)?;
-            let comm = comm.trim();
-            if !user_matches(user) || std::path::Path::new(comm) != managed_exe_path {
-                return None;
-            }
-            pid_str.trim().parse::<i32>().ok()
-        }));
-    }
-
-    // 2. Exact executable path match via the command line (covers relative
-    // launches such as `./zephyr-mihomo`, whose `comm` may not equal the
-    // absolute path), followed by the legacy core-directory launch pattern.
-    // `-ww` keeps `ps` from truncating a long command line: without it the
-    // `run_config.yaml` argument can be cut off and the legacy pattern below
-    // stops matching, so a running managed core would not be found at all.
-    if let Ok(output) = std::process::Command::new("ps")
-        .args(["-ww", "-axo", "pid,user,args"])
-        .output()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        pids.extend(text.lines().filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let pid_str = fields.next()?;
-            let user = fields.next()?;
-            if !user_matches(user) {
-                return None;
-            }
-            let exe = fields.next()?;
-            let pid = pid_str.trim().parse::<i32>().ok()?;
-            if std::path::Path::new(exe) == managed_exe_path {
-                return Some(pid);
-            }
-            // Legacy launch: `mihomo` or `zephyr-mihomo` with `-d .` and a
-            // `run_config.yaml` argument, started from the app's core directory
-            // (working directory verified with `lsof`).
-            let basename = std::path::Path::new(exe)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(exe);
-            if basename != "mihomo" && basename != "zephyr-mihomo" {
-                return None;
-            }
-            let args: Vec<&str> = fields.collect();
-            let uses_core_dir = args
-                .iter()
-                .position(|a| *a == "-d")
-                .is_some_and(|i| args.get(i + 1) == Some(&"."));
-            let uses_managed_config = args.iter().any(|a| a.ends_with("run_config.yaml"));
-            if uses_core_dir && uses_managed_config && process_cwd_is(pid, &core_dir) {
-                Some(pid)
-            } else {
-                None
-            }
-        }));
-    }
-
-    pids.sort_unstable();
-    pids.dedup();
-    pids
-}
-
-/// PIDs of root-owned processes running this app's managed core, confirmed
-/// without privileges:
-/// - the configured managed executable (matched by full path or `ps args`), or
-/// - a legacy launch (`mihomo` or `zephyr-mihomo` with `-d .` and a
-///   `run_config.yaml` argument) whose working directory is the app's core
-///   directory (verified with `lsof` when permissions allow).
-#[cfg(target_os = "macos")]
-fn managed_root_mihomo_pids(managed_exe_path: Option<&std::path::Path>) -> Vec<i32> {
-    match managed_exe_path {
-        Some(path) => managed_mihomo_pids_scoped(path, true),
-        None => Vec::new(),
-    }
-}
-
-/// PIDs of root-owned processes that LOOK like this app's managed core but
-/// could not be confirmed without privileges: a legacy launch (`mihomo` or
-/// `zephyr-mihomo` with `-d .` and a `run_config.yaml` argument) whose working
-/// directory could not be verified because an unprivileged `lsof` cannot read
-/// a root process's cwd on macOS.
-///
-/// These are candidates only: the privileged kill script re-verifies each
-/// one's working directory (as root) before terminating it.
-///
-/// `-ww` keeps `ps` from truncating the command line, so a long `argv` still
-/// exposes its trailing `run_config.yaml` argument; without it the pattern
-/// below silently stops matching managed cores launched with long arguments.
-///
-/// Takes no executable path, and that is deliberate rather than an oversight:
-/// the filter is already path-independent — `ps comm` reports a bare `mihomo`
-/// for an old launch, so there is nothing to match a path against — and a
-/// caller with no path at hand is exactly the case where this scan is the only
-/// evidence that a root core exists. An earlier version took the path and
-/// ignored it, which read as though a `None` path meant "no candidates".
-#[cfg(target_os = "macos")]
-fn legacy_candidate_pids() -> Vec<i32> {
-    let mut pids: Vec<i32> = Vec::new();
-    if let Ok(output) = std::process::Command::new("ps")
-        .args(["-ww", "-axo", "pid,user,args"])
-        .output()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        pids.extend(text.lines().filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let pid_str = fields.next()?;
-            let user = fields.next()?;
-            if user != "root" {
-                return None;
-            }
-            let exe = fields.next()?;
-            let basename = std::path::Path::new(exe)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(exe);
-            if basename != "mihomo" && basename != "zephyr-mihomo" {
-                return None;
-            }
-            let args: Vec<&str> = fields.collect();
-            let uses_core_dir = args
-                .iter()
-                .position(|a| *a == "-d")
-                .is_some_and(|i| args.get(i + 1) == Some(&"."));
-            let uses_managed_config = args.iter().any(|a| a.ends_with("run_config.yaml"));
-            if uses_core_dir && uses_managed_config {
-                pid_str.trim().parse::<i32>().ok()
-            } else {
-                None
-            }
-        }));
-    }
-    pids.sort_unstable();
-    pids.dedup();
-    // Drop candidates a previous privileged run in this process already
-    // re-verified as foreign, so they stop re-triggering the administrator
-    // dialog on every start. See PRIVILEGED_LEGACY_CHECKED.
-    if let Ok(already_checked) = PRIVILEGED_LEGACY_CHECKED.lock() {
-        pids.retain(|pid| !already_checked.contains(pid));
-    }
-    pids
-}
-
-/// Legacy candidate PIDs that a privileged run has already re-verified in this
-/// process.
-///
-/// The privileged script re-checks each candidate's working directory as root
-/// and deliberately skips one that turns out to belong to a foreign core, but
-/// the app only observes the script's exit status — never which PIDs it skipped.
-/// Without this record the same foreign PID re-triggers the administrator dialog
-/// on *every* core start (profile switch, resume restart, forced restart) and the
-/// user can never get past it.
-///
-/// Entries are added only when the script actually ran, so a cancelled prompt can
-/// ask again, and they are safe to keep for the lifetime of the process: a PID
-/// re-verified as foreign cannot become the app's own core later unless the OS
-/// recycles it. The filter only decides *when* the optional cleanup is offered;
-/// the script still re-verifies every PID it is actually given.
-#[cfg(target_os = "macos")]
-static PRIVILEGED_LEGACY_CHECKED: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<i32>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-
-/// Record that a privileged run has re-verified these legacy candidates as root.
-///
-/// Must only be called once the script has actually run: a cancelled
-/// authorization has verified nothing, and the user should be asked again.
-#[cfg(target_os = "macos")]
-fn remember_privileged_legacy_checked(candidates: &[i32]) {
-    if let Ok(mut already_checked) = PRIVILEGED_LEGACY_CHECKED.lock() {
-        already_checked.extend(candidates.iter().copied());
-    }
-}
-
-/// Check if there is a root-owned mihomo process running our managed core executable
-/// (confirmed, or a legacy candidate awaiting privileged verification).
+/// Inability to inspect the receipt must block a destructive operation. Only
+/// affirmative evidence may be used for readiness or adoption.
 #[cfg(target_os = "macos")]
 pub(crate) fn has_managed_root_mihomo(managed_exe_path: Option<&std::path::Path>) -> bool {
-    let Some(path) = managed_exe_path else {
-        return false;
-    };
-    !managed_root_mihomo_pids(Some(path)).is_empty() || !legacy_candidate_pids().is_empty()
+    managed_exe_path.is_some_and(|exe| !matches!(macos_root::recorded(exe), Ok(None)))
 }
 
-/// Whether a root-owned process running *this app's* managed core executable is
-/// confirmed alive without privileges.
-///
-/// Unlike [`has_managed_root_mihomo`], legacy candidates are excluded: an
-/// unprivileged scan cannot read a root process's working directory, so a
-/// candidate may belong to a different install (e.g. another macOS user
-/// running its own root core with `-d .` and `run_config.yaml`). The privileged
-/// kill script skips such a foreign process, so letting a candidate block a
-/// decision would make an unrelated service block startup, TUN disable and
-/// stop — exactly what the managed-scope cleanup exists to prevent. Use
-/// [`has_managed_root_mihomo`] only where an unverified candidate is worth a
-/// (harmless) privileged cleanup attempt.
 #[cfg(target_os = "macos")]
 pub(crate) fn has_confirmed_root_mihomo(managed_exe_path: Option<&std::path::Path>) -> bool {
-    let Some(path) = managed_exe_path else {
-        return false;
-    };
-    !managed_root_mihomo_pids(Some(path)).is_empty()
+    managed_exe_path.is_some_and(|exe| matches!(macos_root::recorded(exe), Ok(Some(_))))
 }
 
 #[cfg(not(target_os = "macos"))]
 #[allow(dead_code)]
 pub(crate) const fn has_confirmed_root_mihomo(_managed_exe_path: Option<&std::path::Path>) -> bool {
     false
-}
-
-/// Whether the process with `pid` has `expected_dir` as its working directory.
-#[cfg(target_os = "macos")]
-fn process_cwd_is(pid: i32, expected_dir: &std::path::Path) -> bool {
-    let Ok(output) = std::process::Command::new("lsof")
-        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
-        .output()
-    else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.lines()
-        .filter_map(|line| line.strip_prefix('n'))
-        .any(|path| std::path::Path::new(path) == expected_dir)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1704,7 +1871,7 @@ pub(crate) const fn has_managed_root_mihomo(_managed_exe_path: Option<&std::path
 /// administrator authorization.
 #[cfg(target_os = "macos")]
 fn run_privileged_shell_script(script: &str) -> Result<(), String> {
-    let mut child = std::process::Command::new("osascript")
+    let mut child = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", script])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1754,164 +1921,120 @@ fn shell_escape_single(value: &str) -> String {
         .replace('"', "\\\"")
 }
 
-/// Build the shell snippets that re-verify each managed PID inside the
-/// privileged script before sending SIGKILL.
-///
-/// The PID list is collected before the authorization dialog, so each entry is
-/// re-checked immediately before the kill. Two properties have to hold at once:
-///
-/// * **No false negatives.** The accepted criteria must cover every way
-///   [`managed_mihomo_pids_scoped`] confirmed the PID — the executable path in
-///   `comm` or `argv[0]`, or (for a relative `./mihomo` launch) the app's core directory as
-///   the working directory — otherwise [`kill_managed_root_mihomo_as_root_verified`]
-///   keeps waiting for a process the script deliberately skipped and every
-///   caller (TUN start/stop, core update) fails with a timeout.
-/// * **No false positives.** A working directory alone must never authorize a
-///   kill: between collection and the kill the PID can be recycled, or the
-///   process can have exec'd something else while keeping that directory.
-///   So the working-directory path additionally re-verifies the legacy launch
-///   identity — `argv[0]`'s basename is `mihomo`/`zephyr-mihomo` and the managed
-///   `run_config.yaml` is still an argument — which is exactly what discovery
-///   required (`-d .` is left out: it adds nothing once the config file and the
-///   core directory are both confirmed, and rejecting it could skip our own
-///   core). Checking only `comm` would skip PIDs discovery matched another way.
-///
-/// `-ww` keeps `ps` from truncating a long absolute `argv[0]`, which would
-/// otherwise hide the managed config file.
-///
-/// A successful kill sets the shell variable `killed`, which the caller uses to
-/// decide whether the TUN routes may be torn down: a skipped (foreign) candidate
-/// must leave them alone.
-///
-/// The snippets are embedded into `do shell script "..."`, an `AppleScript`
-/// string literal delimited by double quotes, so every literal `"` inside them
-/// MUST be escaped as `\"` for `AppleScript` (written `\\\"` in Rust source);
-/// otherwise the `AppleScript` literal ends early and `osascript` fails. The
-/// returned strings are raw shell text (no `AppleScript` wrapper).
-///
-/// Pure string manipulation, so it is compiled (and unit-tested) on every
-/// platform; the privileged scripts themselves are macOS-only.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn build_pid_kill_commands(
-    confirmed: &[i32],
-    legacy: &[i32],
-    core_escaped: &str,
-    core_dir_escaped: &str,
-) -> (String, String) {
-    // Identity probe shared by both loops: re-read `comm`, the full `argv` and
-    // the working directory, then reduce them to the two legacy signals. The
-    // basename of `argv[0]` is taken with shell parameter expansion (`=`
-    // context), so it neither splits nor globs a hostile argument list.
-    let probe = concat!(
-        "comm=$(ps -ww -p $p -o comm= 2>/dev/null); ",
-        "args=$(ps -ww -p $p -o args= 2>/dev/null); ",
-        "cwd=$(lsof -a -p $p -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'); ",
-        "exe=${args%% *}; base=${exe##*/}; ",
-        "cfg=0; case \\\"$args\\\" in *run_config.yaml|*'run_config.yaml '*) cfg=1;; esac; ",
-        "named=0; ",
-        "if [ \\\"$base\\\" = 'mihomo' ] || [ \\\"$base\\\" = 'zephyr-mihomo' ]; then named=1; fi; ",
-    );
-    let join_pids = |pids: &[i32]| {
-        pids.iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" ")
+/// Compose the two-layer shell/AppleScript command only from a host-built
+/// specification. Never splice arbitrary caller flags into a root command.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn privileged_script(
+    kill_prefix: &str,
+    paths: &zephyr_kernel::KernelPaths,
+    uid: u32,
+    helper: &std::path::Path,
+) -> Result<String, String> {
+    let wrapper = record_and_exec(uid, helper)?;
+    let spec = zephyr_kernel::Kernel::default()
+        .launch(paths, zephyr_kernel::LaunchMode::Privileged, &[])
+        .map_err(|error| error.to_string())?;
+    let text = |path: &std::ffi::OsStr| {
+        path.to_str()
+            .map(shell_escape_single)
+            .ok_or_else(|| "Invalid privileged launch path".to_owned())
     };
-    // The working directory only authorises a kill together with the legacy
-    // launch identity: a recycled PID that merely happens to sit in the core
-    // directory must not be terminated.
-    let cwd_ok = format!(
-        "if [ \\\"$cwd\\\" = '{core_dir_escaped}' ] && [ \\\"$cfg\\\" = 1 ] && [ \\\"$named\\\" = 1 ]; then ok=1; fi; "
+    let escaped_config_dir = text(
+        spec.cwd
+            .as_deref()
+            .ok_or("Missing kernel home")?
+            .as_os_str(),
+    )?;
+    let escaped_core_path = text(spec.program.as_os_str())?;
+    let log = receipt::log_path(uid);
+    let binary = supervisor_path(uid, helper)?;
+    let mut args = Vec::with_capacity(spec.args.len());
+    for arg in &spec.args {
+        // These literal switches were historically unquoted. All values
+        // always pass through both escaping layers, including paths.
+        let value = text(arg)?;
+        args.push(match value.as_str() {
+            "-d" | "-f" => value,
+            _ => format!("'{value}'"),
+        });
+    }
+    let arguments = args.join(" ");
+    let script = format!(
+        // nosemgrep: rust-osascript-privilege-escalation — paths are shell-escaped via replace("'", "'\\''")
+        // nosemgrep: rust-osascript-command-pattern — escaped values prevent injection
+        // The log is recreated inside a root-controlled directory. Only the
+        // unprivileged classifier can append. If it exits early, keep draining.
+        r#"do shell script "{kill_prefix}sleep 0.3; (umask 077; /bin/rm -f '{log}' && : > '{log}' && /usr/sbin/chown {uid} '{log}') 2>/dev/null; cd '{escaped_config_dir}' && {wrapper} '{escaped_core_path}' {arguments} </dev/null 2>&1 | ( /usr/bin/sudo -n -u '#{uid}' -- '{binary}' --kernel-filter-output; /bin/cat ) >/dev/null 2>&1 &" with administrator privileges"#,
     );
-    let kill_tail = "if [ \\\"$ok\\\" = 1 ]; then kill -9 $p 2>/dev/null && killed=1; fi; done;";
 
-    let confirmed_cmd = if confirmed.is_empty() {
-        String::new()
-    } else {
-        // Discovery confirms a PID by `comm` or by `argv[0]` equal to the
-        // managed path (a relative launch's `comm` can differ), so both count.
-        let comm_ok = format!(
-            "if [ \\\"$comm\\\" = '{core_escaped}' ] || [ \\\"$exe\\\" = '{core_escaped}' ]; then ok=1; fi; "
-        );
-        format!(
-            "for p in {}; do {} ok=0; {} {} {}",
-            join_pids(confirmed),
-            probe,
-            comm_ok,
-            cwd_ok,
-            kill_tail
-        )
-    };
-    let legacy_cmd = if legacy.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "for p in {}; do {} ok=0; {} {}",
-            join_pids(legacy),
-            probe,
-            cwd_ok,
-            kill_tail
-        )
-    };
-    (confirmed_cmd, legacy_cmd)
+    Ok(script)
 }
 
-/// Compose the privileged script that terminates this app's managed root core.
-///
-/// The script re-verifies each PID immediately before SIGKILL (confirmed PIDs
-/// must still show the managed executable; otherwise the legacy launch identity
-/// must still hold — core directory as working directory plus argv[0] named
-/// `mihomo`/`zephyr-mihomo` and the managed `run_config.yaml` argument — `lsof`
-/// works here because the script runs as root), then removes the TUN routes.
-/// Returns `None` when there is nothing to kill.
-///
-/// The snippets are embedded into `do shell script "..."`, an `AppleScript` string
-/// literal delimited by double quotes, so every literal `"` inside them MUST be
-/// escaped as `\"` for `AppleScript`; otherwise the literal ends early and
-/// `osascript` fails with a syntax error. Covered by
-/// `test_managed_root_kill_script_escapes_applescript_quotes`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn build_managed_root_kill_script(
-    exe: &std::path::Path,
-    confirmed: &[i32],
-    candidates: &[i32],
-) -> Option<String> {
-    if confirmed.is_empty() && candidates.is_empty() {
-        return None;
+/// The elevated shell drops to the GUI user's uid before invoking the read-only
+/// timestamp probe. Its output is always data, never evaluated as a command.
+#[cfg(any(test, target_os = "macos"))]
+fn supervisor_path(uid: u32, helper: &std::path::Path) -> Result<String, String> {
+    if uid == 0 || !helper.to_str().is_some_and(|path| path.starts_with('/')) {
+        return Err("Missing unprivileged kernel supervisor".to_owned());
     }
-    let core_escaped = shell_escape_single(&exe.to_string_lossy());
-    let core_dir_escaped = shell_escape_single(&exe.parent().unwrap_or(exe).to_string_lossy());
-    let (confirmed_cmd, legacy_cmd) =
-        build_pid_kill_commands(confirmed, candidates, &core_escaped, &core_dir_escaped);
-    let mut parts: Vec<String> = Vec::new();
-    if !confirmed_cmd.is_empty() {
-        parts.push(confirmed_cmd);
-    }
-    if !legacy_cmd.is_empty() {
-        parts.push(legacy_cmd);
-    }
-    // Tear down the split-default routes only when a loop above actually
-    // terminated an app-owned core. A legacy candidate whose working directory
-    // is not the app's core directory (a foreign root core) is skipped, and
-    // removing its routes would break that unrelated service's TUN.
-    Some(format!(
-        r#"do shell script "killed=0; {body} sleep 0.3; if [ \"$killed\" = 1 ]; then route delete 0.0.0.0/1 2>/dev/null; route delete 128.0.0.0/1 2>/dev/null; fi; true" with administrator privileges"#,
-        body = parts.join(" ")
+    Ok(shell_escape_single(
+        helper.to_str().ok_or("Invalid supervisor path")?,
     ))
 }
 
-/// Kill only root-owned processes running this app's managed core (matched by
-/// PID), leaving unrelated root mihomo services untouched. Also cleans up TUN
-/// interface and routes. Returns `Ok(())` when no managed root process exists.
-///
-/// The PID list is collected before the authorization dialog, so the script
-/// re-verifies each PID immediately before sending SIGKILL:
-/// - confirmed PIDs must still show the managed executable in `ps comm` or
-///   as `argv[0]`;
-/// - otherwise the legacy launch identity must still hold: the app's core
-///   directory as working directory (verified with `lsof`, which runs with
-///   privileges here and can therefore read root processes) together with an
-///   `argv[0]` named `mihomo`/`zephyr-mihomo` and a `run_config.yaml` argument.
+/// Capture the native start time in a dedicated shell before exec. The kernel
+/// inherits that shell's PID and birth time. The root-owned record is replaced
+/// atomically and does not authorize a signal by itself.
+#[cfg(any(test, target_os = "macos"))]
+fn record_and_exec(uid: u32, helper: &std::path::Path) -> Result<String, String> {
+    let record = receipt::receipt_path(uid);
+    let binary = supervisor_path(uid, helper)?;
+    // The script is constant. Pass values as positional parameters across
+    // both the AppleScript and shell quoting boundaries.
+    let script = shell_escape_single(concat!(
+        "set -eu; record=$1; ",
+        "birth=$(/usr/bin/sudo -n -u \"$2\" -- \"$3\" --kernel-process-time $$); shift 3; ",
+        "case $birth in ''|0|*[!0-9]*) exit 1;; esac; ",
+        "tmp=$(/usr/bin/mktemp \"$record.XXXXXXXX\"); ",
+        "trap '/bin/rm -f \"$tmp\"' EXIT; ",
+        "printf '%s %s\\n' $$ \"$birth\" > \"$tmp\"; ",
+        "/bin/chmod 0644 \"$tmp\"; /bin/mv -f \"$tmp\" \"$record\"; ",
+        "exec \"$@\"",
+    ));
+    Ok(format!(
+        "/bin/sh -c '{script}' zephyr-launch '{record}' '#{uid}' '{binary}'"
+    ))
+}
+
+/// Only a retained child handle or the verified root launch record can supply
+/// a target. Recheck the image, cwd and exact creation time after authorization.
+#[cfg(any(test, target_os = "macos"))]
+fn stop_command(
+    target: OwnedPid,
+    exe: &std::path::Path,
+    uid: u32,
+    helper: &std::path::Path,
+) -> Result<String, String> {
+    let pid = target.pid;
+    if pid <= 1 || i32::try_from(pid).is_err() || target.started_at == 0 {
+        return Err("Invalid kernel process identity".to_owned());
+    }
+    let started = target.started_at;
+    let binary = supervisor_path(uid, helper)?;
+    let home = exe
+        .parent()
+        .and_then(std::path::Path::to_str)
+        .ok_or("Invalid kernel home")?;
+    let directory = shell_escape_single(home);
+    let image = shell_escape_single(exe.to_str().ok_or("Invalid kernel executable")?);
+    // Let the kernel release its TUN device. A tracked child can remain a
+    // zombie until its parent reaps it; it no longer holds any descriptors.
+    // A timeout blocks replacement without signalling the PID a second time.
+    Ok(format!(
+        r#"if kill -0 {pid} 2>/dev/null; then [ \"$(/bin/ps -ww -p {pid} -o comm=)\" = '{image}' ] && [ \"$(/usr/sbin/lsof -a -p {pid} -d cwd -Fn 2>/dev/null | /usr/bin/sed -n 's/^n//p')\" = '{directory}' ] && [ \"$(/usr/bin/sudo -n -u '#{uid}' -- '{binary}' --kernel-process-time {pid})\" = '{started}' ] && kill -TERM {pid} || exit 1; n=0; while kill -0 {pid} 2>/dev/null; do case \"$(/bin/ps -p {pid} -o stat=)\" in Z*) break;; esac; [ $n -lt 50 ] || exit 1; /bin/sleep 0.1; n=$((n+1)); done; fi; "#
+    ))
+}
+
 #[cfg(target_os = "macos")]
 pub fn kill_managed_root_mihomo_as_root(
     managed_exe_path: Option<&std::path::Path>,
@@ -1919,20 +2042,40 @@ pub fn kill_managed_root_mihomo_as_root(
     let Some(exe) = managed_exe_path else {
         return Ok(());
     };
-    let confirmed = managed_root_mihomo_pids(Some(exe));
-    let candidates = legacy_candidate_pids();
-    let Some(script) = build_managed_root_kill_script(exe, &confirmed, &candidates) else {
+    let Some(owned) = macos_root::recorded(exe)? else {
         return Ok(());
     };
-    let result = run_privileged_shell_script(&script);
-    if result.is_ok() {
-        // The script re-verified every candidate as root while it had the
-        // privileges to do so. Remember them so a candidate that was skipped as
-        // foreign does not prompt again on the next start, while a genuinely new
-        // PID still triggers.
-        remember_privileged_legacy_checked(&candidates);
+    stop_owned_root(exe, owned)
+}
+
+/// Late startup failures can only clean up the launch they actually saw.
+/// A replacement may now own the same executable and controller port.
+#[cfg(target_os = "macos")]
+pub(super) fn stop_failed_launch(
+    exe: &std::path::Path,
+    expected: Option<OwnedPid>,
+) -> Result<(), String> {
+    if let Some(observed) = macos_root::recorded(exe)? {
+        if !receipt::confirms(expected, Some(observed)) {
+            return Err("Privileged launch changed during cleanup".to_owned());
+        }
+        stop_owned_root(exe, observed)?;
     }
-    result
+    wait_for_confirmed_root_exit(Some(exe))
+}
+
+#[cfg(target_os = "macos")]
+fn stop_owned_root(exe: &std::path::Path, owned: OwnedPid) -> Result<(), String> {
+    let helper = std::env::current_exe().map_err(|error| error.to_string())?;
+    let body = stop_command(owned, exe, macos_root::uid(), &helper)?;
+    run_privileged_shell_script(&stop_script(&body))
+}
+
+/// The host installed no routes. A process receipt never authorizes deleting
+/// system routes, even if the profile requested automatic routing.
+#[cfg(any(test, target_os = "macos"))]
+fn stop_script(body: &str) -> String {
+    format!(r#"do shell script "{body}" with administrator privileges"#)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1949,33 +2092,12 @@ const ROOT_KILL_VERIFY_TIMEOUT_MS: u32 = 8000;
 
 /// Terminate this app's managed root core and confirm that it is gone.
 ///
-/// [`kill_managed_root_mihomo_as_root`] only reports whether the privileged
-/// *script* ran: the script suppresses per-PID kill failures (`2>/dev/null`) and
-/// always exits successfully, so `Ok(())` is not proof that the process died.
-/// A caller that trusted it would clear the TUN flag while the root core keeps
-/// running and holding the configured ports.
-///
-/// Only the executable-confirmed set can block here. A legacy candidate's
-/// working directory cannot be read without privileges, so it may be a foreign
-/// root core that the script deliberately skipped; treating it as "still
-/// running" would make an unrelated service block the caller.
-///
-/// The scan is blocking; run it on a blocking task.
+/// A successful shell command alone cannot establish that the kernel exited.
 #[cfg(target_os = "macos")]
 pub fn kill_managed_root_mihomo_as_root_verified(
     managed_exe_path: Option<&std::path::Path>,
 ) -> Result<(), String> {
-    let script_result = kill_managed_root_mihomo_as_root(managed_exe_path);
-    // A script failure (most often a cancelled authorization prompt) only
-    // matters when this app's own managed core is confirmed alive. When only
-    // unverified legacy candidates triggered the prompt, the script skipped
-    // them and the caller must not fail — otherwise a foreign root core (e.g.
-    // another install) would break startup, TUN disable and stop.
-    if let Err(err) = script_result {
-        if has_confirmed_root_mihomo(managed_exe_path) {
-            return Err(err);
-        }
-    }
+    kill_managed_root_mihomo_as_root(managed_exe_path)?;
     wait_for_confirmed_root_exit(managed_exe_path)
 }
 
@@ -1984,7 +2106,7 @@ pub fn kill_managed_root_mihomo_as_root_verified(
 #[cfg(target_os = "macos")]
 fn wait_for_confirmed_root_exit(managed_exe_path: Option<&std::path::Path>) -> Result<(), String> {
     let mut waited = 0;
-    while has_confirmed_root_mihomo(managed_exe_path) {
+    while has_managed_root_mihomo(managed_exe_path) {
         if waited > ROOT_KILL_VERIFY_TIMEOUT_MS {
             return Err("Root mihomo still running after termination".to_owned());
         }
@@ -2023,6 +2145,7 @@ pub async fn kill_all_mihomo_as_root_cmd(app: tauri::AppHandle) -> Result<(), St
 #[tauri::command]
 #[cfg(target_os = "macos")]
 pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<bool, String> {
+    require_inline_tun()?;
     // Keep replacement starts excluded until the verified teardown and its
     // TUN-off preference commit both finish.
     let _start_guard =
@@ -2031,20 +2154,11 @@ pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<bool, String> {
             .ok_or_else(|| super::CORE_ALREADY_STARTING.to_owned())?;
     let diagnostics = crate::speed_test::ReloadGuard::acquire();
     let core_instance = {
-        let state = app.state::<super::MihomoState>();
+        let state = app.state::<super::CoreState>();
         let core = crate::backend_event::lock_best_effort(&state.0);
         core.started_at()
     };
-    // Scope the privileged cleanup to this app's managed core: unrelated root
-    // mihomo services must never be killed, and a self-restarting external
-    // service must not be able to block TUN from being disabled.
-    //
-    // Unlike the start/stop paths, a failed privileged run (most often a
-    // cancelled administrator dialog) always fails the disable. The script only
-    // runs when there is a candidate to re-verify, and an unconfirmed legacy
-    // candidate may be this app's own core launched by an older version: only
-    // the script can tell, so without it TUN must not be recorded as off. The
-    // user cancelled, so reporting a cancelled disable is accurate either way.
+    // A cancelled authorization must leave the active TUN state intact.
     let managed_exe = super::core_process::managed_core_exe_path(&app);
     tokio::task::spawn_blocking(move || {
         kill_managed_root_mihomo_as_root(managed_exe.as_deref())?;
@@ -2054,7 +2168,7 @@ pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<bool, String> {
     .map_err(|e| e.to_string())??;
 
     {
-        let state = app.state::<super::MihomoState>();
+        let state = app.state::<super::CoreState>();
         let mut core = crate::backend_event::lock_best_effort(&state.0);
         // A replacement may have been published after the root-exit check.
         // Its confirmed diagnostic route belongs to that newer core.
@@ -2076,14 +2190,11 @@ pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<bool, String> {
     Ok(record_tun_disabled(&app))
 }
 
-/// Tauri command to disable TUN mode on non-macOS platforms
-/// TUN mode is handled differently on Windows/Linux and doesn't require root
+/// Legacy config-only disable. Windows uses a checked device handoff instead.
 #[tauri::command]
 #[cfg(not(target_os = "macos"))]
 #[allow(clippy::needless_pass_by_value)]
 pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<(), String> {
-    // On Windows/Linux, TUN is handled via config change, no need for root kill
-    // Just update the config
     tokio::task::spawn_blocking(move || set_tun_enabled_internal(&app, false))
         .await
         .map_err(|error| format!("TUN config task failed: {error}"))??;
@@ -2099,27 +2210,13 @@ pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<(), String> {
 /// `save_settings` / `patch_settings` use: a concurrent writer cannot land in
 /// between, and a failed write leaves memory unchanged.
 pub fn sync_tun_settings(app: &AppHandle, enable: bool) -> Result<(), String> {
-    sync_tun_settings_with_epoch(app, enable).map(|_| ())
-}
-
-/// [`sync_tun_settings`], returning the override it dropped and the
-/// live-state generation the drop produced, both read under the same lock
-/// as the drop: a reconciliation that publishes right before is the value
-/// returned (not lost to an older snapshot), and one right after cannot be
-/// mistaken for the drop.
-pub fn sync_tun_settings_with_epoch(
-    app: &AppHandle,
-    enable: bool,
-) -> Result<(Option<bool>, u64), String> {
     crate::commit_settings(app, |s| s.tun_enabled = Some(enable))?;
     // The preference a TUN flow just recorded is the state the core
     // is in (or is about to be restarted into) on the user's own
     // behalf, so a live override an override script left behind must
     // not shadow it.
-    let mut guard = lock_live_tun_override();
-    let dropped = guard.0.take();
-    guard.1 = guard.1.wrapping_add(1);
-    Ok((dropped, guard.1))
+    clear_live_tun_override();
+    Ok(())
 }
 
 /// Record TUN as off after the root core is already gone.
@@ -2204,7 +2301,7 @@ fn require_current_tun_record(
 ) -> Result<(), String> {
     if expected_instance != Some(core.instance_revision()) || (enable && core.last_port().is_none())
     {
-        return Err("TUN_RECORD_RETIRED: the observed core is no longer current".to_owned());
+        return Err(TUN_RETIRED.to_owned());
     }
     require_confirmed_tun_runtime(core)
 }
@@ -2232,13 +2329,17 @@ fn record_tun_in_yaml(source: &str, enable: bool) -> Result<String, String> {
 
 /// Update TUN enable setting in `run_config.yaml` (without restarting core)
 pub fn set_tun_enabled_internal(app: &AppHandle, enable: bool) -> Result<(), String> {
+    require_inline_tun()?;
     let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))
         .map_err(|error| tun_config_lock_error(&error))?;
     let stop_epoch = super::core_process::user_stop_count();
     {
-        let state = app.state::<super::MihomoState>();
+        let state = app.state::<super::CoreState>();
         let core = crate::backend_event::lock_best_effort(&state.0);
         require_confirmed_tun_runtime(&core)?;
+        if core.extension_session().is_some() {
+            return Err(TUN_RETIRED.to_owned());
+        }
     }
     if crate::prism::pipeline::core_start_in_progress() {
         return Err(
@@ -2256,6 +2357,9 @@ pub fn set_tun_enabled_internal(app: &AppHandle, enable: bool) -> Result<(), Str
         std::fs::read_to_string(&config_file).map_err(|e| format!("Failed to read config: {e}"))?;
 
     let updated = update_tun_in_yaml(&content, enable)?;
+
+    #[cfg(target_os = "linux")]
+    crate::kernel::guard::ensure(app, enable)?;
 
     write_tun_config_unless_stopped(&config_file, &updated, stop_epoch)
         .map_err(|e| format!("Failed to write config: {e}"))?;
@@ -2310,140 +2414,113 @@ pub async fn set_tun_enabled(app: tauri::AppHandle, enable: bool) -> Result<(), 
         .map_err(|error| format!("TUN config task failed: {error}"))?
 }
 
-/// Record the TUN preference for a state a caller has applied — or, with
-/// `already_applied: false`, is about to apply.
-///
-/// [`set_tun_enabled`] is the command for "make the core like this"; this one
-/// is for the flows that handle the core themselves — the privileged macOS
-/// restart, the non-macOS config patch, the Linux permission-gated restart —
-/// and need the setting recorded. A confirmed live value also updates only
-/// `tun.enable` in `run_config.yaml`, so unrelated path reloads retain it.
-///
-/// It exists so `patch_settings` can reject a non-null `tun_enabled`: a generic
-/// settings write is not aware that the flag describes the *running* core, and a
-/// stale or racing one could persist a value that disagrees with it. macOS
-/// startup reads this flag to choose the TUN path.
-///
-/// `already_applied` decides what a failed `settings.json` write leaves
-/// behind. When the core is already in the recorded state, the in-memory
-/// preference is updated even then: the error only tells the caller to warn
-/// that the saved preference is stale, so the next launch could pick the
-/// wrong path. The Linux permission-grant flow is the one caller that
-/// records *before* its restart, and it aborts on a failed write precisely
-/// so the state stays exactly as it was — for it a failed write must leave
-/// memory unchanged too, or the next core start would bring TUN up on a
-/// preference the user was just told did not take effect.
+/// Live changes require the same confirmed delivery as the original PATCH.
+/// Only a stopped startup retry can restore a preference without a run.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub async fn record_tun_enabled(
-    app: tauri::AppHandle,
+pub(crate) async fn record_tun_enabled(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
     enable: bool,
     already_applied: bool,
     expected_instance: Option<u64>,
+    run: Option<crate::kernel::commands::ExpectedRun>,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+    use crate::kernel::commands;
+    const UNKNOWN: &str = "TUN_RECORD_UNCONFIRMED: controller state unavailable";
+    if let Some(expected) = run {
         if !already_applied {
-            return sync_tun_settings(&app, enable);
+            return Err(TUN_RETIRED.to_owned());
         }
-        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))
-            .map_err(|error| tun_config_lock_error(&error))?;
-        let state = app.state::<super::MihomoState>();
-        let (port, secret, instance, launch_config) = {
+        return commands::write_bundled(app, window, expected, UNKNOWN, move |host, writer| {
+            require_inline_tun()?;
+            let state = host.state::<super::CoreState>();
+            let run = {
+                let core = crate::backend_event::lock_best_effort(&state.0);
+                require_current_tun_record(&core, expected_instance, enable)?;
+                core.run_ref().ok_or(TUN_RETIRED)?
+            };
+            let observed = acknowledged_tun(&state, run, || read_runtime_tun(writer));
+            schedule_tun_refresh(host);
+            let actual = observed?.ok_or(UNKNOWN)?;
+            let _cleanup = super::core_process::RUN_CONFIG_CLEANUP_LOCK
+                .lock()
+                .map_err(|_lock| UNKNOWN)?;
+            if !writer.current() {
+                return Err(TUN_RETIRED.to_owned());
+            }
             let core = crate::backend_event::lock_best_effort(&state.0);
             require_current_tun_record(&core, expected_instance, enable)?;
-            (
-                core.last_port(),
-                core.last_secret().to_owned(),
-                core.started_at(),
-                core.confirmed_runtime_config()
-                    .filter(|_| {
-                        core.last_port() == Some(0) && core.process().is_none() && is_tun_mode()
-                    })
-                    .map(str::to_owned),
-            )
-        };
-        if crate::prism::pipeline::core_start_in_progress() {
-            return Err("TUN_RECORD_RETIRED: core configuration is changing".to_owned());
-        }
-        if port == Some(0)
-            && !(cfg!(target_os = "macos")
-                && instance.is_some()
-                && launch_config
-                    .as_deref()
-                    .is_some_and(|source| extract_tun_enabled_from_yaml(source) == enable))
-        {
-            return Err(
-                "TUN_RECORD_UNCONFIRMED: no confirmed controller-disabled launch".to_owned(),
-            );
-        }
-        if let Some(controller_port) = port.filter(|value| *value != 0) {
-            let live = reqwest::blocking::Client::builder()
-                .no_proxy()
-                .connect_timeout(Duration::from_secs(1))
-                .timeout(Duration::from_secs(5))
-                .build()
-                .map_err(|error| error.to_string())?
-                .get(format!("http://127.0.0.1:{controller_port}/configs"))
-                .bearer_auth(&secret)
-                .send()
-                .and_then(reqwest::blocking::Response::error_for_status)
-                .and_then(reqwest::blocking::Response::json::<serde_json::Value>)
-                .map_err(|error| format!("TUN_RECORD_UNCONFIRMED: {}", error.without_url()))?;
-            if live
-                .get("tun")
-                .and_then(|tun| tun.get("enable"))
-                .and_then(serde_json::Value::as_bool)
-                != Some(enable)
-            {
-                return Err(
-                    "TUN_RECORD_UNCONFIRMED: the running core has a different TUN state".to_owned(),
-                );
+            if core.last_port().is_none() || core.run_ref() != Some(run) {
+                return Err(TUN_RETIRED.to_owned());
             }
-        }
-        let _cleanup = super::core_process::RUN_CONFIG_CLEANUP_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Revalidate after I/O, then keep identity stable through publication.
-        let core = crate::backend_event::lock_best_effort(&state.0);
-        require_current_tun_record(&core, expected_instance, enable)?;
-        if core.last_port() != port
-            || core.last_secret() != secret
-            || core.started_at() != instance
-            || crate::prism::pipeline::core_start_in_progress()
-        {
-            return Err("TUN_RECORD_RETIRED: the observed core is no longer current".to_owned());
-        }
-        let runtime_saved = if port.is_some() {
-            resolve_app_paths(&app).and_then(|paths| {
+            if actual != enable {
+                return Err(UNKNOWN.to_owned());
+            }
+            let runtime_saved = resolve_app_paths(host).and_then(|paths| {
                 let path = paths.core_dir.join("run_config.yaml");
                 let source = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
                 let updated = record_tun_in_yaml(&source, enable)?;
-                write_file_secure(&path, &updated)?;
+                super::secure_io::write_file_secure_atomic(&path, &updated)?;
                 crate::prism::host::invalidate_rule_insert_cache();
                 Ok(())
-            })
-        } else {
+            });
+            let saved = if enable {
+                record_tun_started(host)
+            } else {
+                record_tun_disabled(host)
+            };
+            drop(core);
+            if runtime_saved.is_err() || !saved {
+                return Err("TUN_RECORD_APPLIED: saving the confirmed preference failed".to_owned());
+            }
             Ok(())
-        };
-        let saved = if enable {
-            record_tun_started(&app)
-        } else {
-            record_tun_disabled(&app)
-        };
-        drop(core);
-        runtime_saved.map_err(|error| {
-            format!(
-                "TUN_RECORD_APPLIED: TUN was applied, but saving the runtime configuration failed: {error}"
-            )
-        })?;
-        if saved {
-            Ok(())
-        } else {
-            Err("TUN_RECORD_APPLIED: TUN was applied, but saving that preference failed".to_owned())
+        })
+        .await
+        .map_err(|error| {
+            if error.starts_with("TUN_") {
+                error
+            } else if error == commands::STALE_WRITE {
+                TUN_RETIRED.to_owned()
+            } else {
+                UNKNOWN.to_owned()
+            }
+        });
+    }
+    require_inline_tun()?;
+    let start = super::CORE_START_LOCK
+        .try_lock()
+        .map_err(|_busy| TUN_RETIRED)?;
+    tokio::task::spawn_blocking(move || {
+        let _start = start;
+        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))
+            .map_err(|error| tun_config_lock_error(&error))?;
+        let state = app.state::<super::CoreState>();
+        let core = crate::backend_event::lock_best_effort(&state.0);
+        if core.started_at().is_some()
+            || core.last_port().is_some()
+            || core.process().is_some()
+            || core.extension_session().is_some()
+            || crate::prism::pipeline::core_start_in_progress()
+        {
+            return Err(TUN_RETIRED.to_owned());
         }
+        if already_applied {
+            require_current_tun_record(&core, expected_instance, enable)?;
+            if !record_tun_disabled(&app) {
+                return Err("TUN_RECORD_APPLIED: saving the disabled preference failed".to_owned());
+            }
+        } else {
+            sync_tun_settings(&app, enable)?;
+        }
+        drop(core);
+        Ok(())
     })
     .await
-    .map_err(|error| format!("TUN preference save task failed: {error}"))?
+    .map_err(|_join| UNKNOWN.to_owned())?
+}
+
+fn reported_tun_value(bytes: &[u8]) -> Option<bool> {
+    zephyr_kernel::ClashDialect::Mihomo.config_tun_enabled(&serde_json::from_slice(bytes).ok()?)
 }
 
 /// Reconcile the live TUN state with the `tun.enable` the running core
@@ -2542,8 +2619,8 @@ pub fn reconcile_tun_with_core(app: &AppHandle, applied: bool, epoch: u64) -> bo
 
 /// Repaint the tray after [`reconcile_tun_with_core`] changed the live
 /// state: the icon is backend-owned in lightweight mode, where no
-/// frontend sync runs to repaint it, and the menu rebuild stays
-/// lightweight-only for the same reason. Call this only after the
+/// frontend sync runs to repaint it. The full menu keeps its submenus
+/// and only updates the TUN item. Call this only after the
 /// reload-and-reconcile sequence lock has been released (see
 /// [`reconcile_tun_with_core`]).
 pub fn refresh_tray_after_reconcile(app: &AppHandle) {
@@ -2605,16 +2682,12 @@ fn record_tun_reconciled(
     published
 }
 
-/// The `tun_enabled` preference saved in `settings.json`, when it has one.
-#[cfg(any(target_os = "windows", test))]
-fn saved_tun_pref(settings_file: &std::path::Path) -> Option<bool> {
-    let text = std::fs::read_to_string(settings_file).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value.get("tun_enabled")?.as_bool()
-}
-
 /// Initialize TUN mode flag from config file (call at app startup)
 pub fn init_tun_mode_from_config(app: &AppHandle) -> Result<(), String> {
+    // Only publication of a verified host can set this flag.
+    if cfg!(any(windows, target_os = "macos")) {
+        return Ok(());
+    }
     let paths = resolve_app_paths(app)?;
     let config_file = paths.core_dir.join("run_config.yaml");
 
@@ -2625,19 +2698,7 @@ pub fn init_tun_mode_from_config(app: &AppHandle) -> Result<(), String> {
     let content =
         std::fs::read_to_string(&config_file).map_err(|e| format!("Failed to read config: {e}"))?;
 
-    // Check if TUN is enabled in config. On Windows an elevated session leaves
-    // `tun: enable: true` behind, but a normal launch without the TUN service
-    // starts the core without TUN (see `Settings::to_global_prefs`): the flag
-    // must say so too. The other way round, the normal instance that
-    // relaunched as administrator wrote `tun: false`, and the elevated core
-    // starts with the saved preference instead: follow that preference when
-    // there is one.
-    let in_config = extract_tun_enabled_from_yaml(&content);
-    #[cfg(target_os = "windows")]
-    let tun_enabled = crate::service_mode::tun_capable()
-        && saved_tun_pref(&paths.app_data_dir.join("settings.json")).unwrap_or(in_config);
-    #[cfg(not(target_os = "windows"))]
-    let tun_enabled = in_config;
+    let tun_enabled = extract_tun_enabled_from_yaml(&content);
 
     set_tun_mode(tun_enabled);
     emit_info!(
@@ -2650,30 +2711,99 @@ pub fn init_tun_mode_from_config(app: &AppHandle) -> Result<(), String> {
 }
 
 /// Tauri command to restart mihomo core with root privileges on macOS for TUN mode
-/// Returns the secret for frontend to update
+/// Only return the published generation to the frontend.
 #[tauri::command]
 #[cfg(target_os = "macos")]
-pub async fn restart_core_as_root_cmd(
+pub(crate) async fn restart_core_as_root_cmd(
     app: tauri::AppHandle,
-    enable_tun: bool,
-) -> Result<String, String> {
+    window: tauri::WebviewWindow,
+    run: crate::kernel::commands::ExpectedRun,
+) -> Result<super::CoreStartResult, String> {
+    use crate::kernel::{
+        commands, prepared::native::startup, start_intent::STARTS, supervisor::network,
+    };
+    const STALE: &str = "TUN_RECORD_RETIRED: the running delivery changed";
+    require_inline_tun()?;
+    let url = window.url().map_err(|_error| STALE)?;
+    if !commands::main_document(window.label(), &url) {
+        return Err(STALE.to_owned());
+    }
     // A stop the user begins while this restart waits for the lock below
     // cancels it: the restart asked for before that stop no longer runs.
     let stops_before = super::core_process::user_stop_begins();
-    // One privileged start at a time: a core start runs its own root start
-    // under this lock, and two authorization scripts at once would each
-    // kill the other's core.
+    let stop_epoch = super::core_process::user_stop_count();
+    let network_epoch = network::awake_revision().ok_or(STALE)?;
+    let state = app.state::<super::CoreState>();
+    let current = || -> Result<_, String> {
+        startup::require_ordinary(&app)?;
+        if super::core_process::user_stopped_since(stop_epoch) || !network::awake_at(network_epoch)
+        {
+            return Err(STALE.to_owned());
+        }
+        let core = state.0.lock().map_err(|_lock| STALE)?;
+        let expected = run.bundled(&core).ok_or(STALE)?;
+        if !core
+            .process()
+            .is_some_and(|child| child.bundled_current(expected))
+        {
+            return Err(STALE.to_owned());
+        }
+        Ok(std::sync::Arc::clone(&core.applied().ok_or(STALE)?.text))
+    };
+    let (intent, previous) = {
+        let _start = super::CORE_START_LOCK.try_lock().map_err(|_busy| STALE)?;
+        let previous = current()?;
+        (STARTS.begin(false).ok_or(STALE)?, previous)
+    };
+    let permit = intent.permit().await.ok_or(STALE)?;
+    let caller = intent.id();
+    let host = app.clone();
+    let candidate = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let active = || {
+            STARTS.active(&caller)
+                && !super::core_process::user_stopped_since(stop_epoch)
+                && network::awake_at(network_epoch)
+        };
+        if !active() {
+            return Err(STALE.to_owned());
+        }
+        let paths = resolve_app_paths(&host)?;
+        let exe = get_core_exe_path(&host)?;
+        let installed =
+            zephyr_kernel_install::recovery::OrdinaryLaunch::capture(&paths.core_dir, &exe)
+                .map_err(|_io| STALE)?;
+        let checked = super::root_candidate::prepare(previous.delivered(), &generate_secret())?;
+        crate::kernel::launch::check_candidate(
+            &exe,
+            &paths.core_dir,
+            &[],
+            checked.as_bytes(),
+            active,
+        )
+        .map_err(|_error| "TUN candidate check failed")?;
+        Ok(RootDelivery::Toggle {
+            previous,
+            checked,
+            installed,
+        })
+    })
+    .await
+    .map_err(|_join| "TUN candidate task failed")??;
     let _start_guard =
         super::wait_for_start_lock(&super::CORE_START_LOCK, super::StartLockWait::Bounded)
             .await
             .ok_or_else(|| super::CORE_ALREADY_STARTING.to_owned())?;
+    if !intent.current() {
+        return Err(STALE.to_owned());
+    }
+    let _mode = super::subscription::lock_mode_for_overlay(&app).await?;
     // A stop of the user's still running is cleaning up the core this
     // restart replaces: as a start does, the restart lets it finish first,
     // instead of racing its kill with the authorization script.
     if !super::core_process::wait_for_running_stops().await {
         return Err(super::core_process::CORE_STILL_STOPPING.to_owned());
     }
-    let stop_epoch = super::core_process::user_stop_count();
     if super::core_process::user_stop_begins() != stops_before {
         return Err(super::core_process::CORE_STOPPED_BEFORE_START.to_owned());
     }
@@ -2692,12 +2822,12 @@ pub async fn restart_core_as_root_cmd(
     if user_stopped() {
         return Err(super::core_process::CORE_STOPPED_BEFORE_START.to_owned());
     }
-    let restarted = restart_core_as_root_with_config(&app, enable_tun, stop_epoch, None).await;
+    current()?;
+    let restarted = restart_core_as_root_with_config(&app, stop_epoch, candidate).await;
     if let Some(error) = restarted.as_ref().err().filter(|error| error.script_ran()) {
         // The helper may have replaced the tracked child before failing.
         // Its old diagnostic route is no longer evidence of a live listener.
         // Recovery/adoption will confirm a surviving or restarted core.
-        let state = app.state::<super::MihomoState>();
         let mut core = crate::backend_event::lock_best_effort(&state.0);
         core.set_speed_test_listener(None);
         core.set_speed_test_group_owned(None);
@@ -2715,13 +2845,13 @@ pub async fn restart_core_as_root_cmd(
     // restart is not recovered (that would start the core they stopped),
     // and a root core it brought up is adopted only to be stopped again.
     if user_stopped() {
-        if let Ok((secret, launch_content)) = &restarted {
-            adopt_toggled_root_core(&app, secret, launch_content).await;
-            return stop_root_core_after_user_stop(&app, secret).await;
+        if let Ok((secret, launch_content, owner)) = &restarted {
+            adopt_toggled_root_core(&app, secret, launch_content, *owner).await;
+            return stop_root_core_after_user_stop(&app).await;
         }
         return Err(super::core_process::CORE_STOPPED_MEANWHILE.to_owned());
     }
-    let (secret, launch_content) = restarted.map_err(|e| {
+    let (secret, launch_content, owner) = restarted.map_err(|e| {
         // Preserve the "script ran" classification across the string boundary.
         // `root_start_failed` is what makes the frontend run its recovery: for
         // these variants the script already killed the user's core, so reporting
@@ -2733,26 +2863,28 @@ pub async fn restart_core_as_root_cmd(
             e.to_string()
         }
     })?;
-    adopt_toggled_root_core(&app, &secret, &launch_content).await;
+    adopt_toggled_root_core(&app, &secret, &launch_content, owner).await;
     // A stop that ran while the adoption awaited the old child's exit found
     // no root core to stop yet, and the adoption then marked it running:
     // stop it now, as when the stop came during the authorization.
     if user_stopped() {
-        return stop_root_core_after_user_stop(&app, &secret).await;
+        return stop_root_core_after_user_stop(&app).await;
     }
     drop(config_start);
     crate::speed_test::notify_reloaded(&app);
-    Ok(secret)
+    Ok(super::CoreStartResult::published(
+        &app.state::<super::CoreState>(),
+    ))
 }
 
 /// Stop the root core a TUN restart brought up after the user stopped the
 /// core meanwhile. Reports the restart (TUN on, core running) only when the
 /// stop failed and the core is still tracked; otherwise the stop.
 #[cfg(target_os = "macos")]
-async fn stop_root_core_after_user_stop(app: &AppHandle, secret: &str) -> Result<String, String> {
+async fn stop_root_core_after_user_stop(app: &AppHandle) -> Result<super::CoreStartResult, String> {
     let app_for_stop = app.clone();
     let (stop_res, still_tracked) = tokio::task::spawn_blocking(move || {
-        let stop_state = app_for_stop.state::<super::MihomoState>();
+        let stop_state = app_for_stop.state::<super::CoreState>();
         let res = super::core_process::stop_core_inner(&app_for_stop, &stop_state);
         // A stop can report a cleanup error after it confirmed the
         // core gone: what counts is whether one is left.
@@ -2776,13 +2908,15 @@ async fn stop_root_core_after_user_stop(app: &AppHandle, secret: &str) -> Result
         if still_tracked {
             // The root core still runs: report the restart (TUN on,
             // core running), not a stop that did not happen.
-            return Ok(secret.to_owned());
+            return Ok(super::CoreStartResult::published(
+                &app.state::<super::CoreState>(),
+            ));
         }
     }
     Err(super::core_process::CORE_STOPPED_MEANWHILE.to_owned())
 }
 
-/// Point `MihomoState` at the root core a TUN toggle just started.
+/// Point `CoreState` at the root core a TUN toggle just started.
 ///
 /// The privileged script killed the tracked unprivileged child and started a
 /// root core on `run_config.yaml`. The controller port and proxy endpoint are
@@ -2791,9 +2925,14 @@ async fn stop_root_core_after_user_stop(app: &AppHandle, secret: &str) -> Result
 /// stopped, the next non-forced start cannot reuse the root core (and prompts
 /// for administrator rights again), and the system proxy has no endpoint.
 #[cfg(target_os = "macos")]
-async fn adopt_toggled_root_core(app: &AppHandle, secret: &str, launch_content: &str) {
+async fn adopt_toggled_root_core(
+    app: &AppHandle,
+    secret: &str,
+    launch_content: &str,
+    owner: OwnedPid,
+) {
     let tracked = {
-        let state = app.state::<super::MihomoState>();
+        let state = app.state::<super::CoreState>();
         let mut guard = crate::backend_event::lock_best_effort(&state.0);
         let child = guard.take_process();
         drop(guard);
@@ -2801,13 +2940,13 @@ async fn adopt_toggled_root_core(app: &AppHandle, secret: &str, launch_content: 
     };
     if let Some(child) = tracked {
         let _ = tokio::task::spawn_blocking(move || {
-            super::core_process::terminate_child_process(child);
+            let _ = super::core_process::terminate_child_process(child);
         })
         .await;
     }
     let listener = crate::speed_test::route_from_config(launch_content);
     let expected = {
-        let state = app.state::<super::MihomoState>();
+        let state = app.state::<super::CoreState>();
         let mut guard = crate::backend_event::lock_best_effort(&state.0);
         guard.set_last_proxy_endpoint(super::core_process::extract_configured_proxy_endpoint(
             launch_content,
@@ -2819,6 +2958,7 @@ async fn adopt_toggled_root_core(app: &AppHandle, secret: &str, launch_content: 
         guard.set_last_custom_args(None);
         guard.set_last_log_path(Some(get_tun_log_path()));
         guard.set_started_at(Some(std::time::Instant::now()));
+        guard.bind_privileged(owner);
         (guard.last_port(), guard.started_at())
     };
     let app_for_listener = app.clone();
@@ -2840,11 +2980,12 @@ async fn adopt_toggled_root_core(app: &AppHandle, secret: &str, launch_content: 
 /// On non-macOS platforms, this is a no-op
 #[tauri::command]
 #[cfg(not(target_os = "macos"))]
-pub async fn restart_core_as_root_cmd(
+pub(crate) async fn restart_core_as_root_cmd(
     _app: tauri::AppHandle,
-    _enable_tun: bool,
-) -> Result<String, String> {
-    Ok(String::new())
+    _window: tauri::WebviewWindow,
+    _run: crate::kernel::commands::ExpectedRun,
+) -> Result<super::CoreStartResult, String> {
+    Err("Privileged restart unavailable".to_owned())
 }
 
 /// Grant `CAP_NET_ADMIN` capability to the mihomo binary on Linux and install
@@ -2853,8 +2994,17 @@ pub async fn restart_core_as_root_cmd(
 /// and installs the polkit rule file.
 #[tauri::command]
 #[cfg(target_os = "linux")]
-pub async fn grant_linux_tun_permission(app: tauri::AppHandle) -> Result<(), String> {
+pub(crate) async fn grant_linux_tun_permission(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    run: crate::kernel::commands::ExpectedRun,
+) -> Result<u64, String> {
     use super::core_process::get_core_exe_path;
+    let url = window.url().map_err(|_error| "TUN_RECORD_RETIRED")?;
+    if !crate::kernel::commands::main_document(window.label(), &url) {
+        return Err("TUN_RECORD_RETIRED".to_owned());
+    }
+    let stops = super::core_process::permission_target(&app.state::<super::CoreState>(), run)?;
     let core_path = get_core_exe_path(&app)?;
     let core_path_str = core_path
         .to_str()
@@ -2863,13 +3013,14 @@ pub async fn grant_linux_tun_permission(app: tauri::AppHandle) -> Result<(), Str
     emit_info!(
         System,
         SYS_TUN_FAILED,
-        "Granting CAP_NET_ADMIN and installing polkit rule for: {core_path_str}"
+        "Granting CAP_NET_ADMIN and installing the TUN policy"
     );
 
     // `whoami` may spawn a process and pkexec waits for the user to
     // authenticate: run both on the blocking pool, not an async worker.
     let core_path_owned = core_path_str.to_owned();
     let output = tokio::task::spawn_blocking(move || {
+        crate::kernel::guard::inspector_ready(true)?;
         let username = whoami().map_err(|e| format!("Failed to get username: {e}"))?;
         run_pkexec_grant(&core_path_owned, &username)
     })
@@ -2882,7 +3033,7 @@ pub async fn grant_linux_tun_permission(app: tauri::AppHandle) -> Result<(), Str
             SYS_TUN_FAILED,
             "CAP_NET_ADMIN granted and polkit rule installed successfully"
         );
-        Ok(())
+        Ok(stops)
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("Request dismissed")
@@ -2891,7 +3042,7 @@ pub async fn grant_linux_tun_permission(app: tauri::AppHandle) -> Result<(), Str
         {
             Err("canceled".to_owned())
         } else {
-            Err(format!("permission grant failed: {stderr}"))
+            Err("Linux TUN permission grant failed".to_owned())
         }
     }
 }
@@ -2960,7 +3111,7 @@ fn whoami() -> Result<String, String> {
 /// On non-Linux platforms, this is a no-op
 #[tauri::command]
 #[cfg(not(target_os = "linux"))]
-pub async fn grant_linux_tun_permission(_app: tauri::AppHandle) -> Result<(), String> {
+pub(crate) async fn grant_linux_tun_permission(_app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 

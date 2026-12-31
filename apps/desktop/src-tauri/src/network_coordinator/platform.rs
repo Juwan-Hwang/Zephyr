@@ -6,6 +6,17 @@ use std::sync::Arc;
 use crate::network_coordinator::types::NetworkChangeReason;
 use tokio::sync::mpsc::Sender;
 
+/// A route or resolver change can leave the SSID and link state identical.
+/// Revoke old readiness even when the debounced actor's queue is already full.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub(crate) fn notify_native(
+    tx: &Sender<NetworkChangeReason>,
+    source: &'static str,
+) -> Result<(), tokio::sync::mpsc::error::TrySendError<NetworkChangeReason>> {
+    crate::kernel::supervisor::network::invalidate();
+    tx.try_send(NetworkChangeReason::NativeEvent(source.to_owned()))
+}
+
 #[cfg(target_os = "windows")]
 pub mod windows;
 

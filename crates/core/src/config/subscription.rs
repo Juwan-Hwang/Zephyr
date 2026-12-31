@@ -2005,6 +2005,69 @@ impl FakeIpRanges {
             });
         &INSTANCE
     }
+    /// Resolve YAML merge keys for a confirmed delivery. Invalid explicit
+    /// values leave the network policy unknown instead of granting access.
+    #[must_use]
+    pub fn confirmed(config: &serde_yaml::Value) -> Option<Self> {
+        let root = config.as_mapping()?;
+        let mut merged;
+        let dns = if root.contains_key("<<") {
+            merged = config.clone();
+            merged.apply_merge().ok()?;
+            merged.get("dns")
+        } else if let Some(dns) = root.get("dns").filter(|v| v.get("<<").is_some()) {
+            merged = dns.clone();
+            merged.apply_merge().ok()?;
+            Some(&merged)
+        } else {
+            root.get("dns")
+        };
+        let mut ranges = Self::default();
+        if let Some(value) = dns {
+            let dns = value.as_mapping()?;
+            if let Some(raw) = dns.get("fake-ip-range") {
+                let (bits, prefix) = parse_v4_cidr(raw.as_str()?)?;
+                let mask = u32::MAX
+                    .checked_shl(u32::from(32 - prefix))
+                    .unwrap_or_default();
+                ranges.v4 = vec![(bits & mask, prefix)];
+            }
+            if let Some(raw) = dns.get("fake-ip-range6") {
+                let (bits, prefix) = parse_v6_cidr(raw.as_str()?)?;
+                let mask = u128::MAX
+                    .checked_shl(u32::from(128 - prefix))
+                    .unwrap_or_default();
+                ranges.v6 = vec![(bits & mask, prefix)];
+            }
+        }
+        Some(ranges)
+    }
+
+    /// Also reject an observed IPv4 allocator while retaining the standard
+    /// synthetic ranges. An invalid prefix cannot authorize a download.
+    #[must_use]
+    pub fn with_ipv4_pool(mut self, start: std::net::Ipv4Addr, prefix: u8) -> Option<Self> {
+        let shift = 32_u8.checked_sub(prefix)?;
+        let mask = u32::MAX.checked_shl(u32::from(shift)).unwrap_or_default();
+        let network = (u32::from(start) & mask, prefix);
+        if !self.v4.contains(&network) {
+            self.v4.push(network);
+        }
+        Some(self)
+    }
+
+    /// Canonical network addresses and prefix lengths for scoped caches.
+    pub fn networks(&self) -> impl Iterator<Item = (IpAddr, u8)> + '_ {
+        self.v4
+            .iter()
+            .map(|&(bits, len)| (IpAddr::V4(bits.into()), len))
+            .chain(
+                self.v6
+                    .iter()
+                    .map(|&(bits, len)| (IpAddr::V6(bits.into()), len)),
+            )
+    }
+
     /// Parse the configured ranges from a `run_config.yaml` body.
     ///
     /// Absent, empty, or invalid values fall back to the built-in defaults,
@@ -4952,6 +5015,40 @@ mod tests {
             v6_result.unwrap_err(),
             PublicHostAddrError::NoAddresses(_)
         ));
+    }
+
+    #[test]
+    fn fake_ip_ranges_include_observed_pool_and_reserved_addresses() {
+        let start = std::net::Ipv4Addr::new(192, 0, 2, 9);
+        let ranges = FakeIpRanges::default().with_ipv4_pool(start, 24).unwrap();
+        for host in [
+            "192.0.2.22",
+            "[::ffff:192.0.2.9]",
+            "198.18.0.10",
+            "fdfe:dcba:9876::1",
+        ] {
+            assert!(ranges.contains_host_literal(host));
+        }
+        assert!(!ranges.contains_host_literal("192.0.3.1"));
+        assert!(ranges.with_ipv4_pool(start, 33).is_none());
+    }
+
+    #[test]
+    fn confirmed_fake_ip_ranges_resolve_merges_and_mask_host_bits() {
+        let read = |yaml: &str| FakeIpRanges::confirmed(&serde_yaml::from_str(yaml).unwrap());
+        let expected =
+            read("dns: {fake-ip-range: 192.0.2.0/24, fake-ip-range6: '2001:db8::/64'}").unwrap();
+        let dns = "fake-ip-range: 192.0.2.77/24, fake-ip-range6: '2001:db8::ff/64'";
+        for input in [
+            format!("dns: {{<<: {{{dns}}}}}"),
+            format!("<<: {{dns: {{{dns}}}}}"),
+        ] {
+            assert_eq!(read(&input).as_ref(), Some(&expected));
+        }
+        assert_eq!(expected.networks().count(), 2);
+        assert!(expected.contains_host_literal("192.0.2.1"));
+        assert_ne!(read("dns: {fake-ip-range: 192.0.3.0/24}"), Some(expected));
+        assert!(read("dns: {fake-ip-range: broken}").is_none());
     }
 
     #[test]

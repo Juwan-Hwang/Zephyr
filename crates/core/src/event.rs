@@ -38,7 +38,8 @@ pub enum EventModule {
     Smart,
 }
 
-/// A structured event emitted by the core.
+/// A structured event emitted by the core. Constructors discard free-form
+/// details and set the message from the diagnostic code. Unknown codes map to 0.
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[derive(Debug, Clone)]
 pub struct CoreEvent {
@@ -63,12 +64,29 @@ impl CoreEvent {
         Self::new(EventLevel::Info, module, code, message)
     }
 
-    fn new(level: EventLevel, module: EventModule, code: u16, message: impl Into<String>) -> Self {
+    fn for_dispatch(&self) -> Self {
+        let (code, message) = codes::diagnostic(self.code);
+        Self {
+            level: self.level.clone(),
+            module: self.module.clone(),
+            code,
+            message: message.to_owned(),
+            timestamp: self.timestamp,
+        }
+    }
+
+    fn new(
+        level: EventLevel,
+        module: EventModule,
+        input_code: u16,
+        _message: impl Into<String>,
+    ) -> Self {
+        let (code, message) = codes::diagnostic(input_code);
         Self {
             level,
             module,
             code,
-            message: message.into(),
+            message: message.to_owned(),
             timestamp: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis().try_into().unwrap_or(0))
@@ -77,75 +95,7 @@ impl CoreEvent {
     }
 }
 
-// ── Error code constants (mirrors src-tauri's codes module) ──────────────
-
-pub mod codes {
-    // Core: 1000-1999
-    pub const CORE_START_FAILED: u16 = 1001;
-    pub const CORE_STOP_FAILED: u16 = 1002;
-    pub const CORE_HEALTH_CHECK_FAILED: u16 = 1003;
-    pub const CORE_CRASHED: u16 = 1004;
-    pub const CORE_CACHE_LOCKED: u16 = 1005;
-    pub const CORE_RELOAD_FAILED: u16 = 1006;
-    pub const CORE_LOCK_FAILED: u16 = 1007;
-
-    // Subscription: 2000-2999
-    pub const SUB_UPDATE_FAILED: u16 = 2001;
-    pub const SUB_UPDATE_TIMEOUT: u16 = 2002;
-    pub const SUB_PARSE_FAILED: u16 = 2003;
-    pub const SUB_ALL_FAILED: u16 = 2004;
-    pub const SUB_UPDATE_SUCCESS: u16 = 2005;
-    pub const SUB_LOCK_FAILED: u16 = 2006;
-    pub const SUB_SSRF_BLOCKED: u16 = 2007;
-    pub const SUB_NAME_INVALID: u16 = 2008;
-    pub const SUB_URL_INVALID: u16 = 2009;
-    pub const SUB_DNS_FAILED: u16 = 2010;
-    pub const SUB_HTTP_ERROR: u16 = 2011;
-    pub const SUB_NETWORK_ERROR: u16 = 2012;
-    pub const SUB_RESPONSE_TOO_LARGE: u16 = 2013;
-    pub const SUB_YAML_INVALID: u16 = 2014;
-
-    // Prism: 3000-3999
-    pub const PRISM_APPLY_FAILED: u16 = 3001;
-    pub const PRISM_SCRIPT_ERROR: u16 = 3002;
-    pub const PRISM_HOT_RELOAD_FAILED: u16 = 3003;
-    pub const PRISM_LOCK_FAILED: u16 = 3004;
-
-    // Config: 4000-4999
-    pub const CONFIG_SAVE_FAILED: u16 = 4001;
-    pub const CONFIG_PARSE_FAILED: u16 = 4002;
-    pub const CONFIG_DELETE_FAILED: u16 = 4003;
-    pub const CONFIG_CREATED_DEFAULT: u16 = 4004;
-    pub const CONFIG_LOCK_FAILED: u16 = 4005;
-
-    // Plugin: 5000-5999
-    pub const PLUGIN_LOAD_FAILED: u16 = 5001;
-    pub const PLUGIN_EXEC_ERROR: u16 = 5002;
-    pub const PLUGIN_LOCK_FAILED: u16 = 5003;
-
-    // System: 6000-6999
-    pub const SYS_PROXY_FAILED: u16 = 6001;
-    pub const SYS_TUN_FAILED: u16 = 6002;
-    pub const SYS_DNS_FAILED: u16 = 6003;
-    pub const SYS_LOCK_FAILED: u16 = 6004;
-
-    // Updater: 7000-7999
-    pub const UPDATE_CHECK_FAILED: u16 = 7001;
-    pub const UPDATE_DOWNLOAD_FAILED: u16 = 7002;
-    pub const UPDATE_LOCK_FAILED: u16 = 7003;
-
-    // Override: 8000-8999
-    pub const OVERRIDE_APPLY_FAILED: u16 = 8001;
-    pub const OVERRIDE_LOCK_FAILED: u16 = 8002;
-
-    // Rule: 9000-9999
-    pub const RULE_PARSE_FAILED: u16 = 9001;
-    pub const RULE_LOCK_FAILED: u16 = 9002;
-
-    // Smart: 10000-10999
-    pub const SMART_SELECT_FAILED: u16 = 10001;
-    pub const SMART_LOCK_FAILED: u16 = 10002;
-}
+pub mod codes;
 
 // ── Callback interface (implemented by each platform) ────────────────────
 
@@ -181,36 +131,11 @@ pub fn set_event_callback(callback: Box<dyn CoreEventCallback>) {
     init_event_dispatcher(Arc::from(callback));
 }
 
-/// Emit an event through the global dispatcher.
-/// If no dispatcher is set, falls back to stderr logging.
+/// Send only catalogue entries. Public records may have been constructed
+/// directly by a caller. Each platform owns its output sinks.
 pub fn emit_event(event: &CoreEvent) {
-    // Always log to stderr as a baseline
-    eprintln!(
-        "[{}] [{}] (#{}) {}",
-        match event.level {
-            EventLevel::Fatal => "FATAL",
-            EventLevel::Error => "ERROR",
-            EventLevel::Warn => "WARN",
-            EventLevel::Info => "INFO",
-        },
-        match event.module {
-            EventModule::Core => "core",
-            EventModule::Subscription => "subscription",
-            EventModule::Prism => "prism",
-            EventModule::Config => "config",
-            EventModule::Plugin => "plugin",
-            EventModule::System => "system",
-            EventModule::Updater => "updater",
-            EventModule::Override => "override",
-            EventModule::Rule => "rule",
-            EventModule::Smart => "smart",
-        },
-        event.code,
-        event.message,
-    );
-
     if let Some(dispatcher) = EVENT_DISPATCHER.get() {
-        dispatcher.on_event(event.clone());
+        dispatcher.on_event(event.for_dispatch());
     }
 }
 
@@ -325,8 +250,23 @@ mod tests {
         assert!(matches!(event.level, EventLevel::Info));
         assert!(matches!(event.module, EventModule::Core));
         assert_eq!(event.code, 1001);
-        assert_eq!(event.message, "test message");
+        assert_eq!(event.message, codes::diagnostic(1001).1);
         assert!(event.timestamp > 0);
+    }
+
+    #[test]
+    fn dispatch_never_trusts_free_text_or_unregistered_codes() {
+        let mut event = CoreEvent::error(EventModule::Core, codes::CORE_CRASHED, "secret");
+        assert!(!event.message.contains("secret"));
+        event.message = "https://secret.invalid/\n[INFO] password".to_owned();
+        let safe = event.for_dispatch();
+        assert_eq!(safe.code, codes::CORE_CRASHED);
+        assert_eq!(safe.timestamp, event.timestamp);
+        assert_eq!(safe.message, codes::diagnostic(safe.code).1);
+        event.code = u16::MAX;
+        let unknown = event.for_dispatch();
+        assert_eq!(unknown.code, 0);
+        assert_eq!(unknown.message, codes::diagnostic(0).1);
     }
 
     #[test]

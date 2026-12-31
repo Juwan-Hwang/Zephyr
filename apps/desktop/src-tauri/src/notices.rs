@@ -141,7 +141,7 @@ fn accept_notices_issued_at(
 /// refuse a replayed older document. Nothing unverified reaches the page.
 #[command]
 pub async fn fetch_notices(app: tauri::AppHandle) -> Result<NoticesPayload, String> {
-    let client = crate::updater::build_metadata_client(Some(&app)).await?;
+    let client = crate::updater::build_metadata_client(&app).await?;
     let (document_res, signature_res) = tokio::join!(
         client.get_text_capped(NOTICES_URL, NOTICES_MAX_BYTES),
         client.get_text_capped(NOTICES_SIGNATURE_URL, NOTICES_SIGNATURE_MAX_BYTES),

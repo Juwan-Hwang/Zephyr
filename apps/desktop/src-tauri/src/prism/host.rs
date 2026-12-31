@@ -6,7 +6,7 @@ use clash_prism_extension::{ApplyStatus, CoreInfo, PrismEvent, PrismHost, Profil
 
 use crate::backend_event::{codes, lock_best_effort, lock_critical, BackendModule};
 use crate::core_manager::core::MAX_RESPONSE_SIZE;
-use crate::core_manager::{ensure_app_storage, read_profile_file, write_file_secure, MihomoState};
+use crate::core_manager::{ensure_app_storage, read_profile_file, write_file_secure, CoreState};
 use zephyr_core::config::sanitizer::validate_path_within_dir;
 
 use super::prism_data_dir;
@@ -48,7 +48,7 @@ static COMBINED_REBUILD_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Snapshot of the non-`.prism.yaml` inputs (active profile file, override
 /// files and `meta.json`, and effective `GlobalPreferences`) used by the last
-/// confirmed combined rebuild. Compared on `start_core` reuse (off `MihomoState`)
+/// confirmed combined rebuild. Compared on `start_core` reuse (off `CoreState`)
 /// so external file edits or `patch_settings` changes never skip a required rebuild.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CombinedInputSnapshot {
@@ -392,7 +392,7 @@ pub(crate) fn clear_combined_rebuild_confirmed() {
 /// confirmed full combined Prism + overrides build active with matching rule
 /// annotations and no unconfirmed reload in flight.
 ///
-/// Lock-free (pure atomic reads) so callers holding `MihomoState` can query it
+/// Lock-free (pure atomic reads) so callers holding `CoreState` can query it
 /// safely without lock-ordering issues.
 #[must_use]
 pub(crate) fn is_combined_rebuild_confirmed_for_core(
@@ -574,117 +574,8 @@ pub(crate) struct ZephyrPrismHost {
 }
 
 impl ZephyrPrismHost {
-    const MAX_HTTP_STATUS_LINE: usize = 8192;
-
     pub(crate) const fn new(app: tauri::AppHandle) -> Self {
         Self { app }
-    }
-
-    /// Establish the connection before publishing a candidate, without sending it.
-    fn connect_reload(port: u16) -> Result<std::net::TcpStream, String> {
-        let stream = std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            std::time::Duration::from_secs(2),
-        )
-        .map_err(|error| format!("Reload could not reach the core before dispatch: {error}"))?;
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .ok();
-        stream
-            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
-            .ok();
-        Ok(stream)
-    }
-
-    /// Synchronous HTTP PUT on the prepared local connection. Once the file has
-    /// been saved, transport failure means an unknown reload rather than a
-    /// failed file write, so extension callers still update their saved output.
-    fn http_put(
-        mut stream: std::net::TcpStream,
-        port: u16,
-        body: &str,
-        bearer: &str,
-    ) -> Option<u16> {
-        use std::io::{Read as _, Write as _};
-
-        let auth_header = if bearer.is_empty() {
-            String::new()
-        } else {
-            format!("Authorization: Bearer {bearer}\r\n")
-        };
-
-        let request = format!(
-            "PUT /configs?force=true HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\
-             {auth_header}\
-             \r\n\
-             {body}",
-            body.len()
-        );
-
-        if stream.write_all(request.as_bytes()).is_err() {
-            return None;
-        }
-
-        // Read response status line (first line only)
-        let mut buf = [0u8; 256];
-        let mut response = Vec::new();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() || response.len() >= Self::MAX_HTTP_STATUS_LINE + 2 {
-                return None;
-            }
-            stream.set_read_timeout(Some(remaining)).ok()?;
-            match stream.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => response.extend_from_slice(buf.get(..n).unwrap_or_default()),
-            }
-            // Stop after we have the status line
-            if response.windows(2).any(|w| w == b"\r\n") {
-                break;
-            }
-        }
-
-        Self::parse_http_status(&response)
-    }
-
-    fn parse_http_status(response: &[u8]) -> Option<u16> {
-        // A truncated status line cannot confirm whether a reload completed.
-        let end = response.windows(2).position(|pair| pair == b"\r\n")?;
-        if end > Self::MAX_HTTP_STATUS_LINE {
-            return None;
-        }
-        let line = std::str::from_utf8(response.get(..end)?).ok()?;
-        if line.contains(['\r', '\n']) {
-            return None;
-        }
-        // Reject malformed status lines: require exactly "HTTP/<digit>.<digit>".
-        // This rejects "HTTP/ 200 OK", "HTTP/nonsense 200 OK", "HTTP/1.",
-        // "HTTP/1.1junk", etc.
-        let mut parts = line.split_whitespace();
-        let version = parts.next().unwrap_or("");
-        let vb = version.as_bytes();
-        if !(version.starts_with("HTTP/")
-            && vb.len() == 8
-            && vb.get(5).is_some_and(u8::is_ascii_digit)
-            && vb.get(6) == Some(&b'.')
-            && vb.get(7).is_some_and(u8::is_ascii_digit))
-        {
-            return None;
-        }
-        parts.next().and_then(|tok| {
-            // Reject malformed status tokens: the token must be exactly
-            // three ASCII digits (e.g. "204", not "0200" or "7").
-            if tok.len() == 3 && tok.bytes().all(|b| b.is_ascii_digit()) {
-                tok.parse::<u16>().ok()
-            } else {
-                None
-            }
-        })
     }
 }
 
@@ -837,11 +728,15 @@ impl PrismHost for ZephyrPrismHost {
 
     fn read_running_config(&self) -> Result<String, String> {
         let paths = ensure_app_storage(&self.app)?;
-        std::fs::read_to_string(paths.core_dir.join("run_config.yaml"))
-            .map_err(|e| format!("Failed to read running config: {e}"))
+        let input = std::fs::read_to_string(paths.core_dir.join("run_config.yaml"))
+            .map_err(|e| format!("Failed to read running config: {e}"))?;
+        super::pipeline::record_script_input(&self.app, &input);
+        Ok(input)
     }
 
     fn apply_config(&self, config: &str) -> Result<ApplyStatus, String> {
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::kernel::reload::require_ordinary_writer(&self.app, None)?;
         let _runtime_epoch = super::pipeline::RuntimeWriteEpoch::enter();
         let paths = ensure_app_storage(&self.app)?;
         let run_config_path = paths.core_dir.join("run_config.yaml");
@@ -937,6 +832,7 @@ impl PrismHost for ZephyrPrismHost {
         // means no core is running: the file is still written, but
         // without the injection and without a reload (see below).
         let endpoint: Option<(u16, String)>;
+        let dns;
         let config_to_write: &str = match serde_yaml::from_str::<serde_yaml::Value>(config) {
             Ok(mut value) => {
                 // The full import sanitizer, not just the control-plane
@@ -954,7 +850,7 @@ impl PrismHost for ZephyrPrismHost {
                 // config on disk, exactly as the pipeline path does.
                 // Best-effort — if the file cannot be read or parsed,
                 // the path simply stays stripped, as today.
-                if let Ok(before_text) = self.read_running_config() {
+                if let Ok(before_text) = std::fs::read_to_string(&run_config_path) {
                     if let Ok(before) = serde_yaml::from_str::<serde_yaml::Value>(&before_text) {
                         restore_unchanged_provider_paths_yaml(&mut value, &modified, &before);
                     }
@@ -981,7 +877,7 @@ impl PrismHost for ZephyrPrismHost {
                     );
                 }
                 endpoint = {
-                    let state = self.app.state::<MihomoState>();
+                    let state = self.app.state::<CoreState>();
                     let lock =
                         lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
                     lock.last_port()
@@ -1007,6 +903,9 @@ impl PrismHost for ZephyrPrismHost {
                         crate::speed_test::inject_for_runtime(target);
                     });
                 }
+                #[cfg(any(windows, target_os = "macos"))]
+                crate::kernel::reload::require_closed_device(target)?;
+                dns = crate::kernel::state::EffectiveDns::read(target, false);
                 match serde_yaml::to_string(&value) {
                     Ok(text) => {
                         filtered = text;
@@ -1044,7 +943,22 @@ impl PrismHost for ZephyrPrismHost {
             endpoint
                 .as_ref()
                 .filter(|(port, _)| *port != 0)
-                .map(|(port, _)| Self::connect_reload(*port))
+                .map(|(port, secret)| {
+                    let (checked, report) = crate::kernel::preflight::Preflight::run(
+                        zephyr_kernel::ReloadSource::File(&run_config_path),
+                        zephyr_kernel::Canonical::Text(config_to_write),
+                    )?;
+                    let executor = crate::kernel::reload::ReloadExecutor::prepare(
+                        &self.app,
+                        &dns,
+                        *port,
+                        secret,
+                        zephyr_kernel::ReloadCause::Prism,
+                        &checked,
+                    )?;
+                    let stream = crate::kernel::reload::ReloadExecutor::connect_reload(*port)?;
+                    Ok::<_, String>((stream, executor, report, checked.into_projection()))
+                })
                 .transpose()?
         };
 
@@ -1087,7 +1001,7 @@ impl PrismHost for ZephyrPrismHost {
         }
         drop(compiled_sources);
 
-        let Some(connected_stream) = reload_stream else {
+        let Some((connected_stream, executor, report, projection)) = reload_stream else {
             set_current_apply_http_status(None);
             return Ok(ApplyStatus {
                 files_saved: true,
@@ -1097,10 +1011,6 @@ impl PrismHost for ZephyrPrismHost {
             });
         };
 
-        // Mihomo's PUT /configs expects a JSON body {"path": "..."} to reload
-        // from disk — NOT the raw YAML config. Sending raw YAML with
-        // Content-Type: application/json causes a silent 400 Bad Request.
-        let body = serde_json::json!({ "path": run_config_path.to_string_lossy() }).to_string();
         // Snapshot the live-state generation before the reload: the PUT
         // below can block for seconds, and a snapshot taken only after
         // it returns would include a TUN preference recorded in the
@@ -1130,7 +1040,7 @@ impl PrismHost for ZephyrPrismHost {
         let http_status_code = if let Some((port, secret)) = &endpoint {
             let diagnostics = crate::speed_test::ReloadGuard::acquire();
             let requested_instance = {
-                let state = self.app.state::<MihomoState>();
+                let state = self.app.state::<CoreState>();
                 let core = lock_best_effort(&state.0);
                 (core.last_port() == Some(*port) && core.last_secret() == secret)
                     .then(|| core.started_at())
@@ -1148,11 +1058,20 @@ impl PrismHost for ZephyrPrismHost {
                     restarted: false,
                 });
             }
-            let code = Self::http_put(connected_stream, *port, &body, secret);
+            let revision = crate::config_manager::next_reload_revision();
+            let code = executor.reload_blocking(connected_stream);
             if code.is_some_and(crate::network_coordinator::is_http_success) {
+                let mut candidate = crate::speed_test::route_from_config(config_to_write);
+                super::pipeline::attach_rebuild_source(
+                    &mut candidate,
+                    super::pipeline::profile_input(&self.app).as_ref(),
+                );
+                candidate.revision = Some(revision);
+                candidate.report = report;
+                candidate.set_projection(projection);
                 confirmation_accepted = crate::speed_test::confirm_listener(
                     &self.app,
-                    crate::speed_test::route_from_config(config_to_write),
+                    candidate,
                     *port,
                     secret,
                     requested_instance,
@@ -1272,7 +1191,11 @@ None => "Config saved. Failed to apply via core REST API (connection or response
     }
 
     fn notify(&self, event: PrismEvent) {
-        crate::backend_event::emit_to_main(&self.app, "prism-event", event);
+        crate::backend_event::emit_to_main(
+            &self.app,
+            "prism-event",
+            super::diagnostic::project(&event),
+        );
     }
 
     // -- Optional methods (override defaults) --------------------------------
@@ -1300,7 +1223,7 @@ None => "Config saved. Failed to apply via core REST API (connection or response
     fn list_profiles(&self) -> Result<Vec<ProfileInfo>, String> {
         let paths = ensure_app_storage(&self.app)?;
         let current = {
-            let state = self.app.state::<MihomoState>();
+            let state = self.app.state::<CoreState>();
             state
                 .0
                 .lock()
@@ -1348,7 +1271,7 @@ None => "Config saved. Failed to apply via core REST API (connection or response
     fn get_core_info(&self) -> Result<CoreInfo, String> {
         // One snapshot, so `is_running` and the connection details describe the
         // same core instance. The TUN-mode check runs after the lock is released.
-        let state = self.app.state::<MihomoState>();
+        let state = self.app.state::<CoreState>();
         let lock = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
         let started = lock.started_at().is_some();
         let has_process = lock.process().is_some();
@@ -1369,7 +1292,7 @@ None => "Config saved. Failed to apply via core REST API (connection or response
     }
 
     fn get_current_profile(&self) -> Option<String> {
-        let state = self.app.state::<MihomoState>();
+        let state = self.app.state::<CoreState>();
         let path = lock_best_effort(&state.0).last_config_path()?.to_owned();
         let stem = std::path::Path::new(&path)
             .file_stem()
@@ -1436,23 +1359,27 @@ None => "Config saved. Failed to apply via core REST API (connection or response
     fn validate_config(&self, config: &str) -> Result<bool, String> {
         let paths = ensure_app_storage(&self.app)?;
         let tmp_path = paths.core_dir.join("_prism_validate.yaml");
-        write_file_secure(&tmp_path, config)?;
-
         let exe = crate::core_manager::get_core_exe_path(&self.app)?;
-        let mut cmd = std::process::Command::new(&exe);
+        let kernel = zephyr_kernel::Kernel::default();
+        let spec = kernel
+            .launch(
+                &kernel.paths(&exe, &paths.core_dir),
+                zephyr_kernel::LaunchMode::ValidateFile(&tmp_path),
+                &[],
+            )
+            .map_err(|error| error.to_string())?;
+        let mut cmd = crate::kernel::launch::command(&spec);
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt as _;
             cmd.creation_flags(crate::core_manager::CREATE_NO_WINDOW);
         }
-        let output = cmd
-            .args(["-t", "-f"])
-            .arg(&tmp_path)
-            .output()
-            .map_err(|e| format!("Failed to run validation: {e}"))?;
-
+        write_file_secure(&tmp_path, config)?;
+        let output = cmd.output();
         let _ = std::fs::remove_file(&tmp_path);
-        Ok(output.status.success())
+        output
+            .map(|result| result.status.success())
+            .map_err(|e| format!("Failed to run validation: {e}"))
     }
 
     fn get_ssid(&self) -> Option<String> {
@@ -1593,36 +1520,6 @@ mod tests {
         let explicit =
             runtime_rules("<<: {rules: ['MATCH,REJECT']}\nrules: ['MATCH,DIRECT']\n").unwrap();
         assert_eq!(explicit, direct);
-    }
-
-    #[test]
-    fn reload_confirmation_requires_a_complete_http_status_line() {
-        let oversized = format!(
-            "HTTP/1.1 204 {}\r\n",
-            "x".repeat(ZephyrPrismHost::MAX_HTTP_STATUS_LINE)
-        );
-        assert_eq!(
-            ZephyrPrismHost::parse_http_status(oversized.as_bytes()),
-            None
-        );
-        assert_eq!(
-            ZephyrPrismHost::parse_http_status(b"HTTP/1.1 204 No Content\r\n\r\n"),
-            Some(204)
-        );
-        for response in [
-            "HTTP/1.1 204",
-            "HTTP/1.1 204 No Content\r",
-            "HTTP/1.1 204 No Content\n",
-            "HTTP/nonsense 204 No Content\r\n",
-            "HTTP/1.1 0204 No Content\r\n",
-            "HTTP/1.1 204 No Content\nX-Test: value\r\n",
-            "HTTP/1.1 204 No Content\rX-Test: value\r\n",
-        ] {
-            assert_eq!(
-                ZephyrPrismHost::parse_http_status(response.as_bytes()),
-                None
-            );
-        }
     }
 
     fn file_provider_yaml(path: &str) -> serde_yaml::Value {

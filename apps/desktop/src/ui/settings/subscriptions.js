@@ -8,12 +8,11 @@
  * @module ui/settings/subscriptions
  */
 
-import {
-    invoke,
-    getConfig,
-    restartCore,
-    abortLatencyTests,
-} from '../../api.js';
+import { invoke, abortLatencyTests } from '../../api.js';
+import { inactiveKernelEditor, inactiveKernelRun } from '../kernel/inactive.js';
+import { profileEvidence } from '../kernel/profile-evidence.js';
+import { getConfig, restartCore } from '../../kernel-client.js';
+import { covers } from '../../kernel-client/session.js';
 import { switchToConfig, postRestartRecovery, restartedProfile, persistActiveConfig } from '../lifecycle.js';
 import { beginProfileRename, currentProfile, followProfileName, isMinimalConfigRunning, noteProfileRenamed, profileRenamesSettled } from '../active-profile.js';
 import { noteKnownSelection, renameKnownSelection } from '../known-selection.js';
@@ -38,6 +37,7 @@ import { validateHttpUrl } from '../../utils/url-validate.js';
 import * as prism from '../prism.js';
 import { dialogLeave } from '../dialog-motion.js';
 import { queueSmartConfigWrite } from './auto-switch.js';
+import { subscriptionReport } from './subscription-report.js';
 import { subDownloadSlot } from './sub-download-gate.js';
 import { classifyRuleBinding, setRuleBinding } from './profile-rule-binding.js';
 import { syncTablist } from '../tablist-keys.js';
@@ -1178,7 +1178,7 @@ function refocusRedrawnOpener(opener, dialog) {
 
 /**
  * Show the edit panel for a subscription.
- * @param {{name: string, url_display?: string | null, last_updated?: number | null, auto_update_interval?: number | null, user_agent?: string | null, allow_private_network?: boolean | null}} configInfo
+ * @param {{name: string, url_display?: string | null, last_updated?: number | null, auto_update_interval?: number | null, user_agent?: string | null, allow_private_network?: boolean | null, fetch_as?: 'auto' | 'clashOnly' | 'clashAndSingBox'}} configInfo
  */
 async function showEditPanel(configInfo) {
     const t = (/** @type {Record<string, any>} */ (translations))[appStore.get('currentLang')] || {};
@@ -1192,6 +1192,8 @@ async function showEditPanel(configInfo) {
     let savedResolvedUA = configInfo.user_agent || '';
     const currentUA = savedResolvedUA;
 
+    /** @type {string} */
+    let currentFetchAs = configInfo.fetch_as ?? 'auto';
     // Per-subscription "allow local network addresses" (stored in metadata).
     let currentAllowPrivate = configInfo.allow_private_network === true;
 
@@ -1251,7 +1253,7 @@ async function showEditPanel(configInfo) {
     // Escape all translation strings for XSS safety
     // eslint-disable-next-line no-unsanitized/property -- values escaped via escapeHtml() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
     modal.innerHTML = `
-        <div class="glass-card dialog-card w-[440px] p-6 space-y-5">
+        <div class="glass-card dialog-card w-[440px] max-h-[92vh] overflow-y-auto p-6 space-y-5">
             <div class="flex items-center justify-between">
                 <h3 class="dialog-title">${escapeHtml(t.editSubscription || 'Edit Subscription')}</h3>
                 <button id="edit-modal-close" class="dialog-close" aria-label="${escapeHtml(t.close || 'Close')}">
@@ -1291,6 +1293,14 @@ async function showEditPanel(configInfo) {
                         </select>
                     </div>
                     <p class="edit-field-hint">${escapeHtml(tr('editUAHint'))}</p>
+                </div>
+                <div class="flex flex-col gap-1.5">
+                    <label for="edit-fetch-as" class="text-xs font-medium text-[var(--text-muted)]">${escapeHtml(t.subscriptionFetchAs || tr('subscriptionFetchAs'))}</label>
+                    <select id="edit-fetch-as" class="form-control form-control-md">
+                        <option value="auto">${escapeHtml(t.subscriptionFetchAuto || tr('subscriptionFetchAuto'))}</option>
+                        <option value="clashOnly">${escapeHtml(t.subscriptionFetchClashOnly || tr('subscriptionFetchClashOnly'))}</option>
+                        <option value="clashAndSingBox">${escapeHtml(t.subscriptionFetchBoth || tr('subscriptionFetchBoth'))}</option>
+                    </select>
                 </div>
                 <div class="flex flex-col gap-1.5">
                     <span id="edit-auto-update-label" class="text-xs font-medium text-[var(--text-muted)]">${escapeHtml(t.autoUpdateInterval || 'Auto Update')}</span>
@@ -1334,6 +1344,8 @@ async function showEditPanel(configInfo) {
     // Set input value via DOM property (safe from XSS — no innerHTML interpolation)
     const editNameInput = /** @type {HTMLInputElement} */ (modal.querySelector('#edit-name'));
     if (editNameInput) editNameInput.value = currentStem;
+    const fetchAsInput = /** @type {HTMLSelectElement | null} */ (modal.querySelector('#edit-fetch-as'));
+    if (fetchAsInput) fetchAsInput.value = currentFetchAs;
     const privateNetworkInput = /** @type {HTMLInputElement | null} */ (modal.querySelector('#edit-private-network'));
     const privateNetworkWarning = /** @type {HTMLElement | null} */ (modal.querySelector('#edit-private-network-warning'));
     if (privateNetworkInput) {
@@ -1418,9 +1430,14 @@ async function showEditPanel(configInfo) {
     });
     activeEditUADropdown = uaDropdown;
 
+    // A delayed callback belongs only to this panel, even if Edit reopens.
+    const focusTimer = setTimeout(() => {
+        if (editNameInput?.isConnected && !isClosing) editNameInput.focus();
+    }, 100);
     const closeModal = () => {
         if (isClosing || isSaving) return;
         isClosing = true;
+        clearTimeout(focusTimer);
         stopNextUpdate();
         uaDropdown?.dispose();
         activeEditDropdown = null;
@@ -1443,7 +1460,7 @@ async function showEditPanel(configInfo) {
         },
     });
     // Closed before the first frame: never arm the trap for a removed modal.
-    requestAnimationFrame(() => { if (!isClosing) trap.activate(); });
+    requestAnimationFrame(() => { if (!isClosing && modal.isConnected) trap.activate(); });
     modal.addEventListener('keydown', (e) => {
         const target = /** @type {HTMLElement} */ (e.target);
         if (e.key === 'Enter' && target instanceof HTMLInputElement && target.type !== 'checkbox' && !e.isComposing) {
@@ -1523,6 +1540,12 @@ async function showEditPanel(configInfo) {
             if (newAllowPrivate !== currentAllowPrivate) {
                 await invoke(COMMANDS.UPDATE_SUBSCRIPTION_PRIVATE_NETWORK, { name: configInfo.name, allow: newAllowPrivate });
                 currentAllowPrivate = newAllowPrivate;
+                anyWriteCommitted = true;
+            }
+            const newFetchAs = fetchAsInput?.value || currentFetchAs;
+            if (newFetchAs !== currentFetchAs) {
+                await invoke(COMMANDS.UPDATE_SUBSCRIPTION_FETCH_AS, { name: configInfo.name, mode: newFetchAs });
+                currentFetchAs = newFetchAs;
                 anyWriteCommitted = true;
             }
             // Save per-subscription UA only if the selection actually changed
@@ -1617,9 +1640,6 @@ async function showEditPanel(configInfo) {
             showNotification(String(err), 'error');
         }
     });
-
-    // Focus name input
-    setTimeout(() => document.getElementById('edit-name')?.focus(), 100);
 }
 
 /**
@@ -1928,7 +1948,7 @@ export function initSubscriptionSettings({
      * Show a context menu anchored at (x, y) for the given subscription card.
      *
      * @param {MouseEvent} e
-     * @param {{ name: string, url_display?: string | null, last_updated?: number | null, auto_update_interval?: number | null, user_agent?: string | null, allow_private_network?: boolean | null }} configInfo
+     * @param {{ name: string, url_display?: string | null, last_updated?: number | null, auto_update_interval?: number | null, user_agent?: string | null, allow_private_network?: boolean | null, fetch_as?: 'auto' | 'clashOnly' | 'clashAndSingBox' }} configInfo
      * @param {HTMLElement|null} [keyboardSource]
      */
     const showSubscriptionContextMenu = async (e, configInfo, keyboardSource = null) => {
@@ -1999,7 +2019,7 @@ export function initSubscriptionSettings({
             if (!current) return;
             removeContextMenu();
             resolveFocusTarget()?.focus({ preventScroll: true });
-            void showEditPanel({ name, url_display: current.url_display, last_updated: current.last_updated, auto_update_interval: current.auto_update_interval, user_agent: current.user_agent, allow_private_network: current.allow_private_network });
+            void showEditPanel({ name, url_display: current.url_display, last_updated: current.last_updated, auto_update_interval: current.auto_update_interval, user_agent: current.user_agent, allow_private_network: current.allow_private_network, fetch_as: current.fetch_as });
         });
         menuScroll.appendChild(editItem);
 
@@ -2370,6 +2390,7 @@ export function initSubscriptionSettings({
     // ---- Config management (renderConfigs) ----
     /** @type {number} Render revision — incremented to invalidate stale in-flight renders */
     let _renderRev = 0;
+    const evidence = profileEvidence();
 
     /** @type {Promise<void>} Order saves run one after another (Alt+arrow repeats). */
     let _orderSaveQueue = Promise.resolve();
@@ -2562,6 +2583,8 @@ export function initSubscriptionSettings({
         }
 
         const currentConfig = currentProfile(cfgSettings, 'config.yaml');
+        // The last selection stays marked even when no profile is running.
+        const stopped = inactiveKernelRun(appStore.get('kernelInfo')) === null;
         const customArgs = cfgSettings.custom_args || [];
         // A move still being saved wins over the order on disk.
         const configOrder = _pendingOrder || (_orderSaves === orderSavesAtStart ? null : _lastSavedOrder) || cfgSettings.config_order || [];
@@ -2583,6 +2606,7 @@ export function initSubscriptionSettings({
         const focusedBefore = focusedCardControl();
         // An Add still downloading keeps its placeholder below the cards.
         const pendingAdds = [...configsList.querySelectorAll(':scope > .sub-card-pending')];
+        evidence.reset();
         configsList.replaceChildren();
 
         // Mouse-based drag reorder (HTML5 DnD unreliable in Tauri WebView)
@@ -2910,7 +2934,7 @@ export function initSubscriptionSettings({
             editBtn.setAttribute('aria-label', `${t.editSubscription || 'Edit'}: ${displayName}`);
             editBtn.onclick = (e) => {
                 e.stopPropagation();
-                void showEditPanel({ name, url_display: configInfo.url_display, last_updated: configInfo.last_updated, auto_update_interval: configInfo.auto_update_interval, user_agent: configInfo.user_agent, allow_private_network: configInfo.allow_private_network });
+                void showEditPanel({ name, url_display: configInfo.url_display, last_updated: configInfo.last_updated, auto_update_interval: configInfo.auto_update_interval, user_agent: configInfo.user_agent, allow_private_network: configInfo.allow_private_network, fetch_as: configInfo.fetch_as });
             };
             // Local files get the pencil too (rename, or attach a link); the context menu already offered it.
             actions.appendChild(editBtn);
@@ -3043,6 +3067,10 @@ export function initSubscriptionSettings({
 
             const switchConfig = async () => {
                 if (isCurrent || appStore.get('isNetworkUpdating')) return;
+                if (configInfo.metadata_unavailable) {
+                    showNotification(t.subMetadataUnavailable, 'error');
+                    return;
+                }
 
                 appStore.set('isNetworkUpdating', true);
                 item.classList.add('opacity-50', 'pointer-events-none');
@@ -3094,6 +3122,25 @@ export function initSubscriptionSettings({
             row.appendChild(left);
             row.appendChild(actions);
             item.appendChild(row);
+
+            if (configInfo.metadata_unavailable) {
+                const warning = document.createElement('p');
+                warning.className = 'sub-metadata-warning mt-2 text-xs text-amber-500';
+                warning.textContent = t.subMetadataUnavailable;
+                item.appendChild(warning);
+            } else if (configInfo.url_display && configInfo.graft) {
+                const report = subscriptionReport(configInfo.graft);
+                if (report) item.appendChild(report);
+            }
+
+            if (!configInfo.metadata_unavailable) {
+                const editor = isCurrent && !stopped ? null : inactiveKernelEditor(name, configInfo.kernel ?? null, () => {
+                    invalidateConfigsCache();
+                    void renderConfigs(true);
+                });
+                evidence.add(item, configInfo, editor);
+                if (editor) item.appendChild(editor);
+            }
 
             // SubInfo (Traffic usage)
             if (configInfo.sub_info) {
@@ -3265,6 +3312,24 @@ export function initSubscriptionSettings({
         redrawForChange(false);
     });
 
+    // An override can keep the current run unchanged across a default edit.
+    let lastDefault = appStore.get('kernelInfo')?.default;
+    let lastRun = inactiveKernelRun(appStore.get('kernelInfo'));
+    const stopWatchingKernel = appStore.watchEach('kernelInfo', info => {
+        const next = info?.default;
+        const run = inactiveKernelRun(info);
+        const sameRun = run === lastRun || (run && lastRun && covers(run, lastRun) && covers(lastRun, run));
+        const defaultChanged = next?.kind && (next.kind !== lastDefault?.kind || next.flavor !== lastDefault?.flavor);
+        if (!defaultChanged && sameRun) return;
+        lastRun = run;
+        if (next?.kind) lastDefault = next;
+        evidence.reset();
+        configsList?.querySelectorAll('[data-kernel-evidence]').forEach(row => row.remove());
+        invalidateSettingsCache();
+        invalidateConfigsCache();
+        redrawForChange(true);
+    });
+
     // Set module-level reference for use by showEditPanel
     moduleRenderConfigs = renderConfigs;
 
@@ -3280,9 +3345,11 @@ export function initSubscriptionSettings({
             cleanupMountedMenu();
             _configUpdatedUnsub();
             _subscriptionUpdatedUnsub();
+            stopWatchingKernel();
             clearInterval(_ageTimer);
             document.removeEventListener('visibilitychange', _onVisible);
             _pageShownObserver?.disconnect();
+            evidence.reset();
             // A card held mid-drag goes back and its floating copy goes away:
             // the listeners that would end the drag are removed next.
             cancelActiveDrag?.();

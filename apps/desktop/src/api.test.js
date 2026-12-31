@@ -9,16 +9,10 @@ import {
     setCoreReachable,
     getProxies,
     getProxiesMerged,
-    freshProxyRecords,
-    cachedProxyRecords,
-    expireProviderSnapshot,
-    providerSnapshot,
     clearProviderCache,
     SPECIAL_PROXY_NAMES,
     switchProxy,
     getConfig,
-    patchConfig,
-    reloadConfig,
     closeAllConnections,
     getConnections,
     closeConnection,
@@ -222,12 +216,14 @@ describe('API exports', () => {
         expect(typeof getConfig).toBe('function');
     });
 
-    it('exports patchConfig as async function', () => {
-        expect(typeof patchConfig).toBe('function');
+    it('keeps config patches behind host authorization', async () => {
+        expect(await import('./api.js')).not.toHaveProperty('patchConfig');
+        expect(await import('./kernel-client.js')).not.toHaveProperty('patchConfig');
     });
 
-    it('exports reloadConfig as async function', () => {
-        expect(typeof reloadConfig).toBe('function');
+    it('keeps file reloads behind host preflight', async () => {
+        expect(await import('./api.js')).not.toHaveProperty('reloadConfig');
+        expect(await import('./kernel-client.js')).not.toHaveProperty('reloadConfig');
     });
 
     it('exports closeAllConnections as async function', () => {
@@ -480,10 +476,11 @@ describe('switchProxy', () => {
         });
         vi.resetModules();
         const api = await import('./api.js');
+        await attachForSelection(api);
 
         const result = await api.switchProxy('GLOBAL', 'Auto');
         expect(result).toBe(true);
-        expect(invokeSpy).toHaveBeenCalledWith('switch_global_node', { name: 'Auto' });
+        expect(invokeSpy).toHaveBeenCalledWith('switch_global_node', { run, name: 'Auto' });
 
         // A user-defined group named "Global" uses the ordinary native lock.
         const fetchSpy = vi.fn().mockResolvedValue({ ok: true });
@@ -491,7 +488,7 @@ describe('switchProxy', () => {
         const otherResult = await api.switchProxy('Global', 'Node1');
         expect(otherResult).toBe(true);
         expect(fetchSpy).not.toHaveBeenCalled();
-        expect(invokeSpy).toHaveBeenCalledWith('switch_proxy_node', { group: 'Global', name: 'Node1', generation: 7 });
+        expect(invokeSpy).toHaveBeenCalledWith('switch_proxy_node', { run, group: 'Global', name: 'Node1', generation: 7 });
         expect(invokeSpy).toHaveBeenCalledTimes(3);
 
     });
@@ -565,13 +562,14 @@ describe('switchProxy', () => {
         });
         vi.resetModules();
         const api = await import('./api.js');
+        await attachForSelection(api);
 
         const fetchSpy = vi.fn();
         vi.stubGlobal('fetch', fetchSpy);
 
         const result = await api.switchProxy('GLOBAL', 'Auto');
         expect(result).toBe(false);
-        expect(invokeSpy).toHaveBeenCalledWith('switch_global_node', { name: 'Auto' });
+        expect(invokeSpy).toHaveBeenCalledWith('switch_global_node', { run, name: 'Auto' });
         // Never retried as a direct PUT: that would bypass the restore lock.
         expect(fetchSpy).not.toHaveBeenCalled();
 
@@ -588,8 +586,9 @@ describe('switchProxy', () => {
         vi.resetModules();
         try {
             const api = await import('./api.js');
+            await attachForSelection(api);
             expect(await api.switchProxyResult('Proxy', 'node')).toMatchObject({ ok: false, maybeApplied: unconfirmed });
-            expect(invokeSpy).toHaveBeenCalledWith('switch_proxy_node', { group: 'Proxy', name: 'node', generation: 7 });
+            expect(invokeSpy).toHaveBeenCalledWith('switch_proxy_node', { run, group: 'Proxy', name: 'node', generation: 7 });
             expect(fetch).not.toHaveBeenCalled();
         } finally { vi.unstubAllGlobals(); vi.resetModules(); }
     });
@@ -603,8 +602,9 @@ describe('switchProxy', () => {
         vi.resetModules();
         try {
             const api = await import('./api.js');
+            await attachForSelection(api);
             await expect(api.switchProxy('Proxy', 'node')).rejects.toMatchObject({ name: 'ApiError', status: 400 });
-            expect(bridge).toHaveBeenCalledWith('switch_proxy_node', { group: 'Proxy', name: 'node', generation: 7 });
+            expect(bridge).toHaveBeenCalledWith('switch_proxy_node', { run, group: 'Proxy', name: 'node', generation: 7 });
         } finally { vi.unstubAllGlobals(); vi.resetModules(); }
     });
 
@@ -750,23 +750,94 @@ describe('switchProxy', () => {
         expect((await other).ok).toBe(true);
     });
 
+    const run = { session: 'local', instance: 2, apply: 1 };
+    const session = {
+        info: { kind: 'mihomo', native: false, runtimeUnconfirmed: false, run,
+            caps: { kind: 'mihomo', control: 'ClashMihomo' }, evidence: { level: 'applied' } },
+        facts: {}, activeConfig: 'b.yaml', controller: { port: 9091, secret: 's' },
+    };
+
+    async function attachForSelection(api) {
+        const bridge = globalThis.__TAURI_INTERNALS__.invoke;
+        bridge.mockResolvedValueOnce(session);
+        await api.refreshKernelSession();
+        bridge.mockClear();
+    }
+
+    it('rejects desktop selection before an authorized session has been published', async () => {
+        const invoke = vi.fn();
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+        vi.resetModules();
+        const api = await import('./api.js');
+        for (const group of ['Proxy', 'GLOBAL']) {
+            await expect(api.switchProxyResult(group, 'node')).resolves.toMatchObject({ ok: false, reason: api.SWITCH_BUSY });
+        }
+        expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])('rechecks a failed start before releasing writes (survived=%s)', async (survived) => {
+        const invoke = vi.fn();
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+        vi.resetModules();
+        const api = await import('./api.js');
+        await attachForSelection(api);
+        const stopped = {
+            info: { ...session.info, run: null, evidence: { level: 'stopped' } },
+            facts: {}, controller: null,
+        };
+        let reply;
+        invoke.mockRejectedValueOnce(new Error('start failed'))
+            .mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+        const pending = api.restartCore('c.yaml');
+        await vi.waitFor(() => expect(reply).toBeTypeOf('function'));
+        expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual(['start_core', 'get_kernel_session']);
+        expect(api.bundledWriteRun()).toBeNull();
+        reply(survived ? session : stopped);
+        await expect(pending).rejects.toThrow('start failed');
+        expect(api.bundledWriteRun()).toEqual(survived ? run : null);
+        expect(api.currentKernelSession()?.activeConfig).toBe(survived ? 'b.yaml' : null);
+    });
+
+    it('leaves a newer receipt read in charge when an older start fails late', async () => {
+        const invoke = vi.fn();
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+        vi.resetModules();
+        const api = await import('./api.js');
+        await attachForSelection(api);
+        let rejectOld, finish;
+        const next = { ...run, instance: 3 };
+        invoke.mockImplementationOnce(() => new Promise((_, reject) => { rejectOld = reject; }))
+            .mockResolvedValueOnce({ run: next })
+            .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+        const old = api.restartCore('a.yaml');
+        const recent = api.restartCore('c.yaml');
+        await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+        rejectOld(new Error('superseded'));
+        await expect(old).rejects.toThrow('superseded');
+        finish({ ...session, activeConfig: 'c.yaml', info: { ...session.info, run: next } });
+        await expect(recent).resolves.toMatchObject({ active_config: 'c.yaml' });
+        expect(api.bundledWriteRun()).toEqual(next);
+        expect(invoke).toHaveBeenCalledTimes(3);
+    });
+
     it('drops a switch still waiting when the core restarts', async () => {
         let finishSwitch = () => {};
         vi.stubGlobal('__TAURI_INTERNALS__', {
             invoke: vi.fn(async (command) => command === 'switch_proxy_node'
                 ? new Promise((resolve) => { finishSwitch = () => resolve(undefined); })
-                : command === 'speed_test_ready_generation' ? 7 : { port: 9091, secret: 's', active_config: 'b.yaml' }),
+                : command === 'speed_test_ready_generation' ? 7 : command === 'get_kernel_session' ? session : { run }),
             transformCallback: vi.fn(),
         });
         vi.resetModules();
         const api = await import('./api.js');
+        await attachForSelection(api);
         const bridge = globalThis.__TAURI_INTERNALS__.invoke;
         const first = api.switchProxyResult('Proxy', 'node-a.example');
         const waiting = api.switchProxyResult('Proxy', 'node-b.example');
-        await vi.waitFor(() => expect(bridge).toHaveBeenCalledWith('switch_proxy_node', { group: 'Proxy', name: 'node-a.example', generation: 7 }));
+        await vi.waitFor(() => expect(bridge).toHaveBeenCalledWith('switch_proxy_node', { run, group: 'Proxy', name: 'node-a.example', generation: 7 }));
         await api.restartCore('b.yaml');
         finishSwitch();
-        expect((await first).ok).toBe(true);
+        expect(await first).toMatchObject({ ok: false, maybeApplied: true, reason: api.SWITCH_BUSY });
         expect(await waiting).toMatchObject({ ok: false, reason: api.SWITCH_BUSY });
         expect(bridge.mock.calls.filter(([command]) => command === 'switch_proxy_node')).toHaveLength(1);
         vi.unstubAllGlobals();
@@ -779,23 +850,25 @@ describe('switchProxy', () => {
         vi.stubGlobal('__TAURI_INTERNALS__', {
             invoke: vi.fn((command) => command === 'speed_test_ready_generation' ? Promise.resolve(7) : new Promise((resolve) => {
                 if (command === 'switch_proxy_node') finishSwitch = () => resolve(undefined);
+                else if (command === 'get_kernel_session') resolve(session);
                 else finishStart = resolve;
             })),
             transformCallback: vi.fn(),
         });
         vi.resetModules();
         const api = await import('./api.js');
+        await attachForSelection(api);
         const bridge = globalThis.__TAURI_INTERNALS__.invoke;
         const first = api.switchProxyResult('Proxy', 'node-a.example');
         const waiting = api.switchProxyResult('Proxy', 'node-b.example');
-        await vi.waitFor(() => expect(bridge).toHaveBeenCalledWith('switch_proxy_node', { group: 'Proxy', name: 'node-a.example', generation: 7 }));
+        await vi.waitFor(() => expect(bridge).toHaveBeenCalledWith('switch_proxy_node', { run, group: 'Proxy', name: 'node-a.example', generation: 7 }));
         const restart = api.restartCore('b.yaml');
         // Its turn comes before the restart has finished.
         finishSwitch();
-        expect((await first).ok).toBe(true);
+        expect(await first).toMatchObject({ ok: false, maybeApplied: true, reason: api.SWITCH_BUSY });
         expect(await waiting).toMatchObject({ ok: false, reason: api.SWITCH_BUSY });
         expect(bridge.mock.calls.filter(([command]) => command === 'switch_proxy_node')).toHaveLength(1);
-        finishStart({ port: 9091, secret: 's', active_config: 'b.yaml' });
+        finishStart({ run });
         await restart;
         vi.unstubAllGlobals();
     });
@@ -882,7 +955,8 @@ describe('switchProxy', () => {
         let finishStart = () => {};
         vi.stubGlobal('__TAURI_INTERNALS__', {
             invoke: vi.fn((command) => command === 'speed_test_ready_generation'
-                ? Promise.resolve(7) : new Promise((resolve) => { finishStart = resolve; })),
+                ? Promise.resolve(7) : command === 'get_kernel_session' ? Promise.resolve(session)
+                    : new Promise((resolve) => { finishStart = resolve; })),
             transformCallback: vi.fn(),
         });
         vi.resetModules();
@@ -892,7 +966,7 @@ describe('switchProxy', () => {
         // Made while the restart runs, with no switch ahead of it.
         expect(await api.switchProxyResult('Proxy', 'node-a.example')).toMatchObject({ ok: false, reason: api.SWITCH_BUSY });
         expect(fetch).not.toHaveBeenCalled();
-        finishStart({ port: 9091, secret: 's', active_config: 'b.yaml' });
+        finishStart({ run });
         await restart;
         vi.unstubAllGlobals();
     });
@@ -962,6 +1036,7 @@ describe('switchProxy', () => {
         vi.stubGlobal('__TAURI_INTERNALS__', { invoke: invokeSpy, transformCallback: vi.fn() });
         vi.resetModules();
         const api = await import('./api.js');
+        await attachForSelection(api);
         const a = await api.switchProxyResult('GLOBAL', 'node-a.example');
         expect(a.ok).toBe(true);
         // Refused by the backend: the core did not switch.
@@ -989,11 +1064,12 @@ describe('switchProxy', () => {
         vi.stubGlobal('fetch', request);
         vi.resetModules();
         const api = await import('./api.js');
+        await attachForSelection(api);
         try {
             const result = await api.switchProxyResult('GLOBAL', 'selected-node', { skipIfCurrent: true });
             expect(result).toMatchObject({ ok: true, selectionUnchanged: alreadyCurrent });
             expect(result.unchanged).not.toBe(true);
-            expect(invokeSpy).toHaveBeenCalledWith('switch_global_node', { name: 'selected-node' });
+            expect(invokeSpy).toHaveBeenCalledWith('switch_global_node', { run, name: 'selected-node' });
             expect(request).not.toHaveBeenCalled();
         } finally { vi.unstubAllGlobals(); }
     });
@@ -1007,6 +1083,7 @@ describe('switchProxy', () => {
         vi.resetModules();
         try {
             const api = await import('./api.js');
+            await attachForSelection(api);
             await expect(api.switchProxyResult('Proxy', 'node')).resolves.toMatchObject({ ok: false, reason: api.SWITCH_BUSY, maybeApplied: false });
         } finally { vi.unstubAllGlobals(); vi.resetModules(); }
     });
@@ -1025,6 +1102,7 @@ describe('switchProxy', () => {
         vi.resetModules();
         try {
             const api = await import('./api.js');
+            await attachForSelection(api);
             const result = await api.switchProxyResult('Proxy', 'selected-node', { skipIfCurrent: true });
             expect(result.ok).toBe(!busy);
             if (busy) expect(result.reason).toBe(api.SWITCH_BUSY);
@@ -1047,6 +1125,7 @@ describe('switchProxy', () => {
         vi.resetModules();
         try {
             const api = await import('./api.js');
+            await attachForSelection(api);
             const result = await api.switchProxyResult('Proxy', 'selected-node', { skipIfCurrent: true });
             expect(result.ok).toBe(!changed);
             if (changed) expect(result.reason).toBe(api.SWITCH_BUSY);
@@ -1063,6 +1142,7 @@ describe('switchProxy', () => {
         vi.resetModules();
         try {
             const api = await import('./api.js');
+            await attachForSelection(api);
             const beforeSend = vi.fn();
             const result = await api.switchProxyResult('Proxy', 'selected-node', {
                 skipIfCurrent: true, prepare: async () => { generation = 9; }, beforeSend,
@@ -1239,45 +1319,6 @@ describe('getConfig', () => {
 
         const result = await getConfig();
         expect(result).toEqual(mockConfig);
-        vi.unstubAllGlobals();
-    });
-});
-
-describe('patchConfig', () => {
-    it('returns true on success', async () => {
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true }));
-
-        const result = await patchConfig({ mode: 'rule' });
-        expect(result).toBe(true);
-        vi.unstubAllGlobals();
-    });
-
-    it('throws ApiError on failure', async () => {
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-            ok: false,
-            status: 500,
-            statusText: 'Internal Server Error',
-        }));
-
-        await expect(patchConfig({ mode: 'rule' })).rejects.toThrow();
-        vi.unstubAllGlobals();
-    });
-});
-
-describe('reloadConfig', () => {
-    it('returns true on success', async () => {
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true }));
-
-        const result = await reloadConfig();
-        expect(result).toBe(true);
-        vi.unstubAllGlobals();
-    });
-
-    it('returns false on network error', async () => {
-        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Network error')));
-
-        const result = await reloadConfig();
-        expect(result).toBe(false);
         vi.unstubAllGlobals();
     });
 });
@@ -1509,6 +1550,30 @@ describe('testProxy', () => {
     });
 });
 
+// Provider access requires the same current capability receipt as production.
+// Keep the test's native generation replies separate from the session read.
+async function providerApi() {
+    const invoke = window.__TAURI_INTERNALS__?.invoke ?? vi.fn(async () => 7);
+    const session = {
+        info: {
+            kind: 'mihomo', native: false, runtimeUnconfirmed: false,
+            run: { session: 'fixtures', instance: 1, apply: 1 },
+            caps: { kind: 'mihomo', control: 'ClashMihomo', proxyProvidersApi: true,
+                providerHealthcheck: true, delayAcceptsHttpUrl: true },
+            evidence: { level: 'applied' },
+        },
+        facts: {}, controller: { port: 9090, secret: 'fixture' },
+    };
+    vi.stubGlobal('__TAURI_INTERNALS__', {
+        invoke: (command, ...args) => command === 'get_kernel_session' ? Promise.resolve(session) : invoke(command, ...args),
+        transformCallback: vi.fn(),
+    });
+    vi.resetModules();
+    const api = await import('./api.js');
+    expect(await api.refreshKernelSession()).not.toBeNull();
+    return api;
+}
+
 describe('proxy reads used by serialized actions', () => {
     afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
@@ -1552,7 +1617,7 @@ describe('proxy reads used by serialized actions', () => {
         }));
         vi.resetModules();
         try {
-            const api = await import('./api.js');
+            const api = await providerApi();
             await expect(api.getProxyRecord('node')).rejects.toMatchObject({ name: 'ProxyConfigurationPending' });
         } finally { vi.unstubAllGlobals(); vi.resetModules(); }
     });
@@ -1571,7 +1636,7 @@ describe('proxy reads used by serialized actions', () => {
         }));
         vi.resetModules();
         try {
-            const api = await import('./api.js');
+            const api = await providerApi();
             const expected = state === 'stable' ? { status: 404 }
                 : { name: state === 'aborted' ? 'AbortError' : 'ProxyConfigurationPending' };
             await expect(api.getProxyRecord('node', controller.signal)).rejects.toMatchObject(expected);
@@ -1579,6 +1644,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each(['.', '..', '%2E', 'node%2Fpart'])('reads the exact collection key for path-sensitive node %s', async (name) => {
+        vi.resetModules();
         const api = await import('./api.js');
         api.clearProviderCache();
         const record = { name, type: 'Shadowsocks' };
@@ -1596,7 +1662,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each([false, true])('reads path-sensitive provider names exactly and rejects duplicates: %s', async (duplicate) => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         const record = { name: '.', type: 'Shadowsocks' };
         const providers = { first: { proxies: [record] }, ...(duplicate ? { second: { proxies: [record] } } : {}) };
@@ -1609,7 +1675,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it('shares a miss cooldown across different latency targets', async () => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         const request = vi.fn(async (url) => new URL(String(url)).pathname === '/providers/proxies'
             ? new Response('{"providers":{}}') : new Response('', { status: 404 }));
@@ -1619,7 +1685,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each([false, true])('backs off provider discovery failures with an expired cache: %s', async (warm) => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         let now = 0;
         let unavailable = !warm;
@@ -1644,7 +1710,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it('does not measure an unverified cached provider while failed discovery backs off', async () => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         let now = 0;
         let unavailable = false;
@@ -1667,7 +1733,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each([false, true])('revalidates provider identity before a selected node read or measurement (latency=%s)', async (latency) => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         let duplicate = false;
         const request = vi.fn(async (url) => {
@@ -1691,7 +1757,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it('does not retry a vanished provider route when forced discovery fails', async () => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         let vanished = false;
         let rediscovered = false;
@@ -1714,7 +1780,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each([false, true])('does not choose a provider by response order for duplicate names (reverse=%s)', async (reverse) => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         const entries = [['one', { proxies: [{ name: 'node' }] }], ['two', { proxies: [{ name: 'node' }] }]];
         if (reverse) entries.reverse();
@@ -1726,7 +1792,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each(['body', 'discovery', 'provider'])('cancels a node record during %s without later fallback requests', async (stage) => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         vi.useFakeTimers();
         const controller = new AbortController();
@@ -1779,7 +1845,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each([false, true])('refreshes a cached provider route after a node moves (latency=%s)', async (latency) => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         let owner = 'first';
         let providerReads = 0;
@@ -1813,6 +1879,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it('releases the switch queue when the optional proxy body stalls', async () => {
+        vi.resetModules();
         const api = await import('./api.js');
         vi.useFakeTimers();
         vi.stubGlobal('fetch', vi.fn(async (_url, init) => init.method === 'PUT'
@@ -1824,7 +1891,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each([false, true])('aborts a stalled node-record body (provider=%s)', async (provider) => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         vi.useFakeTimers();
         let bodySignal;
@@ -1992,6 +2059,7 @@ describe('getProxiesMerged', () => {
     });
 
     it('merges provider-backed nodes missing from /proxies', async () => {
+        const api = await providerApi();
         const data = {
             proxies: {
                 'GLOBAL': { name: 'GLOBAL', all: ['provider-node'] },
@@ -2003,7 +2071,7 @@ describe('getProxiesMerged', () => {
             json: async () => ({ providers: { 'p1': { proxies: [providerNode] } } }),
         }));
 
-        const result = await getProxiesMerged(data);
+        const result = await api.getProxiesMerged(data);
 
         expect(result.proxies['provider-node']).toEqual(providerNode);
         // Original data must not be mutated.
@@ -2011,6 +2079,7 @@ describe('getProxiesMerged', () => {
     });
 
     it('returns original data when provider fetch fails', async () => {
+        const api = await providerApi();
         const data = {
             proxies: {
                 'GLOBAL': { name: 'GLOBAL', all: ['missing-node'] },
@@ -2018,7 +2087,7 @@ describe('getProxiesMerged', () => {
         };
         vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Network error')));
 
-        const result = await getProxiesMerged(data);
+        const result = await api.getProxiesMerged(data);
 
         // Should return data with the original proxies (no crash).
         expect(result.proxies['GLOBAL']).toBeDefined();
@@ -2027,7 +2096,8 @@ describe('getProxiesMerged', () => {
 });
 
 describe('freshProxyRecords', () => {
-    beforeEach(() => clearProviderCache());
+    let api;
+    beforeEach(async () => { api = await providerApi(); });
     afterEach(() => vi.unstubAllGlobals());
 
     it('leaves out provider nodes a merge served from the cache', async () => {
@@ -2035,12 +2105,12 @@ describe('freshProxyRecords', () => {
         vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
             ok: true, json: async () => ({ providers: { p1: { proxies: [{ name: 'p', id: 'A' }] } } }),
         }));
-        const fetched = await getProxiesMerged(raw());
-        expect(freshProxyRecords(fetched).p).toEqual({ name: 'p', id: 'A' });
-        const cached = await getProxiesMerged(raw());
+        const fetched = await api.getProxiesMerged(raw());
+        expect(api.freshProxyRecords(fetched).p).toEqual({ name: 'p', id: 'A' });
+        const cached = await api.getProxiesMerged(raw());
         expect(cached.proxies.p).toEqual({ name: 'p', id: 'A' });
-        expect(freshProxyRecords(cached)).not.toHaveProperty('p');
-        expect(freshProxyRecords(cached).GLOBAL).toBeDefined();
+        expect(api.freshProxyRecords(cached)).not.toHaveProperty('p');
+        expect(api.freshProxyRecords(cached).GLOBAL).toBeDefined();
     });
 
     it('tells when and under which snapshot the cache fetched the provider nodes it served, also after a failed read', async () => {
@@ -2051,19 +2121,19 @@ describe('freshProxyRecords', () => {
             vi.stubGlobal('fetch', vi.fn()
                 .mockResolvedValueOnce({ ok: true, json: async () => ({ providers: { p1: { proxies: [{ name: 'p', id: 'A' }] } } }) })
                 .mockRejectedValue(new Error('down')));
-            const fetchedUnder = providerSnapshot();
-            const fetched = await getProxiesMerged(raw());
-            expect(cachedProxyRecords(fetched)).toBeNull();
+            const fetchedUnder = api.providerSnapshot();
+            const fetched = await api.getProxiesMerged(raw());
+            expect(api.cachedProxyRecords(fetched)).toBeNull();
             now = 2000;
-            const cached = await getProxiesMerged(raw());
-            expect(cachedProxyRecords(cached)).toEqual({ records: { p: { name: 'p', id: 'A' } }, fetchedAt: 1000, snapshot: fetchedUnder });
+            const cached = await api.getProxiesMerged(raw());
+            expect(api.cachedProxyRecords(cached)).toEqual({ records: { p: { name: 'p', id: 'A' } }, fetchedAt: 1000, snapshot: fetchedUnder });
             // A failed read hands over the same nodes: still the time and snapshot they were read under.
-            expireProviderSnapshot();
-            expect(providerSnapshot()).toBe(fetchedUnder + 1);
+            api.expireProviderSnapshot();
+            expect(api.providerSnapshot()).toBe(fetchedUnder + 1);
             now = 9000;
-            const fallback = await getProxiesMerged(raw());
-            expect(cachedProxyRecords(fallback)?.fetchedAt).toBe(1000);
-            expect(cachedProxyRecords(fallback)?.snapshot).toBe(fetchedUnder);
+            const fallback = await api.getProxiesMerged(raw());
+            expect(api.cachedProxyRecords(fallback)?.fetchedAt).toBe(1000);
+            expect(api.cachedProxyRecords(fallback)?.snapshot).toBe(fetchedUnder);
         } finally {
             time.mockRestore();
         }
@@ -2071,7 +2141,8 @@ describe('freshProxyRecords', () => {
 });
 
 describe('expireProviderSnapshot', () => {
-    beforeEach(() => clearProviderCache());
+    let api;
+    beforeEach(async () => { api = await providerApi(); });
     afterEach(() => vi.unstubAllGlobals());
     const raw = () => ({ proxies: { GLOBAL: { name: 'GLOBAL', all: ['p'] } } });
     const reply = (/** @type {number} */ delay) => ({
@@ -2081,12 +2152,12 @@ describe('expireProviderSnapshot', () => {
     it('reads provider nodes again instead of serving the history a retest replaced', async () => {
         const fetchMock = vi.fn().mockResolvedValueOnce(reply(300)).mockResolvedValueOnce(reply(80));
         vi.stubGlobal('fetch', fetchMock);
-        expect((await getProxiesMerged(raw())).proxies.p.history[0].delay).toBe(300);
-        expireProviderSnapshot();
-        const after = await getProxiesMerged(raw());
+        expect((await api.getProxiesMerged(raw())).proxies.p.history[0].delay).toBe(300);
+        api.expireProviderSnapshot();
+        const after = await api.getProxiesMerged(raw());
         expect(fetchMock).toHaveBeenCalledTimes(2);
         expect(after.proxies.p.history[0].delay).toBe(80);
-        expect(freshProxyRecords(after)).toHaveProperty('p');
+        expect(api.freshProxyRecords(after)).toHaveProperty('p');
     });
 
     it('keeps a request begun before the retest out of the cache', async () => {
@@ -2097,16 +2168,16 @@ describe('expireProviderSnapshot', () => {
             .mockResolvedValueOnce(reply(80))
             .mockResolvedValueOnce(reply(90));
         vi.stubGlobal('fetch', fetchMock);
-        const old = getProxiesMerged(raw());
-        await Promise.resolve();
-        expireProviderSnapshot();
-        const fresh = await getProxiesMerged(raw());
+        const old = api.getProxiesMerged(raw());
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+        api.expireProviderSnapshot();
+        const fresh = await api.getProxiesMerged(raw());
         finishOld(reply(300));
         // The caller already waiting gets the newer answer, not the history the retest replaced.
         expect((await old).proxies.p.history[0].delay).toBe(80);
         expect(fresh.proxies.p.history[0].delay).toBe(80);
         // The fresh answer is the cached one: the late old answer did not replace it.
-        const cached = await getProxiesMerged(raw());
+        const cached = await api.getProxiesMerged(raw());
         expect(fetchMock).toHaveBeenCalledTimes(2);
         expect(cached.proxies.p.history[0].delay).toBe(80);
     });
@@ -2114,18 +2185,18 @@ describe('expireProviderSnapshot', () => {
     it('keeps the last-known-good provider nodes when the read after it fails', async () => {
         const fetchMock = vi.fn().mockResolvedValueOnce(reply(300)).mockRejectedValueOnce(new Error('down'));
         vi.stubGlobal('fetch', fetchMock);
-        await getProxiesMerged(raw());
-        expireProviderSnapshot();
-        const first = await getProxiesMerged(raw());
+        await api.getProxiesMerged(raw());
+        api.expireProviderSnapshot();
+        const first = await api.getProxiesMerged(raw());
         // The read whose request failed already gets the cached nodes, marked as cached.
         expect(first.proxies.p.history[0].delay).toBe(300);
-        expect(freshProxyRecords(first)).not.toHaveProperty('p');
+        expect(api.freshProxyRecords(first)).not.toHaveProperty('p');
         // A read in between that needs no provider node does not throw them away.
-        await getProxiesMerged({ proxies: { GLOBAL: { name: 'GLOBAL', all: [] } } });
-        const after = await getProxiesMerged(raw());
+        await api.getProxiesMerged({ proxies: { GLOBAL: { name: 'GLOBAL', all: [] } } });
+        const after = await api.getProxiesMerged(raw());
         expect(fetchMock).toHaveBeenCalledTimes(2);
         expect(after.proxies.p.history[0].delay).toBe(300);
-        expect(freshProxyRecords(after)).not.toHaveProperty('p');
+        expect(api.freshProxyRecords(after)).not.toHaveProperty('p');
     });
 
     it('keeps the last-known-good provider nodes across a second failure after the backoff', async () => {
@@ -2134,15 +2205,15 @@ describe('expireProviderSnapshot', () => {
         try {
             const fetchMock = vi.fn().mockResolvedValueOnce(reply(300)).mockRejectedValue(new Error('down'));
             vi.stubGlobal('fetch', fetchMock);
-            await getProxiesMerged(raw());
-            expireProviderSnapshot();
-            expect((await getProxiesMerged(raw())).proxies.p.history[0].delay).toBe(300);
+            await api.getProxiesMerged(raw());
+            api.expireProviderSnapshot();
+            expect((await api.getProxiesMerged(raw())).proxies.p.history[0].delay).toBe(300);
             // The failure backoff runs out and the provider read fails again.
             now += 6000;
-            const again = await getProxiesMerged(raw());
+            const again = await api.getProxiesMerged(raw());
             expect(fetchMock).toHaveBeenCalledTimes(3);
             expect(again.proxies.p.history[0].delay).toBe(300);
-            expect(freshProxyRecords(again)).not.toHaveProperty('p');
+            expect(api.freshProxyRecords(again)).not.toHaveProperty('p');
         } finally {
             time.mockRestore();
         }
@@ -2154,18 +2225,18 @@ describe('expireProviderSnapshot', () => {
         const fetchMock = vi.fn().mockResolvedValueOnce(reply(300))
             .mockImplementation(() => new Promise((resolve) => { finish.push(resolve); }));
         vi.stubGlobal('fetch', fetchMock);
-        await getProxiesMerged(raw());
-        expireProviderSnapshot();
-        const read = getProxiesMerged(raw());
+        await api.getProxiesMerged(raw());
+        api.expireProviderSnapshot();
+        const read = api.getProxiesMerged(raw());
         // Every request it makes is outdated by another retest before it lands.
         for (let i = 0; i < 3; i++) {
             await vi.waitFor(() => expect(finish.length).toBe(i + 1));
-            expireProviderSnapshot();
+            api.expireProviderSnapshot();
             finish[i](reply(90));
         }
         const merged = await read;
         expect(merged.proxies.p.history[0].delay).toBe(300);
-        expect(freshProxyRecords(merged)).not.toHaveProperty('p');
+        expect(api.freshProxyRecords(merged)).not.toHaveProperty('p');
     });
 
     it('reads again for a waiting caller when nothing newer is cached', async () => {
@@ -2175,9 +2246,9 @@ describe('expireProviderSnapshot', () => {
             .mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }))
             .mockResolvedValueOnce(reply(80));
         vi.stubGlobal('fetch', fetchMock);
-        const old = getProxiesMerged(raw());
-        await Promise.resolve();
-        expireProviderSnapshot();
+        const old = api.getProxiesMerged(raw());
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+        api.expireProviderSnapshot();
         finishOld(reply(300));
         expect((await old).proxies.p.history[0].delay).toBe(80);
         expect(fetchMock).toHaveBeenCalledTimes(2);

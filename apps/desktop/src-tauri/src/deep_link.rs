@@ -1,11 +1,18 @@
 use serde::Serialize;
+use zephyr_kernel::KernelKind;
 
 use crate::backend_event::BackendEvent;
 
 /// Payload sent to the frontend when a deep link is received.
-#[derive(Debug, Clone, Serialize)]
-pub struct DeepLinkPayload {
-    pub action: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum DeepLinkPayload {
+    InstallConfig(SubscriptionLink),
+    KernelSwitch { kind: KernelKind },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SubscriptionLink {
     pub url: String,
     pub name: String,
 }
@@ -47,6 +54,19 @@ fn sanitize_name(raw: &str) -> String {
     } else {
         result
     }
+}
+
+/// Accept only the canonical family intent, before URL normalization can
+/// hide extra path segments or control characters.
+fn parse_deep_link(raw: &str) -> Result<DeepLinkPayload, DeepLinkRejection> {
+    if let Some(id) = raw.strip_prefix("zephyr://kernel/switch?kind=") {
+        let kind = KernelKind::ALL
+            .into_iter()
+            .find(|kind| kind.id() == id)
+            .ok_or(DeepLinkRejection::Malformed)?;
+        return Ok(DeepLinkPayload::KernelSwitch { kind });
+    }
+    parse_subscription(raw).map(DeepLinkPayload::InstallConfig)
 }
 
 /// Why a `clash://` link was not imported. Reported in the log so a click
@@ -94,21 +114,15 @@ impl std::fmt::Display for DeepLinkRejection {
 /// # Errors
 ///
 /// Returns why the link was rejected.
-pub fn parse_deep_link(raw: &str) -> Result<DeepLinkPayload, DeepLinkRejection> {
+fn parse_subscription(raw: &str) -> Result<SubscriptionLink, DeepLinkRejection> {
     let Ok(parsed) = url::Url::parse(raw) else {
         return Err(DeepLinkRejection::Malformed);
     };
 
     // S6: Only accept clash:// scheme (validated via url crate)
-    if parsed.scheme() != "clash" {
+    if parsed.scheme() != "clash" || parsed.host_str() != Some("install-config") {
         return Err(DeepLinkRejection::Malformed);
     }
-
-    // Action is the host part (e.g. "install-config" in clash://install-config?...)
-    let action = parsed
-        .host_str()
-        .ok_or(DeepLinkRejection::Malformed)?
-        .to_owned();
 
     let params = parsed.query_pairs();
 
@@ -151,7 +165,7 @@ pub fn parse_deep_link(raw: &str) -> Result<DeepLinkPayload, DeepLinkRejection> 
     // S3: Sanitize name parameter
     let name = sanitize_name(&name_val);
 
-    Ok(DeepLinkPayload { action, url, name })
+    Ok(SubscriptionLink { url, name })
 }
 
 /// Links waiting for the main page. The queue keeps every link until the
@@ -237,7 +251,7 @@ pub fn take_pending_deep_links(app: tauri::AppHandle) -> Vec<DeepLinkPayload> {
     links
 }
 
-fn deliver(app: &tauri::AppHandle, payload: DeepLinkPayload) {
+pub(crate) fn deliver(app: &tauri::AppHandle, payload: DeepLinkPayload) {
     queue().push(payload);
     crate::backend_event::emit_to_main(app, "deep-link", ());
 }
@@ -247,8 +261,10 @@ fn deliver(app: &tauri::AppHandle, payload: DeepLinkPayload) {
 #[must_use]
 pub fn is_deep_link(arg: &str) -> bool {
     const PREFIX: &str = "clash://";
-    arg.get(..PREFIX.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+    arg.starts_with("zephyr://")
+        || arg
+            .get(..PREFIX.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
 }
 
 /// Check command-line arguments for deep link URLs.
@@ -276,16 +292,24 @@ pub fn emit_deep_link(app: &tauri::AppHandle, raw_url: &str) {
     match parse_deep_link(raw_url) {
         Ok(payload) => deliver(app, payload),
         Err(reason) => {
-            use crate::backend_event::{codes, record_backend_event, BackendModule};
-            let warning = record_backend_event(&BackendEvent::warn(
-                BackendModule::System,
-                codes::SYS_DEEP_LINK_REJECTED,
-                format!("clash:// link ignored: {reason}"),
-            ));
+            let warning = rejection(reason);
+            crate::backend_event::record_backend_event(&warning);
             queue().push_rejection(warning);
             crate::backend_event::emit_to_main(app, "deep-link", ());
         }
     }
+}
+
+fn rejection(reason: DeepLinkRejection) -> BackendEvent {
+    use crate::backend_event::{codes, BackendModule};
+    let code = match reason {
+        DeepLinkRejection::Malformed => codes::SYS_DEEP_LINK_REJECTED,
+        DeepLinkRejection::MissingUrl => codes::SYS_LINK_MISSING_URL,
+        DeepLinkRejection::UrlTooLong => codes::SYS_LINK_TOO_LONG,
+        DeepLinkRejection::UrlNotHttp => codes::SYS_LINK_NOT_HTTP,
+        DeepLinkRejection::UrlHasUserInfo => codes::SYS_LINK_USER_INFO,
+    };
+    BackendEvent::warn(BackendModule::System, code, reason)
 }
 
 #[cfg(test)]
@@ -298,13 +322,13 @@ mod tests {
         let base = "https://example.com/sub?token=";
         let fits = format!("{base}{}", "a".repeat(MAX_URL_LEN - base.len()));
         let raw = format!("clash://install-config?url={fits}&name=x");
-        let payload = parse_deep_link(&raw).unwrap();
+        let payload = parse_subscription(&raw).unwrap();
         assert_eq!(payload.url, fits);
 
         let too_long = format!("{fits}b");
         let raw = format!("clash://install-config?url={too_long}&name=x");
         assert_eq!(
-            parse_deep_link(&raw).map(|p| p.url),
+            parse_subscription(&raw).map(|p| p.url),
             Err(DeepLinkRejection::UrlTooLong)
         );
         // The logged reason names the limit, never the link (it may hold a token).
@@ -316,15 +340,14 @@ mod tests {
         // Percent-encoded input counts after decoding: `%61` is one byte.
         let encoded = format!("{base}{}", "%61".repeat(MAX_URL_LEN - base.len()));
         let raw = format!("clash://install-config?url={encoded}");
-        assert_eq!(parse_deep_link(&raw).map(|p| p.url), Ok(fits));
+        assert_eq!(parse_subscription(&raw).map(|p| p.url), Ok(fits));
     }
 
     fn link(name: &str) -> DeepLinkPayload {
-        DeepLinkPayload {
-            action: "install-config".to_owned(),
+        DeepLinkPayload::InstallConfig(SubscriptionLink {
             url: "https://example.com/sub".to_owned(),
             name: name.to_owned(),
-        }
+        })
     }
 
     #[test]
@@ -332,21 +355,11 @@ mod tests {
         let mut q = DeepLinkQueue::default();
         q.push(link("a"));
         q.push(link("b"));
-        let first: Vec<String> = q.take().into_iter().map(|p| p.name).collect();
-        assert_eq!(first, ["a"]);
-        let second: Vec<String> = q.take().into_iter().map(|p| p.name).collect();
-        assert_eq!(second, ["b"]);
+        assert_eq!(q.take(), [link("a")]);
+        assert_eq!(q.take(), [link("b")]);
         assert!(q.take().is_empty());
         q.push(link("c"));
         assert_eq!(q.take().len(), 1);
-    }
-
-    fn rejection(reason: DeepLinkRejection) -> BackendEvent {
-        BackendEvent::warn(
-            crate::backend_event::BackendModule::System,
-            crate::backend_event::codes::SYS_DEEP_LINK_REJECTED,
-            format!("clash:// link ignored: {reason}"),
-        )
     }
 
     #[test]
@@ -355,12 +368,16 @@ mod tests {
         q.push_rejection(rejection(DeepLinkRejection::MissingUrl));
         q.push(link("a"));
         q.push_rejection(rejection(DeepLinkRejection::UrlNotHttp));
-        let messages: Vec<String> = q.take_rejections().into_iter().map(|w| w.message).collect();
+        let messages: Vec<_> = q
+            .take_rejections()
+            .into_iter()
+            .map(|w| serde_json::to_value(w).unwrap()["message"].clone())
+            .collect();
         assert_eq!(
             messages,
             [
-                "clash:// link ignored: no url parameter",
-                "clash:// link ignored: subscription url is not an http(s) address",
+                "Subscription link has no URL.",
+                "Subscription URL must use HTTP or HTTPS.",
             ]
         );
         // Each warning reaches the page once; links are not consumed with them.
@@ -380,8 +397,42 @@ mod tests {
             q.push(link(&i.to_string()));
         }
         assert_eq!(q.pending.len(), MAX_PENDING);
-        assert_eq!(q.take().first().map(|p| p.name.as_str()), Some("2"));
+        assert_eq!(q.take(), [link("2")]);
         assert_eq!(q.pending.len(), MAX_PENDING - 1);
+    }
+
+    #[test]
+    fn only_a_family_can_cross_the_switch_link_boundary() {
+        for kind in KernelKind::ALL {
+            let raw = format!("zephyr://kernel/switch?kind={}", kind.id());
+            let request = parse_deep_link(&raw).unwrap();
+            assert_eq!(
+                serde_json::to_value(request).unwrap(),
+                serde_json::json!({
+                    "action": "kernel-switch", "kind": kind.id()
+                })
+            );
+            for extra in [
+                "&kind=xray",
+                "&path=/tmp",
+                "&args=1",
+                "&url=x",
+                "&grant=1",
+                "#a",
+                "\n",
+            ] {
+                assert!(parse_deep_link(&format!("{raw}{extra}")).is_err());
+            }
+        }
+        for raw in [
+            "zephyr://kernel/switch?kind=other",
+            "zephyr://kernel/switch?kind=",
+            "zephyr://a@kernel/switch?kind=xray",
+            "zephyr://kernel/a/../switch?kind=xray",
+            "clash://kernel-switch?url=https://example.com&kind=xray",
+        ] {
+            assert!(parse_deep_link(raw).is_err());
+        }
     }
 
     #[test]
@@ -397,7 +448,7 @@ mod tests {
         assert!(!is_deep_link("cl"));
         assert!(!is_deep_link("é".repeat(8).as_str()));
         let upper =
-            parse_deep_link("CLASH://install-config?url=https%3A%2F%2Fa.example%2Fs").unwrap();
+            parse_subscription("CLASH://install-config?url=https%3A%2F%2Fa.example%2Fs").unwrap();
         assert_eq!(upper.url, "https://a.example/s");
     }
 
@@ -405,16 +456,20 @@ mod tests {
     fn test_parse_valid_deep_link() {
         let url = "clash://install-config?url=https%3A%2F%2Fexample.com%2Fsub&name=MySub";
         let payload = parse_deep_link(url).unwrap();
-        assert_eq!(payload.action, "install-config");
-        assert_eq!(payload.url, "https://example.com/sub");
-        assert_eq!(payload.name, "MySub");
+        assert_eq!(payload, link("MySub"));
+        assert_eq!(
+            serde_json::to_value(payload).unwrap(),
+            serde_json::json!({
+                "action": "install-config", "url": "https://example.com/sub", "name": "MySub"
+            })
+        );
     }
 
     #[test]
     fn test_parse_rejects_non_http() {
         let url = "clash://install-config?url=ftp%3A%2F%2Fevil.com&name=Bad";
         assert_eq!(
-            parse_deep_link(url).map(|p| p.url),
+            parse_subscription(url).map(|p| p.url),
             Err(DeepLinkRejection::UrlNotHttp)
         );
     }
@@ -429,7 +484,7 @@ mod tests {
         ] {
             let link = format!("clash://install-config?url={target}");
             assert_eq!(
-                parse_deep_link(&link).map(|p| p.url),
+                parse_subscription(&link).map(|p| p.url),
                 Err(DeepLinkRejection::UrlHasUserInfo),
                 "{target}"
             );
@@ -437,7 +492,7 @@ mod tests {
         // An `@` in the path or query is not user info.
         let link = "clash://install-config?url=https%3A%2F%2Fexample.com%2Fsub%3Fmail%3Da%40b.c";
         assert_eq!(
-            parse_deep_link(link).map(|p| p.url),
+            parse_subscription(link).map(|p| p.url),
             Ok("https://example.com/sub?mail=a@b.c".to_owned())
         );
     }
@@ -446,7 +501,7 @@ mod tests {
     fn test_parse_rejects_wrong_scheme() {
         let url = "http://install-config?url=https://example.com&name=Bad";
         assert_eq!(
-            parse_deep_link(url).map(|p| p.url),
+            parse_subscription(url).map(|p| p.url),
             Err(DeepLinkRejection::Malformed)
         );
     }
@@ -455,7 +510,7 @@ mod tests {
     fn test_parse_missing_url_param() {
         let url = "clash://install-config?name=NoUrl";
         assert_eq!(
-            parse_deep_link(url).map(|p| p.url),
+            parse_subscription(url).map(|p| p.url),
             Err(DeepLinkRejection::MissingUrl)
         );
     }
@@ -486,9 +541,10 @@ mod tests {
 
     #[test]
     fn test_parse_deep_link_basic() {
-        let result =
-            parse_deep_link("clash://install-config?url=https://example.com/config.yaml&name=test")
-                .unwrap();
+        let result = parse_subscription(
+            "clash://install-config?url=https://example.com/config.yaml&name=test",
+        )
+        .unwrap();
         assert_eq!(result.url, "https://example.com/config.yaml");
         assert_eq!(result.name, "test");
     }
@@ -496,14 +552,15 @@ mod tests {
     #[test]
     fn test_parse_deep_link_url_only() {
         let result =
-            parse_deep_link("clash://install-config?url=https://example.com/config.yaml").unwrap();
+            parse_subscription("clash://install-config?url=https://example.com/config.yaml")
+                .unwrap();
         assert_eq!(result.url, "https://example.com/config.yaml");
         assert!(result.name.is_empty());
     }
 
     #[test]
     fn test_parse_deep_link_with_encoded_chars() {
-        let result = parse_deep_link(
+        let result = parse_subscription(
             "clash://install-config?url=https%3A%2F%2Fexample.com%2Fconfig.yaml&name=my%20config",
         )
         .unwrap();
@@ -531,7 +588,7 @@ mod tests {
 
     #[test]
     fn test_parse_deep_link_multiple_params() {
-        let result = parse_deep_link(
+        let result = parse_subscription(
             "clash://install-config?url=https://example.com/config.yaml&name=test&extra=value",
         )
         .unwrap();

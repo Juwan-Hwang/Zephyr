@@ -4,27 +4,32 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "Windows service that runs the Zephyr core with administrator rights for TUN mode"
-
-[lib]
-crate-type = ["rlib"]
-
-# The service itself. Built on every platform so `cargo test --workspace` and
-# `clippy --all-targets` cover it; off Windows it only reports that it is
-# Windows-only.
-[[bin]]
-name = "zephyr-service"
-path = "src/main.rs"
+description = "Privileged host protocol for Zephyr managed kernels"
 
 [dependencies]
+hex = "0.4"
+sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.11"
-hex = "0.4"
+zephyr-kernel = { path = "../kernel", version = "0.1.0", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+rustix = { version = "1", features = ["event", "fs", "net"] }
+tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["event", "fs", "net"] }
+tempfile = "3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Rpc",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
@@ -41,14 +46,9 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_Com",
 ] }
 
-# build.rs embeds Windows version information (product name and version, the
-# same as the app's) into zephyr-service.exe, which code signing requires.
 [build-dependencies]
 serde_json = "1"
 tauri-winres = "0.3"
-
-[dev-dependencies]
-tempfile = "3"
 
 [lints]
 workspace = true

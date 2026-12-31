@@ -6,7 +6,9 @@
  * 此模块可以导入 api.js 和 UI 模块，避免 api.js 出现分层违规。
  */
 
-import { abortLatencyTests, closeAllConnections, restartCore, invoke, proxySwitchMark, proxySwitchedSince, coreReplacements, settleProxySwitches } from '../api.js';
+import { abortLatencyTests, invoke, proxySwitchMark, proxySwitchedSince, coreReplacements, settleProxySwitches } from '../api.js';
+import { activateWithProgress } from './kernel/activation.js';
+import { restartCore } from '../kernel-client.js';
 import { COMMANDS } from '@zephyr/shared';
 import { appStore } from './state.js';
 import { invalidateSettingsCache, invalidateProxiesCache, invalidateConfigCache } from './cache.js';
@@ -203,24 +205,36 @@ async function saveSelectionOnce() {
  * 切换到指定配置（订阅）
  * @param {string} configName - 目标配置文件名
  * @param {string[]} [customArgs=[]] - 自定义核心参数
- * @returns {Promise<{secret: string, port: number, active_config: string|null, fallbackOccurred: boolean, actualConfig: string|null}>} coreResult
  */
 export async function switchToConfig(configName, customArgs = []) {
-  // 中止正在进行的延迟测试，让 mihomo 处于空闲状态以便更快 kill
+  // Only cancel our own probes. Selection reads have a timeout and the
+  // current profile must keep serving traffic until native admission.
   abortLatencyTests();
-  // 关闭所有连接以解除 mihomo 的请求队列阻塞（给后续 fetchProxyGroups 解堵）
-  try {
-    await closeAllConnections();
-  } catch (e) {
-    apiLogger.warn('[switchToConfig] closeAllConnections failed:', e);
-  }
 
-  // 切换前保存当前代理选择
-  await saveCurrentSelection();
+  // An extension owns a sealed selection snapshot. Reading it through
+  // the ordinary controller could overwrite the authorization for undo.
+  const level = appStore.get('kernelInfo')?.evidence?.level;
+  if (level !== 'managed_ready' && level !== 'routed_ready') await saveCurrentSelection();
+
+  // The managed handoff already commits the profile, choices and delivery.
+  // Reapplying ordinary controller recovery would write to another dialect.
+  const info = appStore.get('kernelInfo');
+  if (info?.activationTargets?.length && !customArgs.length) {
+    const result = await activateWithProgress(configName);
+    if (result) {
+      const { session, fallbackOccurred } = result;
+      const actualConfig = session.activeConfig;
+      if (!fallbackOccurred) {
+        noteActiveProfile(configName, true);
+        appStore.set('noSubscription', false);
+      }
+      invalidateSettingsCache();
+      return { managed: !fallbackOccurred, run: session.info.run, active_config: actualConfig, actualConfig, fallbackOccurred };
+    }
+  }
 
   // 重启核心
   const coreResult = await restartCore(configName, customArgs);
-  if (!coreResult?.secret) throw new Error('Core start failed: no secret returned');
 
   // 检测是否发生回退：实际加载的配置与请求的不一致
   const actualConfig = coreResult.active_config;

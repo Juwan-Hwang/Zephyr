@@ -1,3 +1,6 @@
+pub(super) mod answers;
+mod private;
+
 use std::time::Duration;
 use tauri::{AppHandle, Manager as _, State};
 
@@ -11,12 +14,61 @@ use zephyr_core::config::subscription::{
 };
 
 use super::core_process::ensure_app_storage;
-use super::crypto::{
-    load_metadata, lock_metadata, require_persistent_machine_key, save_metadata, write_profile_file,
-};
-use super::{MihomoState, MAX_RESPONSE_SIZE};
+use super::crypto::{lock_metadata, require_persistent_machine_key, write_profile_file};
+use super::{CoreState, MAX_RESPONSE_SIZE};
 #[allow(unused_imports)]
 use crate::emit_warn;
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+use crate::kernel::control::ClashApi;
+use crate::kernel::{
+    control::{DispatchError, Writer},
+    state::RunRef,
+};
+use zephyr_kernel::{control::GlobalRoute, mihomo::Choices, ClashDialect, ClashRequest};
+
+/// Exercise the production merge with two local response bodies. No request
+/// can leave the test process, even if the request policy regresses.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) async fn federated_answers(
+    primary: String,
+    secondary: String,
+    expected_added: usize,
+) -> Result<String, String> {
+    use zephyr_kernel::{subscription::FetchPlan, KernelSelection};
+    let plan = FetchPlan::new(
+        Some("test-primary".into()),
+        super::FetchAs::Auto,
+        KernelSelection::MIHOMO,
+        None,
+        true,
+        || None,
+    );
+    let mut pending = [primary, secondary].into_iter().enumerate();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let saved = answers::fetch(&plan, deadline, |agent, until| {
+        let (index, body) = pending.next().expect("unexpected subscription request");
+        if index == 0 {
+            assert_eq!(agent, Some("test-primary"));
+            assert_eq!(until, deadline);
+        } else {
+            assert!(agent.is_some_and(|ua| ua.starts_with("SFM (")));
+            assert!(until < deadline);
+        }
+        std::future::ready(Ok((
+            body.into_bytes(),
+            index.to_string(),
+            String::new(),
+            None,
+        )))
+    })
+    .await?;
+    assert!(pending.next().is_none());
+    assert_eq!(saved.info, "0");
+    let report = saved.report.ok_or("missing subscription report")?;
+    assert_eq!(report.warning, None);
+    assert_eq!((report.added, report.variants), (expected_added, 0));
+    Ok(saved.content)
+}
 
 fn build_http_client_with_proxy(
     user_agent: Option<&str>,
@@ -57,6 +109,14 @@ fn build_http_client_with_proxy(
         client_builder = client_builder.resolve(host, *addr);
     }
 
+    client_builder = client_builder.default_headers(subscription_headers(user_agent)?);
+    client_builder.build().map_err(|e| e.to_string())
+}
+
+fn subscription_headers(user_agent: Option<&str>) -> Result<reqwest::header::HeaderMap, String> {
+    use reqwest::header::{
+        HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CACHE_CONTROL, USER_AGENT,
+    };
     // Determine User-Agent: use provided UA if valid, or default to Zephyr.
     // Trim and validate once: the guard used to call `trim()` three times
     // and hide the fallback condition.
@@ -83,33 +143,28 @@ fn build_http_client_with_proxy(
         }
     };
 
-    // Apply User-Agent and headers based on type
+    let mut headers = HeaderMap::new();
     if ua_to_use.contains("Shadowrocket") {
-        let full_ua = "Shadowrocket/3082 CFNetwork/3826.600.41 Darwin/24.6.0 iPhone11,6";
-        client_builder = client_builder.user_agent(full_ua).default_headers({
-            let mut headers = reqwest::header::HeaderMap::new();
-            headers.insert("Accept", reqwest::header::HeaderValue::from_static("*/*"));
-            headers.insert(
-                "Accept-Language",
-                reqwest::header::HeaderValue::from_static("zh-CN,zh-Hans;q=0.9"),
-            );
-            headers.insert(
-                "Cache-Control",
-                reqwest::header::HeaderValue::from_static("no-cache"),
-            );
-            headers
-        });
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static(
+                "Shadowrocket/3082 CFNetwork/3826.600.41 Darwin/24.6.0 iPhone11,6",
+            ),
+        );
+        headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
+        headers.insert(
+            ACCEPT_LANGUAGE,
+            HeaderValue::from_static("zh-CN,zh-Hans;q=0.9"),
+        );
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     } else {
-        client_builder = client_builder
-                .user_agent(&ua_to_use)
-                .default_headers({
-                    let mut headers = reqwest::header::HeaderMap::new();
-                    headers.insert("Accept", reqwest::header::HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"));
-                    headers
-                });
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_str(&ua_to_use).map_err(|_e| "Invalid user agent")?,
+        );
+        headers.insert(ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"));
     }
-
-    client_builder.build().map_err(|e| e.to_string())
+    Ok(headers)
 }
 
 async fn read_response_body(resp: reqwest::Response) -> Result<Vec<u8>, String> {
@@ -163,11 +218,11 @@ fn resolve_url_from_metadata(
 /// Check whether the mihomo core is currently active.
 ///
 /// In normal mode, `process` is `Some`. In macOS TUN mode, the core is started externally
-/// Helper to determine if the core is currently running without holding the `MihomoState` lock
+/// Helper to determine if the core is currently running without holding the `CoreState` lock
 /// during blocking OS process inspections on macOS TUN mode.
 pub(crate) fn is_core_running(app: &AppHandle) -> bool {
     let (started, has_process, has_port) = {
-        let state = app.state::<MihomoState>();
+        let state = app.state::<CoreState>();
         let guard = state
             .0
             .lock()
@@ -181,7 +236,7 @@ pub(crate) fn is_core_running(app: &AppHandle) -> bool {
     core_running_from(started, has_process, has_port)
 }
 
-/// Running verdict from one `MihomoState` snapshot. Callers that also read
+/// Running verdict from one `CoreState` snapshot. Callers that also read
 /// other fields take them under the same lock and pass the flags here, so the
 /// verdict and those fields describe the same core instance.
 // Not `const`: the macOS branch calls the non-const TUN-mode check.
@@ -204,64 +259,169 @@ pub(crate) fn core_running_from(started: bool, has_process: bool, has_port: bool
     }
 }
 
-/// 获取 mihomo API 的客户端、基础 URL 和 secret。
-/// 失败时返回 None（核心未运行或端口未就绪）。
-fn mihomo_base_api(app: &AppHandle) -> Option<(reqwest::Client, String, String)> {
-    let (started, has_process, port, secret) = {
-        let state = app.state::<MihomoState>();
-        let guard = state
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            guard.started_at().is_some(),
-            guard.process().is_some(),
-            guard.last_port(),
-            guard.last_secret().to_owned(),
-        )
-    };
-    if !started {
-        return None;
-    }
-    if !has_process {
-        #[cfg(target_os = "macos")]
-        {
-            if port.is_none() || !super::tun_manager::is_tun_mode() {
-                return None;
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            return None;
-        }
-    }
-    let api_port = port?;
+/// A controller can only be used by the generation which supplied its
+/// authenticated delivery. A privileged launch has no ordinary Child.
+struct CoreController {
+    app: AppHandle,
+    run: RunRef,
+    text: std::sync::Arc<crate::kernel::state::AcceptedText>,
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    client: reqwest::Client,
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    peer: crate::kernel::supervisor::PrimaryPeer,
+    port: u16,
+    secret: String,
+    #[cfg(target_os = "macos")]
+    privileged: Option<crate::kernel::supervisor::OwnedPid>,
+}
 
+impl CoreController {
+    fn current(&self) -> bool {
+        let state = self.app.state::<CoreState>();
+        state.0.lock().is_ok_and(|core| {
+            if core.run_ref() != Some(self.run)
+                || core.runtime_reload_unconfirmed()
+                || core.started_at().is_none()
+                || core.instance_revision() != self.run.instance
+                || core.last_port() != Some(self.port)
+                || core.last_secret() != self.secret
+                || core.extension_session().is_some()
+            {
+                return false;
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(owner) = self.privileged {
+                return core.process().is_none()
+                    && super::tun_manager::is_tun_mode()
+                    && core.privileged_owner() == Some(owner);
+            }
+            core.process()
+                .is_some_and(|child| child.bundled_current(self.run))
+        })
+    }
+
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    async fn send(
+        &self,
+        request: &ClashRequest,
+        timeout: Duration,
+    ) -> Result<reqwest::Response, GroupSwitchFailure> {
+        use crate::kernel::control::ready::interactive;
+        let (status, bytes) = Box::pin(interactive(
+            &self.peer,
+            self.port,
+            &self.secret,
+            request,
+            MAX_RESPONSE_SIZE,
+            tokio::time::Instant::now() + timeout,
+            || self.current(),
+        ))
+        .await
+        .map_err(|failure| match failure {
+            DispatchError::Unsent => GroupSwitchFailure::NotApplied,
+            DispatchError::Unconfirmed => GroupSwitchFailure::Unconfirmed,
+        })?;
+        // Reuse the status and body parsers without opening another socket.
+        let response = hyper::Response::builder()
+            .status(status)
+            .body(bytes)
+            .map_err(|_response| GroupSwitchFailure::Unconfirmed)?;
+        Ok(response.into())
+    }
+
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    async fn send(
+        &self,
+        request: &ClashRequest,
+        timeout: Duration,
+    ) -> Result<reqwest::Response, GroupSwitchFailure> {
+        if !self.current() {
+            return Err(GroupSwitchFailure::NotApplied);
+        }
+        let response = ClashApi::new(self.port, &self.secret)
+            .request(&self.client, request)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_connect() || error.is_builder() {
+                    GroupSwitchFailure::NotApplied
+                } else {
+                    GroupSwitchFailure::Unconfirmed
+                }
+            })?;
+        self.current()
+            .then_some(response)
+            .ok_or(GroupSwitchFailure::Unconfirmed)
+    }
+}
+
+fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_millis(1000))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(1))
         .build()
         .ok()?;
-    let base = format!("http://127.0.0.1:{api_port}");
-    Some((client, base, secret))
+    let state = app.state::<CoreState>();
+    let core = state.0.lock().ok()?;
+    let run = core.run_ref()?;
+    if core.kernel() != zephyr_kernel::KernelKind::Mihomo || core.last_secret().is_empty() {
+        return None;
+    }
+    // An automatic download must not temporarily change the mode or
+    // selection on which the paired delivery and its UDP rejection depend.
+    #[cfg(target_os = "linux")]
+    if core
+        .process()
+        .is_some_and(crate::kernel::supervisor::ManagedChild::federated)
+    {
+        return None;
+    }
+    let controller = CoreController {
+        app: app.clone(),
+        run,
+        text: std::sync::Arc::clone(&core.applied().filter(|a| a.run == run)?.text),
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+        client,
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        peer: match core.process() {
+            Some(child) => child.primary_peer(run),
+            #[cfg(target_os = "macos")]
+            None => {
+                crate::kernel::supervisor::PrimaryPeer::privileged(run, core.privileged_owner()?)
+            }
+            #[cfg(not(target_os = "macos"))]
+            None => return None,
+        },
+        port: core.last_port().filter(|port| *port != 0)?,
+        secret: core.last_secret().to_owned(),
+        #[cfg(target_os = "macos")]
+        privileged: core.privileged_owner(),
+    };
+    drop(core);
+    controller.current().then_some(controller)
 }
 
 /// 获取 mihomo 当前的代理模式（rule / global / direct）。
 /// 失败时返回 None，调用方可据此跳过 global 回退。
 async fn get_mihomo_mode(app: &AppHandle) -> Option<String> {
-    let (client, base, secret) = mihomo_base_api(app)?;
-    let url = format!("{base}/configs");
-    let mut req = client.get(&url);
-    if !secret.is_empty() {
-        req = req.bearer_auth(&secret);
-    }
-    let resp = req.send().await.ok()?;
+    let controller = mihomo_base_api(app)?;
+    mode_at(&controller).await
+}
+
+async fn mode_at(controller: &CoreController) -> Option<String> {
+    let resp = controller
+        .send(&ClashRequest::get_configs(), Duration::from_secs(1))
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
     let body: serde_json::Value = resp.json().await.ok()?;
-    body.get("mode")?
-        .as_str()
+    ClashDialect::Mihomo
+        .config_mode(&body)
         .map(std::borrow::ToOwned::to_owned)
 }
 
@@ -278,45 +438,46 @@ const fn canonicalize_mode(mode: &str) -> Option<&'static str> {
 }
 
 /// 通过 mihomo API 切换代理模式。失败时返回 None。
-async fn set_mihomo_mode(app: &AppHandle, mode: &str) -> Option<()> {
-    let canonical = canonicalize_mode(mode).unwrap_or(mode);
-    let (client, base, secret) = mihomo_base_api(app)?;
-    let url = format!("{base}/configs");
-    let mut req = client
-        .patch(&url)
-        .json(&serde_json::json!({ "mode": canonical }));
-    if !secret.is_empty() {
-        req = req.bearer_auth(&secret);
-    }
-    let resp = req.send().await.ok()?;
-    resp.status().is_success().then_some(())
-}
-
-/// 查询 mihomo /proxies，获取主策略组当前激活的代理节点名以及 GLOBAL 组当前的选中项。
-async fn get_mihomo_active_node_and_global_now(
-    app: &AppHandle,
-) -> Option<(String, Option<String>)> {
-    let (client, base, secret) = mihomo_base_api(app)?;
-    let url = format!("{base}/proxies");
-    let mut req = client.get(&url);
-    if !secret.is_empty() {
-        req = req.bearer_auth(&secret);
-    }
-    let resp = req.send().await.ok()?;
+async fn set_mihomo_mode(controller: &CoreController, mode: &str) -> Option<()> {
+    let canonical = canonicalize_mode(mode)?;
+    let resp = controller
+        .send(&ClashRequest::patch_mode(canonical), Duration::from_secs(1))
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
-    let proxies = body.get("proxies")?.as_object()?;
-    select_global_candidate(proxies)
+    (mode_at(controller).await.as_deref() == Some(canonical)).then_some(())
 }
 
-/// 通过 mihomo REST API 设置策略组的选中项。
-/// 返回 Ok(()) 表示成功；Err(true) 表示永久性客户端错误（4xx，如目标节点或策略组不存在）；Err(false) 表示暂态错误。
-async fn set_mihomo_proxy_group(app: &AppHandle, group: &str, name: &str) -> Result<(), bool> {
-    set_mihomo_proxy_group_outcome(app, group, name)
+async fn global_sample(controller: &CoreController) -> Option<(Vec<u8>, Choices)> {
+    let proxies = routing_sample(controller, &ClashRequest::proxies()).await?;
+    let providers = routing_sample(controller, &ClashRequest::proxy_providers()).await?;
+    let text = std::sync::Arc::clone(&controller.text);
+    tokio::task::spawn_blocking(move || {
+        let choices = Choices::read(text.delivered(), &proxies, &providers)?;
+        Some((proxies, choices))
+    })
+    .await
+    .ok()?
+}
+
+async fn routing_sample(controller: &CoreController, request: &ClashRequest) -> Option<Vec<u8>> {
+    let mut response = controller
+        .send(request, Duration::from_secs(1))
         .await
-        .map_err(|failure| failure == GroupSwitchFailure::Missing)
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len().checked_add(chunk.len())? > MAX_RESPONSE_SIZE {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(bytes)
 }
 
 /// Why a proxy group switch did not go through.
@@ -332,36 +493,14 @@ enum GroupSwitchFailure {
     Unconfirmed,
 }
 
-async fn set_mihomo_proxy_group_outcome(
-    app: &AppHandle,
-    group: &str,
-    name: &str,
-) -> Result<(), GroupSwitchFailure> {
-    let Some((client, base, secret)) = mihomo_base_api(app) else {
-        return Err(GroupSwitchFailure::NotApplied);
-    };
-    set_mihomo_proxy_group_at(&client, &base, &secret, group, name).await
-}
-
 async fn set_mihomo_proxy_group_at(
-    client: &reqwest::Client,
-    base: &str,
-    secret: &str,
+    controller: &CoreController,
     group: &str,
     name: &str,
 ) -> Result<(), GroupSwitchFailure> {
-    let url = format!("{base}/proxies/{group}");
-    let mut req = client.put(&url).json(&serde_json::json!({ "name": name }));
-    if !secret.is_empty() {
-        req = req.bearer_auth(secret);
-    }
-    let resp = match req.send().await {
-        Ok(resp) => resp,
-        Err(err) if err.is_connect() || err.is_builder() => {
-            return Err(GroupSwitchFailure::NotApplied);
-        }
-        Err(_) => return Err(GroupSwitchFailure::Unconfirmed),
-    };
+    let resp = controller
+        .send(&ClashRequest::select(group, name), Duration::from_secs(1))
+        .await?;
     group_switch_status_outcome(resp.status())
 }
 
@@ -383,31 +522,19 @@ fn group_switch_status_outcome(status: reqwest::StatusCode) -> Result<(), GroupS
 /// Start of the error a GLOBAL switch returns when it was sent but no answer
 /// came back. The frontend matches it (`GLOBAL_SWITCH_UNCONFIRMED` in api.js)
 /// to treat the switch as maybe taken: keep the two in step.
-const GLOBAL_SWITCH_UNCONFIRMED: &str = "Failed to switch GLOBAL proxy group";
+pub(crate) const GLOBAL_SWITCH_UNCONFIRMED: &str = "Failed to switch GLOBAL proxy group";
 
 /// 查询指定策略组当前的活动选中项（now）。
-async fn get_mihomo_proxy_group_now(app: &AppHandle, group: &str) -> Option<String> {
-    let (client, base, secret) = mihomo_base_api(app)?;
-    get_mihomo_proxy_group_at(&client, &base, &secret, group).await
-}
-
-async fn get_mihomo_proxy_group_at(
-    client: &reqwest::Client,
-    base: &str,
-    secret: &str,
-    group: &str,
-) -> Option<String> {
-    let url = format!("{base}/proxies/{group}");
-    let mut req = client.get(&url);
-    if !secret.is_empty() {
-        req = req.bearer_auth(secret);
-    }
-    let resp = req.send().await.ok()?;
+async fn get_mihomo_proxy_group_at(controller: &CoreController, group: &str) -> Option<String> {
+    let resp = controller
+        .send(&ClashRequest::proxy(group), Duration::from_secs(1))
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
     let body: serde_json::Value = resp.json().await.ok()?;
-    body.get("now").and_then(|v| v.as_str()).map(str::to_owned)
+    ClashDialect::Mihomo.proxy_now(&body).map(str::to_owned)
 }
 
 /// Verdict from querying Mihomo's `/dns/query` endpoint.
@@ -488,24 +615,15 @@ enum MihomoDnsQuery {
 }
 
 async fn query_mihomo_dns_type(
-    client: &reqwest::Client,
-    base: &str,
-    secret: &str,
+    controller: &CoreController,
     host: &str,
     qtype: &str,
     timeout_dur: Duration,
 ) -> MihomoDnsQuery {
-    let Ok(mut url) = reqwest::Url::parse(&format!("{base}/dns/query")) else {
-        return MihomoDnsQuery::Failed;
-    };
-    url.query_pairs_mut()
-        .append_pair("name", host)
-        .append_pair("type", qtype);
-    let mut req = client.get(url).timeout(timeout_dur);
-    if !secret.is_empty() {
-        req = req.bearer_auth(secret);
-    }
-    let resp = match req.send().await {
+    let resp = match controller
+        .send(&ClashRequest::dns_query(host, qtype), timeout_dur)
+        .await
+    {
         Ok(r) => r,
         Err(_) => return MihomoDnsQuery::Failed,
     };
@@ -547,12 +665,12 @@ pub(crate) async fn check_mihomo_dns_is_private(
         return MihomoDnsVerdict::Public;
     }
 
-    let Some((client, base, secret)) = mihomo_base_api(app) else {
+    let Some(controller) = mihomo_base_api(app) else {
         return MihomoDnsVerdict::UnavailableOrFailed;
     };
     let (res_a, res_aaaa) = tokio::join!(
-        query_mihomo_dns_type(&client, &base, &secret, host, "A", timeout_dur),
-        query_mihomo_dns_type(&client, &base, &secret, host, "AAAA", timeout_dur)
+        query_mihomo_dns_type(&controller, host, "A", timeout_dur),
+        query_mihomo_dns_type(&controller, host, "AAAA", timeout_dur)
     );
 
     let ans_a = match &res_a {
@@ -614,32 +732,78 @@ pub(crate) async fn check_mihomo_dns_is_private(
 static GLOBAL_MODE_LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
 
+// Only the subscription fallback needs to yield to active normal downloads.
+// Neither user intent nor lifecycle operations wait for network I/O.
+static NORMAL_DOWNLOADS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// Poll the controller and the entire response under the same read lease.
+/// Cancelling the last shared waiter drops the transfer and its lease.
+pub(crate) async fn with_normal_download<T>(
+    marker: Option<std::path::PathBuf>,
+    transfer: impl std::future::Future<Output = T> + Send,
+) -> Result<T, String> {
+    let mode = lock_mode_for_marker(marker).await?;
+    let lease = NORMAL_DOWNLOADS
+        .try_read()
+        .map_err(|_e| "Proxy route is changing".to_owned())?;
+    drop(mode);
+    let result = transfer.await;
+    drop(lease);
+    Ok(result)
+}
+
+#[derive(Debug)]
+pub(crate) enum ModeLockError {
+    Busy(&'static str),
+    Unverified(String),
+}
+
+impl From<ModeLockError> for String {
+    fn from(issue: ModeLockError) -> Self {
+        match issue {
+            ModeLockError::Busy(message) => message.to_owned(),
+            ModeLockError::Unverified(message) => message,
+        }
+    }
+}
+
 /// Keep a full runtime overlay ordered with user and temporary mode changes.
 pub(crate) async fn lock_mode_for_overlay(
     app: &AppHandle,
-) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+) -> Result<tokio::sync::OwnedMutexGuard<()>, ModeLockError> {
+    lock_mode_for_marker(global_mode_restore_path(app)).await
+}
+
+async fn lock_mode_for_marker(
+    path: Option<std::path::PathBuf>,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, ModeLockError> {
     let guard = tokio::time::timeout(
         Duration::from_millis(1500),
         GLOBAL_MODE_LOCK.clone().lock_owned(),
     )
     .await
-    .map_err(|_elapsed| "Proxy mode is changing; retry the runtime update".to_owned())?;
+    .map_err(|_elapsed| ModeLockError::Busy("Proxy mode is changing; retry the runtime update"))?;
     // Temporary downloads release the mode lock while streaming. A full
     // reload would reset their selected route, so wait for their restore.
     if GLOBAL_FALLBACK_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err("Subscription fallback is active; retry the runtime update".to_owned());
+        return Err(ModeLockError::Busy(
+            "Subscription fallback is active; retry the runtime update",
+        ));
     }
-    let marker = global_mode_restore_path(app)
-        .ok_or("Cannot determine subscription mode restoration state")?;
+    let marker = path.ok_or_else(|| {
+        ModeLockError::Unverified("Cannot determine subscription mode restoration state".to_owned())
+    })?;
     tokio::task::spawn_blocking(move || {
         // Keep mode ownership even if the awaiting overlay is cancelled.
         let marker_guard = lock_marker_io();
-        require_absent_restore_markers(&marker)?;
+        require_absent_restore_markers(&marker).map_err(ModeLockError::Unverified)?;
         drop(marker_guard);
         Ok(guard)
     })
     .await
-    .map_err(|error| format!("Subscription restoration check failed: {error}"))?
+    .map_err(|error| {
+        ModeLockError::Unverified(format!("Subscription restoration check failed: {error}"))
+    })?
 }
 
 #[allow(clippy::filetype_is_file)] // Only regular readable files may prove neutralization.
@@ -711,150 +875,135 @@ pub fn notify_user_node_changed() {
     USER_NODE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Apply a user-initiated GLOBAL selection change atomically with the
-/// restoration machinery.
-///
-/// The selection PUT runs first and the generation bump only after it is
-/// accepted, both under `GLOBAL_MODE_LOCK`. A concurrent restore (which holds
-/// the same lock across its generation check and its restore PUT) therefore
-/// either observes the accepted change and aborts, or completes before this
-/// switch and is then overwritten by it. Either way the user's choice wins and
-/// can never be silently reverted.
-pub async fn user_switch_global_node(app: &AppHandle, name: &str) -> Result<bool, String> {
-    // The mode lock is held only while core state is being switched or restored
-    // (it is released during the fallback download, guarded by
-    // GLOBAL_FALLBACK_ACTIVE), so user switches fail fast with a clear error
-    // instead of blocking the UI.
-    let lock_guard = match tokio::time::timeout(
+/// Unlike an overlay, user intent is admitted while a temporary fallback is
+/// downloading. Its generation bump prevents restoration over this choice.
+pub(crate) async fn lock_mode_for_user() -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    tokio::time::timeout(
         Duration::from_millis(1500),
         GLOBAL_MODE_LOCK.clone().lock_owned(),
     )
     .await
-    {
-        Ok(guard) => guard,
-        Err(_timeout) => {
-            return Err("Subscription update in progress, please try again".to_owned());
-        }
+    .map_err(|_timeout| "Subscription update in progress, please try again".to_owned())
+}
+
+/// Called under the lifecycle and configuration guards in `write_bundled`.
+/// Use one controller for both requests and recheck the run after the GET.
+pub(crate) fn user_switch_global_node(controller: &Writer<'_>, name: &str) -> Result<bool, String> {
+    use crate::kernel::commands::STALE_WRITE;
+    let already_current = controller
+        .send(&ClashRequest::proxy("GLOBAL"), Duration::from_millis(250))
+        .ok()
+        .filter(|(status, _)| status.is_success())
+        .and_then(|(_, bytes)| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|body| ClashDialect::Mihomo.proxy_now(&body) == Some(name));
+    if !controller.current() {
+        return Err(STALE_WRITE.to_owned());
+    }
+    let outcome = match controller.send(
+        &ClashRequest::select("GLOBAL", name),
+        Duration::from_secs(1),
+    ) {
+        Ok((status, _)) => group_switch_status_outcome(status),
+        Err(DispatchError::Unsent) => Err(GroupSwitchFailure::NotApplied),
+        Err(DispatchError::Unconfirmed) => Err(GroupSwitchFailure::Unconfirmed),
     };
-    // The PUT runs first: only a change the core took (or may have taken,
-    // when no answer came back) is recorded as a user change. The lock is
-    // held across the PUT and the bump, so a concurrent restore cannot
-    // interleave; a refused request bumps nothing and persists nothing,
-    // leaving any pending fallback restore intact.
-    // The frontend tells the messages apart: only the unconfirmed one may
-    // have changed the core's node.
-    let state = app.state::<MihomoState>();
-    let requested_instance = crate::backend_event::lock_best_effort(&state.0).started_at();
-    let (client, base, secret) = mihomo_base_api(app).ok_or("Core controller is unavailable")?;
-    let already_current = tokio::time::timeout(
-        Duration::from_millis(250),
-        get_mihomo_proxy_group_at(&client, &base, &secret, "GLOBAL"),
-    )
-    .await
-    .is_ok_and(|current| current.as_deref() == Some(name));
-    let outcome = match set_mihomo_proxy_group_at(&client, &base, &secret, "GLOBAL", name).await {
+    match outcome {
         Ok(()) => {
             notify_user_node_changed();
-            // A privileged restart may reuse the same port and secret. The
-            // old GET cannot prove the replacement already selected this node.
-            let current = crate::backend_event::lock_best_effort(&state.0);
-            let unchanged = already_current
-                && requested_instance.is_some()
-                && current.started_at() == requested_instance;
-            drop(current);
-            Ok(unchanged)
+            Ok(already_current)
         }
-        Err(GroupSwitchFailure::Missing) => Err(format!(
-            "GLOBAL proxy group no longer contains node '{name}'"
-        )),
+        Err(GroupSwitchFailure::Missing) => {
+            Err("GLOBAL proxy group no longer contains the selected node".to_owned())
+        }
         Err(GroupSwitchFailure::NotApplied) => {
             Err("The core did not switch the GLOBAL proxy group".to_owned())
         }
         Err(GroupSwitchFailure::Unconfirmed) => {
-            // The core may have switched: a waiting fallback restore must not
-            // put the old node back over the user's choice.
             notify_user_node_changed();
             Err(format!(
                 "{GLOBAL_SWITCH_UNCONFIRMED} (no answer from the core)"
             ))
         }
-    };
-    drop(lock_guard);
-    outcome
+    }
 }
 
-/// Mode the next start runs when no mode preference is stored: the `mode:` of
-/// the profile it loads, or mihomo's default `rule` when the profile sets none.
-#[must_use]
-pub fn profile_default_mode(app: &AppHandle) -> String {
-    let config = app
-        .state::<crate::SettingsState>()
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .last_config
-        .clone()
-        .unwrap_or_else(|| "config.yaml".to_owned());
-    super::core_process::read_start_profile(app, &config)
-        .and_then(|content| zephyr_core::config::tun::extract_mode_from_yaml(&content))
-        .unwrap_or_else(|| "rule".to_owned())
-}
-
-/// Apply a user-initiated proxy mode change atomically with the restoration
-/// machinery (counterpart of [`user_switch_global_node`] for modes).
-///
-/// The mode PUT runs first and the generation bump only after it is accepted,
-/// both under `GLOBAL_MODE_LOCK`. A concurrent fallback or restore therefore
-/// either observes the accepted change and aborts, or completes before this
-/// switch and is then overwritten by it.
-///
-/// The persisted `SettingsState.mode` is updated here as well, so the settings
-/// path (`save_settings` / `patch_settings`) does not fire a second, unlocked
-/// generation bump after the lock is released.
-pub async fn user_switch_mode(
+/// Revert to the original profile of the run shown in the UI. Never read
+/// a newer draft or a preference-injected copy. The write checks the same
+/// generation again under all three guards after parsing.
+pub(crate) async fn profile_default_mode(
     app: &AppHandle,
+    expected: &crate::kernel::commands::ExpectedRun,
+) -> Result<String, String> {
+    use crate::kernel::commands::STALE_WRITE;
+    let accepted = {
+        let state = app.state::<CoreState>();
+        let core = state.0.lock().map_err(|_lock| STALE_WRITE)?;
+        expected.bundled(&core).ok_or(STALE_WRITE)?;
+        core.profile_input().ok_or(STALE_WRITE)?
+    };
+    tokio::task::spawn_blocking(move || {
+        let profile = accepted.profile.as_ref()?;
+        zephyr_kernel::mihomo::profile_mode(&profile.original)
+    })
+    .await
+    .map_err(|_join| STALE_WRITE)?
+    .map(|mode| mode.as_str().to_owned())
+    .ok_or_else(|| "Cannot determine the active profile's default mode".to_owned())
+}
+
+/// Persist only after the controller for this run has reported the requested
+/// mode. A concurrent subscription restore observes the generation bump even
+/// if a reply was lost. The caller retains all three lifecycle guards.
+pub(crate) fn user_switch_mode(
+    app: &AppHandle,
+    controller: &Writer<'_>,
     mode: &str,
+    selection: Option<crate::kernel::control::ModeRoute<'_>>,
     clear_preference: bool,
 ) -> Result<(), String> {
+    use crate::kernel::commands::STALE_WRITE;
+    const UNKNOWN: &str = "Mode switch outcome is unconfirmed";
     if !matches!(mode, "rule" | "global" | "direct") {
-        return Err(format!("Invalid mode: {mode}"));
+        return Err("Invalid proxy mode".to_owned());
     }
-    // The mode lock is held only while core state is being switched or restored
-    // (it is released during the fallback download, guarded by
-    // GLOBAL_FALLBACK_ACTIVE), so user switches fail fast with a clear error
-    // instead of blocking the UI.
-    let lock_guard = match tokio::time::timeout(
-        Duration::from_millis(1500),
-        GLOBAL_MODE_LOCK.clone().lock_owned(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(_timeout) => {
-            return Err("Subscription update in progress, please try again".to_owned());
+    if !controller.current() {
+        return Err(STALE_WRITE.to_owned());
+    }
+    if let Some(route) = selection {
+        let text = {
+            let core = app.state::<CoreState>();
+            let guard = core.0.lock().map_err(|_lock| STALE_WRITE)?;
+            let applied = guard
+                .applied()
+                .filter(|a| Some(a.run) == guard.run_ref())
+                .ok_or(STALE_WRITE)?;
+            let accepted = std::sync::Arc::clone(&applied.text);
+            drop(guard);
+            accepted
+        };
+        controller.prepare_selection(text.delivered(), route, notify_user_node_changed)?;
+        if !controller.current() {
+            return Err(STALE_WRITE.to_owned());
         }
-    };
-    // The PUT runs first: only an accepted mode is recorded (generation bump +
-    // persisted setting). The lock is held across the PUT and the bump, so a
-    // concurrent restore cannot interleave; a failed request bumps nothing and
-    // persists nothing, leaving a pending fallback restore intact and the
-    // persisted preference consistent with the live core.
-    //
-    // When the core is not running there is nothing to PUT: the mode is still
-    // recorded so it applies at the next start (the previous settings-write
-    // path also did not depend on a running core).
-    let core_running = is_core_running(app);
-    if core_running && set_mihomo_mode(app, mode).await.is_none() {
-        return Err(format!("Failed to switch Mihomo mode to '{mode}'"));
     }
-    notify_user_mode_changed();
-    // `None` records "use the default" rather than naming the mode we just
-    // switched to. Both are coherent with the live core here, because the core is
-    // being set to exactly that default; the difference matters only to a
-    // concurrent user switch, which this same lock serialises against.
-    let persisted = persist_mode_setting(app, if clear_preference { None } else { Some(mode) });
-    drop(lock_guard);
-    persisted
+    match controller.send(&ClashRequest::patch_mode(mode), Duration::from_secs(1)) {
+        Ok((status, _)) if status.is_success() => notify_user_mode_changed(),
+        Err(DispatchError::Unconfirmed) => {
+            notify_user_mode_changed();
+            return Err(UNKNOWN.to_owned());
+        }
+        _ => return Err("Failed to switch proxy mode".to_owned()),
+    }
+    let confirmed = controller
+        .send(&ClashRequest::get_configs(), Duration::from_secs(1))
+        .ok()
+        .filter(|(status, _)| status.is_success())
+        .and_then(|(_, bytes)| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|body| ClashDialect::Mihomo.config_mode(&body) == Some(mode));
+    if !confirmed || !controller.current() {
+        return Err(UNKNOWN.to_owned());
+    }
+    persist_mode_setting(app, (!clear_preference).then_some(mode))
 }
 
 /// Persist a user-initiated mode change into `SettingsState` + `settings.json`.
@@ -951,72 +1100,94 @@ where
     (ok, deferred)
 }
 
+/// Captured under the mode lock before the first marker. A successful mode
+/// restore or user adoption clears a pending step, never its dispatch history.
+#[derive(Clone, Copy)]
+struct RestoreOrigin {
+    run: RunRef,
+    mode_generation: Option<u64>,
+    node_generation: Option<u64>,
+    mode_switched: bool,
+}
+
+impl RestoreOrigin {
+    fn capture(run: RunRef) -> Self {
+        Self {
+            run,
+            mode_generation: Some(USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)),
+            node_generation: Some(USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)),
+            mode_switched: false,
+        }
+    }
+
+    fn discard_superseded(
+        self,
+        current: Self,
+        mode: &mut Option<String>,
+        selection: &mut Option<String>,
+    ) -> bool {
+        let mut changed = false;
+        if self.mode_generation != current.mode_generation {
+            changed |= mode.take().is_some();
+        }
+        if self.node_generation != current.node_generation {
+            changed |= selection.take().is_some();
+        }
+        changed
+    }
+}
+
 /// 恢复 Mihomo 的原模式和原 GLOBAL 策略组选择。
 /// 支持在 inline 流程中受 deadline 约束，若时间耗尽则提前退出，由 `ModeRestoreGuard` 的 `Drop` 实现接管在后台异步完成。
 #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
-async fn restore_mihomo_state(
+async fn restore_core_state(
     app: &AppHandle,
     orig_global_now: &mut Option<String>,
     orig_mode: &mut Option<String>,
     candidate_node: Option<&str>,
     deadline: Option<std::time::Instant>,
     on_drop: bool,
-    core_started_at: Option<std::time::Instant>,
-    user_mode_generation: Option<u64>,
-    user_node_generation: Option<u64>,
+    origin: RestoreOrigin,
 ) {
-    let check_core_alive = || -> bool {
-        if let Some(expected_started_at) = core_started_at {
-            let state = app.state::<MihomoState>();
-            let guard = state
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.started_at() != Some(expected_started_at) {
-                return false;
-            }
-        }
-        true
-    };
-
-    if !check_core_alive() {
-        // Do not delete the recovery marker from disk: if the core restarted,
-        // background/startup reconciliation needs the marker to restore the new core.
-        *orig_mode = None;
-        *orig_global_now = None;
+    if !app
+        .state::<CoreState>()
+        .0
+        .lock()
+        .is_ok_and(|core| core.run_ref() == Some(origin.run))
+    {
         return;
     }
-
-    if mihomo_base_api(app).is_none() {
-        return;
-    }
-
-    // Record whether this fallback tier originally switched the mode before any user change overrides it.
-    let fallback_switched_mode = orig_mode.is_some();
-
-    // Check if user changed the mode during download (via settings or UI).
-    // If so, preserve their choice and cancel the mode restore.
-    let user_changed_mode = user_mode_generation
-        .is_some_and(|g| USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g);
-
-    if user_changed_mode {
-        *orig_mode = None;
-        if orig_global_now.is_none() {
-            let _ = remove_global_mode_restore_marker(app);
-        } else if let Err(e) = write_global_mode_restore_marker(
+    // Both decisions precede any marker rewrite or await. In particular,
+    // adopting the temporary route can change both generations without a PUT.
+    if origin.discard_superseded(
+        RestoreOrigin::capture(origin.run),
+        orig_mode,
+        orig_global_now,
+    ) {
+        if let Err(error) = write_global_mode_restore_marker(
             app,
-            None,
+            origin,
+            orig_mode.as_deref(),
             orig_global_now.as_deref(),
             candidate_node,
-            false,
-            true,
+            orig_global_now.is_some(),
         ) {
             crate::emit_warn!(
                 Core,
                 CORE_MODE_RESTORE_FAILED,
-                "Failed to update global mode restore marker after user mode change: {e}"
+                "Failed to retire superseded subscription recovery steps: {error}"
             );
         }
+    }
+    if orig_mode.is_none() && orig_global_now.is_none() {
+        return;
+    }
+    let Some(controller) = mihomo_base_api(app) else {
+        return;
+    };
+    let check_core_alive = || controller.run == origin.run && controller.current();
+    if !check_core_alive() {
+        return;
     }
 
     // Restore captured `orig_mode` (the live mode immediately before global fallback was engaged).
@@ -1030,7 +1201,6 @@ async fn restore_mihomo_state(
     } else {
         None
     };
-    let mode_was_switched = orig_mode.is_some();
     let mut mode_is_safe = orig_mode.is_none();
 
     let is_special_target = |s: &str| {
@@ -1046,7 +1216,7 @@ async fn restore_mihomo_state(
             // Mihomo remains in global mode.
             *orig_mode = None;
             if let Some(orig_node) = orig_global_now.as_deref() {
-                if (fallback_switched_mode || mode_was_switched) && is_special_target(orig_node) {
+                if origin.mode_switched && is_special_target(orig_node) {
                     // Do not restore a DIRECT/REJECT selection while global mode is active
                     // if this tier was the one that switched the mode to global.
                     *orig_global_now = None;
@@ -1065,12 +1235,14 @@ async fn restore_mihomo_state(
                     return None;
                 }
                 // If user changed Mihomo's mode away from "global" during download, do not overwrite it.
-                if let Some(live_mode) = get_mihomo_mode(app).await {
-                    if !live_mode.eq_ignore_ascii_case("global") {
-                        return Some(());
-                    }
+                let live_mode = mode_at(&controller).await?;
+                if canonicalize_mode(&live_mode)? != "global" {
+                    return Some(());
                 }
-                set_mihomo_mode(app, target).await
+                if !check_core_alive() {
+                    return None;
+                }
+                set_mihomo_mode(&controller, target).await
             })
             .await;
 
@@ -1104,14 +1276,15 @@ async fn restore_mihomo_state(
     // 避免在 global 模式下将节点切换回原节点（如 DIRECT）导致流量直接直连泄露。
     if mode_is_safe && orig_mode.is_none() {
         if let Some(orig_node) = orig_global_now.clone() {
-            let is_currently_global = get_mihomo_mode(app)
+            let Some(live_mode) = mode_at(&controller)
                 .await
-                .map(|m| m.eq_ignore_ascii_case("global"))
-                .unwrap_or(false);
-            if is_currently_global
-                && (fallback_switched_mode || mode_was_switched)
-                && is_special_target(&orig_node)
-            {
+                .as_deref()
+                .and_then(canonicalize_mode)
+            else {
+                // Keep the marker until restoring a direct choice is safe.
+                return;
+            };
+            if live_mode == "global" && origin.mode_switched && is_special_target(&orig_node) {
                 *orig_global_now = None;
             }
             if !check_core_alive() {
@@ -1120,12 +1293,12 @@ async fn restore_mihomo_state(
                 return;
             }
             // If user selected a new GLOBAL node during download, preserve their choice.
-            let user_changed_node = user_node_generation.is_some_and(|g| {
+            let user_changed_node = origin.node_generation.is_some_and(|g| {
                 USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g
             });
             if user_changed_node {
                 *orig_global_now = None;
-            } else if let Some(live_now) = get_mihomo_proxy_group_now(app, "GLOBAL").await {
+            } else if let Some(live_now) = get_mihomo_proxy_group_at(&controller, "GLOBAL").await {
                 if let Some(cand) = candidate_node {
                     if live_now != cand {
                         *orig_global_now = None;
@@ -1136,18 +1309,7 @@ async fn restore_mihomo_state(
                 }
             }
             if orig_global_now.is_none() {
-                if orig_mode.is_none() {
-                    let _ = remove_global_mode_restore_marker(app);
-                } else {
-                    let _ = write_global_mode_restore_marker(
-                        app,
-                        orig_mode.as_deref(),
-                        None,
-                        None,
-                        true,
-                        false,
-                    );
-                }
+                let _ = remove_global_mode_restore_marker(app);
                 return;
             }
             let is_missing_flag = std::sync::atomic::AtomicBool::new(false);
@@ -1155,12 +1317,12 @@ async fn restore_mihomo_state(
                 if !check_core_alive() {
                     return None;
                 }
-                if user_node_generation.is_some_and(|g| {
+                if origin.node_generation.is_some_and(|g| {
                     USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g
                 }) {
                     return Some(());
                 }
-                let current_selection = get_mihomo_proxy_group_now(app, "GLOBAL").await;
+                let current_selection = get_mihomo_proxy_group_at(&controller, "GLOBAL").await;
                 let Some(live_now) = current_selection else {
                     // Failed to read current selection; retry verification rather than blindly issuing PUT
                     return None;
@@ -1172,24 +1334,36 @@ async fn restore_mihomo_state(
                 } else if live_now == orig_node {
                     return Some(());
                 }
-                match set_mihomo_proxy_group(app, "GLOBAL", &orig_node).await {
+                if !check_core_alive() {
+                    return None;
+                }
+                // A retry may run after a lost reply. Revalidate the mode
+                // immediately before each potentially bypassing selection.
+                if origin.mode_switched && is_special_target(&orig_node) {
+                    let mode = mode_at(&controller).await?;
+                    if canonicalize_mode(&mode)? == "global" {
+                        return Some(());
+                    }
+                }
+                match set_mihomo_proxy_group_at(&controller, "GLOBAL", &orig_node).await {
                     Ok(()) => {
                         // Defense in depth: the restore PUT and user switches are
                         // serialized by `GLOBAL_MODE_LOCK`, but re-check the
                         // generation after writing so a change that slipped
                         // through any gap stops further restore attempts.
-                        if user_node_generation.is_some_and(|g| {
+                        if origin.node_generation.is_some_and(|g| {
                             USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g
                         }) {
                             return Some(());
                         }
-                        Some(())
+                        let selected = get_mihomo_proxy_group_at(&controller, "GLOBAL").await?;
+                        (selected == orig_node && check_core_alive()).then_some(())
                     }
-                    Err(true) => {
+                    Err(GroupSwitchFailure::Missing) => {
                         is_missing_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                         None
                     }
-                    Err(false) => None,
+                    Err(GroupSwitchFailure::Unconfirmed | GroupSwitchFailure::NotApplied) => None,
                 }
             })
             .await;
@@ -1206,7 +1380,7 @@ async fn restore_mihomo_state(
                     crate::emit_warn!(
                         Core,
                         CORE_GLOBAL_RESTORE_FAILED,
-                        "Original GLOBAL proxy group selection '{orig_node}' no longer exists in proxies; clearing restore marker"
+                        "Original GLOBAL proxy group selection no longer exists in proxies; clearing restore marker"
                     );
                 }
                 *orig_global_now = None;
@@ -1214,13 +1388,13 @@ async fn restore_mihomo_state(
                 crate::emit_warn!(
                     Core,
                     CORE_GLOBAL_RESTORE_DROPPED,
-                    "Failed to restore original GLOBAL proxy group selection '{orig_node}' on drop"
+                    "Failed to restore original GLOBAL proxy group selection on drop"
                 );
             } else if !deferred {
                 crate::emit_warn!(
                     Core,
                     CORE_GLOBAL_RESTORE_FAILED,
-                    "Failed to restore original GLOBAL proxy group selection '{orig_node}'"
+                    "Failed to restore original GLOBAL proxy group selection"
                 );
             }
         }
@@ -1240,10 +1414,10 @@ async fn restore_mihomo_state(
         }
     } else if let Err(e) = write_global_mode_restore_marker(
         app,
+        origin,
         orig_mode.as_deref(),
         orig_global_now.as_deref(),
         candidate_node,
-        orig_mode.is_some(),
         orig_global_now.is_some(),
     ) {
         crate::emit_warn!(
@@ -1265,6 +1439,8 @@ pub(crate) fn restore_marker_tmp_path(path: &std::path::Path) -> std::path::Path
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct GlobalModeRestoreMarker {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<zephyr_kernel::recovery::Run>,
     pub orig_mode: Option<String>,
     pub orig_global_now: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1278,16 +1454,36 @@ pub struct GlobalModeRestoreMarker {
     /// Process instance that wrote this marker (`process_instance_id()`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_id: Option<u64>,
-    /// `USER_NODE_GENERATION` value captured when the marker was written.
+    /// Node generation captured before the first temporary switch.
     /// Only node changes that happened *after* this value may discard the
     /// saved original GLOBAL selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_generation: Option<u64>,
-    /// `USER_MODE_GENERATION` value captured when the marker was written.
+    /// Mode generation captured before the first temporary switch.
     /// Only mode changes that happened *after* this value may discard the
     /// saved original mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_generation: Option<u64>,
+}
+
+impl GlobalModeRestoreMarker {
+    fn obsolete(&self, active: Option<RunRef>) -> bool {
+        let Some(owner) = self.owner else {
+            return true;
+        };
+        if let Some(run) = active {
+            return !self.owns(run);
+        }
+        // With no published configuration, never assume this process has
+        // retired a run merely because the state is temporarily unavailable.
+        RunRef::new(0, 0)
+            .durable()
+            .is_ok_and(|current| current.session != owner.session)
+    }
+
+    fn owns(&self, run: RunRef) -> bool {
+        run.durable().is_ok_and(|owner| self.owner == Some(owner))
+    }
 }
 
 #[must_use]
@@ -1330,21 +1526,49 @@ fn claim_marker_io() -> std::sync::MutexGuard<'static, ()> {
     io
 }
 
-pub fn write_global_mode_restore_marker(
+// Synced siblings only. On Unix the transaction syncs the parent before
+// narrowing its write-ahead record; Windows needs a write-through move.
+fn replace_synced(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let from: Vec<_> = from.as_os_str().encode_wide().chain([0]).collect();
+        let to: Vec<_> = to.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: both buffers remain live and NUL-terminated through the move.
+        let ok = unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    std::fs::rename(from, to)
+}
+
+fn write_global_mode_restore_marker(
     app: &AppHandle,
+    origin: RestoreOrigin,
     orig_mode: Option<&str>,
     orig_global_now: Option<&str>,
     candidate_node: Option<&str>,
-    mode_switched: bool,
     node_switched: bool,
 ) -> Result<(), String> {
     let io = claim_marker_io();
     let result = write_marker_locked(
         app,
+        origin,
         orig_mode,
         orig_global_now,
         candidate_node,
-        mode_switched,
         node_switched,
     );
     drop(io);
@@ -1354,10 +1578,10 @@ pub fn write_global_mode_restore_marker(
 /// Caller holds `MARKER_IO`.
 fn write_marker_locked(
     app: &AppHandle,
+    origin: RestoreOrigin,
     orig_mode: Option<&str>,
     orig_global_now: Option<&str>,
     candidate_node: Option<&str>,
-    mode_switched: bool,
     node_switched: bool,
 ) -> Result<(), String> {
     if orig_mode.is_none() && orig_global_now.is_none() {
@@ -1365,23 +1589,33 @@ fn write_marker_locked(
     }
     let path = global_mode_restore_path(app)
         .ok_or_else(|| "Failed to resolve app data path for restore marker".to_owned())?;
-    let active_config = app
-        .state::<MihomoState>()
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .last_config_path()
-        .map(str::to_owned);
+    let active_config = {
+        let state = app.state::<CoreState>();
+        let core = state
+            .0
+            .lock()
+            .map_err(|_lock| "Controller ownership unavailable")?;
+        if core.run_ref() != Some(origin.run) || core.runtime_reload_unconfirmed() {
+            return Err("Controller ownership changed".to_owned());
+        }
+        core.last_config_path().map(str::to_owned)
+    };
     let marker = GlobalModeRestoreMarker {
+        owner: Some(
+            origin
+                .run
+                .durable()
+                .map_err(|_error| "Controller session unavailable")?,
+        ),
         orig_mode: orig_mode.map(str::to_owned),
         orig_global_now: orig_global_now.map(str::to_owned),
         candidate_node: candidate_node.map(str::to_owned),
         active_config,
-        mode_switched,
+        mode_switched: origin.mode_switched,
         node_switched,
         process_id: Some(process_instance_id()),
-        node_generation: Some(USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)),
-        mode_generation: Some(USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)),
+        node_generation: origin.node_generation,
+        mode_generation: origin.mode_generation,
     };
     let data = serde_json::to_string(&marker)
         .map_err(|e| format!("Failed to serialize restore marker: {e}"))?;
@@ -1391,34 +1625,7 @@ fn write_marker_locked(
         std::io::Write::write_all(&mut file, data.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt as _;
-            let wide_from: Vec<u16> = std::ffi::OsStr::new(&tmp_path)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let wide_to: Vec<u16> = std::ffi::OsStr::new(&path)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            // SAFETY: `wide_from` and `wide_to` are valid null-terminated wide strings
-            // allocated in Rust memory, and MoveFileExW is called with valid flags to
-            // atomically replace the destination without destroying either file on failure.
-            let res = unsafe {
-                windows_sys::Win32::Storage::FileSystem::MoveFileExW(
-                    wide_from.as_ptr(),
-                    wide_to.as_ptr(),
-                    windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
-                        | windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
-                )
-            };
-            if res == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        #[cfg(not(windows))]
-        std::fs::rename(&tmp_path, &path)?;
+        replace_synced(&tmp_path, &path)?;
         #[cfg(unix)]
         if let Some(parent) = path.parent() {
             if let Ok(dir) = std::fs::File::open(parent) {
@@ -1442,41 +1649,6 @@ fn write_marker_locked(
         return Err(e.to_string());
     }
     Ok(())
-}
-
-pub async fn write_global_mode_restore_marker_async(
-    app: AppHandle,
-    orig_mode: Option<String>,
-    orig_global_now: Option<String>,
-    candidate_node: Option<String>,
-    mode_switched: bool,
-    node_switched: bool,
-) -> Result<(), String> {
-    let ticket = issue_marker_ticket();
-    tokio::task::spawn_blocking(move || {
-        let io = lock_marker_io();
-        // A marker operation issued after this one already ran (typically the
-        // restore of a fallback whose future was cancelled while this write was
-        // queued): it is newer, so this write must not overwrite it, and the
-        // caller must not treat the marker as saved.
-        let result = if MARKER_APPLIED.load(std::sync::atomic::Ordering::SeqCst) > ticket {
-            Err("Restore marker write superseded by a newer marker operation".to_owned())
-        } else {
-            MARKER_APPLIED.store(ticket, std::sync::atomic::Ordering::SeqCst);
-            write_marker_locked(
-                &app,
-                orig_mode.as_deref(),
-                orig_global_now.as_deref(),
-                candidate_node.as_deref(),
-                mode_switched,
-                node_switched,
-            )
-        };
-        drop(io);
-        result
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 pub fn remove_global_mode_restore_marker(app: &AppHandle) -> Result<(), String> {
@@ -1612,6 +1784,29 @@ fn marker_choice_is_stale(
     user_changed_node_since_start(current_generation)
 }
 
+// Old versions could persist a temporary GLOBAL selection in mihomo's
+// cache. A retired run cannot distinguish that from a later user choice.
+// Keep the evidence in the same private directory, outside the set of
+// executable markers. A replacement marker must never be moved by this pass.
+fn quarantine_selection(path: &std::path::Path, expected: &GlobalModeRestoreMarker) -> bool {
+    let _io = claim_marker_io();
+    if read_restore_marker_at(path).as_ref() != Some(expected) {
+        return false;
+    }
+    for source in [restore_marker_tmp_path(path), path.to_path_buf()] {
+        let target = path.with_file_name(format!(
+            "{GLOBAL_MODE_RESTORE_FILE}.pending-{}",
+            uuid::Uuid::new_v4()
+        ));
+        match std::fs::rename(source, target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 async fn reconcile_global_mode_restore_inner(
     app: &AppHandle,
     deadline: Option<std::time::Instant>,
@@ -1620,131 +1815,41 @@ async fn reconcile_global_mode_restore_inner(
         return InnerReconcileOutcome::Completed;
     };
 
-    let mut orig_mode = marker.orig_mode;
-    let mut orig_global_now = marker.orig_global_now;
-    let candidate_node = marker.candidate_node;
-
-    // Always verify the live core mode, not only when the marker says the
-    // switch never completed: after a crash and restart the user may have
-    // picked a different mode (e.g. Direct via `switch_mode`) before this
-    // marker is reconciled, and the fallback's global mode must never
-    // overwrite that choice.
-    if let Some(dl) = deadline {
-        if dl
-            .saturating_duration_since(std::time::Instant::now())
-            .is_zero()
-        {
-            return InnerReconcileOutcome::TimedOut;
-        }
-    }
-    let Ok(current_mode) = query_before_deadline(deadline, get_mihomo_mode(app)).await else {
-        return InnerReconcileOutcome::TimedOut;
-    };
-    match current_mode.as_deref() {
-        Some(m) if !m.eq_ignore_ascii_case("global") => {
-            // The core is not in the fallback's global mode: either the switch
-            // never happened or the user changed the mode afterwards. Either
-            // way there is nothing to restore.
-            orig_mode = None;
-        }
-        Some(_) => {}
-        None => {
-            // Controller query failed: cannot confirm, retain marker for future reconciliation.
-            return InnerReconcileOutcome::CoreUnavailable;
-        }
-    }
-
-    // Always verify the live GLOBAL selection, not only when the marker says
-    // the node switch never completed: after a crash and restart the user may
-    // have picked a different node before this marker is reconciled, and the
-    // fallback's original selection must never overwrite that choice.
-    if let Some(dl) = deadline {
-        if dl
-            .saturating_duration_since(std::time::Instant::now())
-            .is_zero()
-        {
-            return InnerReconcileOutcome::TimedOut;
-        }
-    }
-    // The GLOBAL selection only matters when the marker actually saved one. A
-    // mode-only marker (the fallback switched mode but not node) must not depend
-    // on the GLOBAL group being queryable: otherwise a failing `/proxies/GLOBAL`
-    // would block the saved mode from ever being restored.
-    if orig_global_now.is_some() {
-        let Ok(current_node) =
-            query_before_deadline(deadline, get_mihomo_proxy_group_now(app, "GLOBAL")).await
-        else {
-            return InnerReconcileOutcome::TimedOut;
-        };
-        match current_node.as_deref() {
-            Some(curr) => {
-                if let Some(cand) = &candidate_node {
-                    if curr != cand {
-                        orig_global_now = None;
-                    }
-                } else {
-                    orig_global_now = None;
-                }
-            }
-            None => {
-                // Controller query failed: cannot confirm, retain marker for future reconciliation.
-                return InnerReconcileOutcome::CoreUnavailable;
-            }
-        }
-    }
-
-    let current_cfg = app
-        .state::<MihomoState>()
+    // Check ownership before requiring a controller. A previous session's
+    // marker must not block an extension or a fresh start with no controller.
+    let active = app
+        .state::<CoreState>()
         .0
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .last_config_path()
-        .map(str::to_owned);
-    // The GLOBAL selection is profile-specific: keep it only when the active
-    // profile is known to be the marker's. A changed profile, or an unnamed one
-    // on either side (the minimal fallback config), drops it. The mode is
-    // core-wide, so it is still restored below.
-    let same_profile = matches!(
-        (marker.active_config.as_deref(), current_cfg.as_deref()),
-        (Some(saved), Some(current)) if saved == current
-    );
-    if !same_profile {
-        orig_global_now = None;
-    }
-
-    let configured_mode = app
-        .state::<crate::SettingsState>()
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .mode
-        .clone();
-    if let Some(cfg_mode) = configured_mode {
-        if cfg_mode.eq_ignore_ascii_case("global") {
-            orig_mode = None;
+        .ok()
+        .and_then(|core| core.run_ref());
+    if marker.obsolete(active) {
+        if marker.node_switched && marker.orig_global_now.is_some() {
+            if !global_mode_restore_path(app)
+                .is_some_and(|path| quarantine_selection(&path, &marker))
+            {
+                return InnerReconcileOutcome::TimedOut;
+            }
+            crate::emit_warn!(
+                Core,
+                CORE_GLOBAL_RESTORE_FAILED,
+                "Interrupted subscription update from an earlier session. Check the GLOBAL selection before using global mode."
+            );
+            return InnerReconcileOutcome::NeedsReview;
         }
-    }
-
-    if orig_mode.is_none() && orig_global_now.is_none() {
         let _ = remove_global_mode_restore_marker(app);
         return InnerReconcileOutcome::Completed;
     }
-
-    let core_started_at = app
-        .state::<MihomoState>()
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .started_at();
-
-    if let Some(dl) = deadline {
-        if dl
-            .saturating_duration_since(std::time::Instant::now())
-            .is_zero()
-        {
-            return InnerReconcileOutcome::TimedOut;
-        }
+    let Some(controller) = mihomo_base_api(app) else {
+        return InnerReconcileOutcome::CoreUnavailable;
+    };
+    let run = controller.run;
+    if !marker.owns(run) || !controller.current() {
+        return InnerReconcileOutcome::CoreUnavailable;
     }
+    let mut orig_mode = marker.orig_mode.filter(|_| marker.mode_switched);
+    let mut orig_global_now = marker.orig_global_now.filter(|_| marker.node_switched);
+    let candidate_node = marker.candidate_node;
 
     let current_generation = USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
     // A node change may only discard the saved original GLOBAL selection when it
@@ -1781,16 +1886,139 @@ async fn reconcile_global_mode_restore_inner(
         orig_mode = None;
     }
 
-    restore_mihomo_state(
+    if orig_mode.is_none() && orig_global_now.is_none() {
+        let _ = remove_global_mode_restore_marker(app);
+        return InnerReconcileOutcome::Completed;
+    }
+
+    // Always verify the live core mode, not only when the marker says the
+    // switch never completed: after a crash and restart the user may have
+    // picked a different mode (e.g. Direct via `switch_mode`) before this
+    // marker is reconciled, and the fallback's global mode must never
+    // overwrite that choice.
+    if let Some(dl) = deadline {
+        if dl
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+        {
+            return InnerReconcileOutcome::TimedOut;
+        }
+    }
+    let Ok(current_mode) = query_before_deadline(deadline, mode_at(&controller)).await else {
+        return InnerReconcileOutcome::TimedOut;
+    };
+    match current_mode.as_deref() {
+        Some(m) if !m.eq_ignore_ascii_case("global") => {
+            // The core is not in the fallback's global mode: either the switch
+            // never happened or the user changed the mode afterwards. Either
+            // way there is nothing to restore.
+            orig_mode = None;
+        }
+        Some(_) => {}
+        None => {
+            // Controller query failed: cannot confirm, retain marker for future reconciliation.
+            return InnerReconcileOutcome::CoreUnavailable;
+        }
+    }
+
+    // Always verify the live GLOBAL selection, not only when the marker says
+    // the node switch never completed: after a crash and restart the user may
+    // have picked a different node before this marker is reconciled, and the
+    // fallback's original selection must never overwrite that choice.
+    if let Some(dl) = deadline {
+        if dl
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+        {
+            return InnerReconcileOutcome::TimedOut;
+        }
+    }
+    // The GLOBAL selection only matters when the marker actually saved one. A
+    // mode-only marker (the fallback switched mode but not node) must not depend
+    // on the GLOBAL group being queryable: otherwise a failing `/proxies/GLOBAL`
+    // would block the saved mode from ever being restored.
+    if orig_global_now.is_some() {
+        let Ok(current_node) =
+            query_before_deadline(deadline, get_mihomo_proxy_group_at(&controller, "GLOBAL")).await
+        else {
+            return InnerReconcileOutcome::TimedOut;
+        };
+        match current_node.as_deref() {
+            Some(curr) => {
+                if let Some(cand) = &candidate_node {
+                    if curr != cand {
+                        orig_global_now = None;
+                    }
+                } else {
+                    orig_global_now = None;
+                }
+            }
+            None => {
+                // Controller query failed: cannot confirm, retain marker for future reconciliation.
+                return InnerReconcileOutcome::CoreUnavailable;
+            }
+        }
+    }
+
+    let current_cfg = app
+        .state::<CoreState>()
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .last_config_path()
+        .map(str::to_owned);
+    // The GLOBAL selection is profile-specific: keep it only when the active
+    // profile is known to be the marker's. A changed profile, or an unnamed one
+    // on either side (the minimal fallback config), drops it. The mode is
+    // core-wide, so it is still restored below.
+    let same_profile = matches!(
+        (marker.active_config.as_deref(), current_cfg.as_deref()),
+        (Some(saved), Some(current)) if saved == current
+    );
+    if !same_profile {
+        orig_global_now = None;
+    }
+
+    let configured_mode = app
+        .state::<crate::SettingsState>()
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .mode
+        .clone();
+    if let Some(cfg_mode) = configured_mode {
+        if cfg_mode.eq_ignore_ascii_case("global") {
+            orig_mode = None;
+        }
+    }
+
+    if orig_mode.is_none() && orig_global_now.is_none() {
+        let _ = remove_global_mode_restore_marker(app);
+        return InnerReconcileOutcome::Completed;
+    }
+
+    if let Some(dl) = deadline {
+        if dl
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+        {
+            return InnerReconcileOutcome::TimedOut;
+        }
+    }
+
+    restore_core_state(
         app,
         &mut orig_global_now,
         &mut orig_mode,
         candidate_node.as_deref(),
         deadline,
         false,
-        core_started_at,
-        None,
-        Some(current_generation),
+        RestoreOrigin {
+            run,
+            mode_generation: marker.mode_generation,
+            node_generation: marker.node_generation,
+            mode_switched: marker.mode_switched,
+        },
     )
     .await;
 
@@ -1804,6 +2032,8 @@ pub enum ReconcileResult {
     NotNeeded,
     /// Restore marker was successfully reconciled and cleared.
     Reconciled,
+    /// An earlier session may have persisted a temporary selection.
+    NeedsReview,
     /// Core is not running or API is unavailable; marker remains on disk for future reconciliation.
     CoreUnavailable,
     /// Timed out acquiring the lock or waiting for the deadline; marker remains
@@ -1838,6 +2068,7 @@ async fn query_before_deadline<T>(
 /// completion from a back-off (controller unavailable or deadline exhausted).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InnerReconcileOutcome {
+    NeedsReview,
     /// Reconciliation ran to completion (restore attempted or nothing left to do).
     Completed,
     /// Backed off because the controller/API was unavailable.
@@ -1862,10 +2093,6 @@ pub async fn reconcile_global_mode_restore_with_deadline(
 ) -> ReconcileResult {
     if read_global_mode_restore_marker(app).is_none() {
         return ReconcileResult::NotNeeded;
-    }
-
-    if mihomo_base_api(app).is_none() {
-        return ReconcileResult::CoreUnavailable;
     }
 
     // An in-flight Global-mode fallback owns the current mode and GLOBAL
@@ -1909,6 +2136,7 @@ pub async fn reconcile_global_mode_restore_with_deadline(
 
     drop(lock_guard);
     match outcome {
+        InnerReconcileOutcome::NeedsReview => ReconcileResult::NeedsReview,
         InnerReconcileOutcome::CoreUnavailable => ReconcileResult::CoreUnavailable,
         InnerReconcileOutcome::TimedOut => ReconcileResult::TimedOut,
         InnerReconcileOutcome::Completed => {
@@ -1921,22 +2149,20 @@ pub async fn reconcile_global_mode_restore_with_deadline(
     }
 }
 
-/// Drop guard: 在发出 mode 切换前先行构造 guard。
-/// 即使后续的 `set_mihomo_mode`、`get_mihomo_active_node_and_global_now`、
-/// `set_mihomo_proxy_group`、sleep 或 download 任务被超时取消（Cancel），
-/// 也能在 drop 时恢复 core 的原模式和原节点选择，并在恢复执行期间持续持有互斥锁。
+// Only the interrupted legacy download fixture can create a temporary
+// GLOBAL selection. Production subscription transfers use a private route.
+#[cfg(all(test, target_os = "linux"))]
 struct ModeRestoreGuard {
     app: tauri::AppHandle,
     orig_mode: Option<String>,
     orig_global_now: Option<String>,
     candidate_node: Option<String>,
     lock_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-    core_started_at: Option<std::time::Instant>,
-    user_mode_generation: Option<u64>,
-    user_node_generation: Option<u64>,
+    origin: RestoreOrigin,
     switch_dispatched: bool,
 }
 
+#[cfg(all(test, target_os = "linux"))]
 impl Drop for ModeRestoreGuard {
     fn drop(&mut self) {
         let app = self.app.clone();
@@ -1944,9 +2170,7 @@ impl Drop for ModeRestoreGuard {
         let mut orig_global_now = self.orig_global_now.take();
         let candidate_node = self.candidate_node.take();
         let lock_guard = self.lock_guard.take();
-        let core_started_at = self.core_started_at;
-        let user_mode_generation = self.user_mode_generation;
-        let user_node_generation = self.user_node_generation;
+        let origin = self.origin;
         if orig_mode.is_some() || orig_global_now.is_some() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
@@ -1960,16 +2184,14 @@ impl Drop for ModeRestoreGuard {
                         // A tokio Mutex lock never fails, so this simply waits.
                         None => Some(GLOBAL_MODE_LOCK.clone().lock_owned().await),
                     };
-                    restore_mihomo_state(
+                    restore_core_state(
                         &app,
                         &mut orig_global_now,
                         &mut orig_mode,
                         candidate_node.as_deref(),
                         None,
                         true,
-                        core_started_at,
-                        user_mode_generation,
-                        user_node_generation,
+                        origin,
                     )
                     .await;
                     GLOBAL_FALLBACK_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1980,7 +2202,7 @@ impl Drop for ModeRestoreGuard {
                 crate::emit_warn!(
                     Core,
                     CORE_MODE_RESTORE_DROPPED,
-                    "No Tokio runtime available in Drop; mihomo mode '{orig_mode:?}' and GLOBAL selection '{orig_global_now:?}' were not restored"
+                    "No runtime available for restoring the previous mode and selection"
                 );
             }
         } else {
@@ -1998,10 +2220,21 @@ impl Drop for ModeRestoreGuard {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct FailMetadataOnce(pub std::sync::atomic::AtomicBool);
+
 #[derive(serde::Serialize)]
 pub struct DownloadSubResult {
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    #[serde(skip)]
+    pub(crate) refresh: Option<Box<crate::kernel::prepared::refresh::Target>>,
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    #[serde(skip)]
+    pub(crate) revision: [u8; 32],
     pub name: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) graft: Option<answers::Report>,
 }
 
 /// Join per-tier failures with `"; "`, the separator `classify_sub_error` and
@@ -2138,6 +2371,14 @@ async fn do_download_stream(
         ));
     }
 
+    finish_download(resp, url, tier_deadline).await
+}
+
+async fn finish_download(
+    resp: reqwest::Response,
+    url: &str,
+    tier_deadline: std::time::Instant,
+) -> Result<(Vec<u8>, String, String, Option<String>), DownloadStreamError> {
     if let Some(content_length) = resp.content_length() {
         if usize::try_from(content_length).unwrap_or(0) > MAX_RESPONSE_SIZE {
             return Err(DownloadStreamError::Transport(format!(
@@ -2179,387 +2420,25 @@ async fn do_download_stream(
     Ok((bytes, sub_info_header, requested_url, disp_filename))
 }
 
-async fn try_global_mode_tier(
-    app: &AppHandle,
-    m_url: &str,
-    url: &str,
-    user_agent: Option<&str>,
-    total_deadline: std::time::Instant,
-    fake_ip_ranges: &zephyr_core::config::FakeIpRanges,
-) -> Result<(Vec<u8>, String, String, Option<String>), DownloadStreamError> {
-    let remaining = total_deadline.saturating_duration_since(std::time::Instant::now());
-    if remaining < Duration::from_millis(3000) {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: Skipped due to deadline exhaustion".to_owned(),
-        ));
-    }
-
-    let lock_wait = remaining.min(Duration::from_millis(1500));
+#[cfg(test)]
+async fn admit_global_download(
+    lock_wait: Duration,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, DownloadStreamError> {
     let lock_guard = tokio::time::timeout(lock_wait, GLOBAL_MODE_LOCK.clone().lock_owned())
         .await
         .map_err(|_timeout| {
             DownloadStreamError::Transport("Global-mode: Skipped due to lock contention".to_owned())
         })?;
 
-    // The active fake-IP ranges come from the caller's single verified read of the
-    // running configuration. Re-reading here would silently fall back to the
-    // built-in defaults on failure, letting a redirect into a custom
-    // `dns.fake-ip-range` pass the synthetic-address checks below.
-
-    // Reject a concurrent fallback *before* interpreting any marker as crash
-    // recovery. The mode lock is released for the duration of the download, so
-    // this flag is the actual mutual exclusion — and a marker found at this
-    // point can belong to a fallback that is still running, not only to one that
-    // terminated. Reconciling a live download's marker restores the mode and
-    // node selection it saved before switching, undoing the global routing it is
-    // mid-stream and relying on.
-    //
-    // A genuinely terminated fallback leaves the flag false: it is in-memory
-    // only, so a process restart resets it while the marker survives on disk.
-    // Its marker is therefore still reconciled below.
-    //
-    // A check here is sufficient rather than just advisory: a fallback sets the
-    // flag and writes its marker while it still holds `GLOBAL_MODE_LOCK`, and
-    // only releases that lock to stream. So whoever holds the lock now either
-    // sees the flag set, or the writer had already terminated. The `swap` claim
-    // further down stays as the authoritative acquisition.
-    if GLOBAL_FALLBACK_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+    // Both admissions hold GLOBAL_MODE_LOCK. No new reader can enter
+    // between this check and publication of GLOBAL_FALLBACK_ACTIVE.
+    if NORMAL_DOWNLOADS.try_write().is_err() {
         return Err(DownloadStreamError::Transport(
-            "Global-mode: Another fallback is already in progress".to_owned(),
+            "Global-mode: A normal proxy download is in progress".to_owned(),
         ));
     }
 
-    // If an unrestored recovery marker exists from an earlier abnormal termination,
-    // reconcile it first under the held mutex before observing current state.
-    if read_global_mode_restore_marker(app).is_some() {
-        reconcile_global_mode_restore_inner(app, Some(total_deadline)).await;
-        if read_global_mode_restore_marker(app).is_some() {
-            return Err(DownloadStreamError::Transport(
-                "Global-mode: Pending recovery marker could not be reconciled".to_owned(),
-            ));
-        }
-    }
-
-    let orig_mode = get_mihomo_mode(app).await.ok_or_else(|| {
-        DownloadStreamError::Transport("Global-mode: Failed to get current Mihomo mode".to_owned())
-    })?;
-
-    let (active_node, global_now) = get_mihomo_active_node_and_global_now(app)
-        .await
-        .ok_or_else(|| {
-            DownloadStreamError::Transport(
-                "Global-mode: No eligible proxy node found in GLOBAL group".to_owned(),
-            )
-        })?;
-
-    let orig_global_now = global_now.ok_or_else(|| {
-        DownloadStreamError::Transport(
-            "Global-mode: Original GLOBAL proxy group selection is unknown".to_owned(),
-        )
-    })?;
-
-    let need_mode_switch = !orig_mode.eq_ignore_ascii_case("global");
-    let need_node_switch = orig_global_now != active_node;
-
-    if !need_mode_switch && !need_node_switch {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: Already in global mode with active node selected".to_owned(),
-        ));
-    }
-
-    // Re-check cumulative deadline before mutating any core state.
-    // Require enough remaining time for mode/node switching, settle delay (150ms),
-    // minimum usable download window (800ms), and downstream restoration reserve (1500ms).
-    let rem_before_mutate = total_deadline.saturating_duration_since(std::time::Instant::now());
-    let switch_budget_ms =
-        (if need_mode_switch { 400 } else { 0 }) + (if need_node_switch { 400 } else { 0 });
-    let min_pre_mutate_budget = Duration::from_millis(1500 + 800 + 150 + switch_budget_ms);
-    if rem_before_mutate < min_pre_mutate_budget {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: Skipped due to deadline exhaustion".to_owned(),
-        ));
-    }
-
-    let core_started_at = {
-        let state = app.state::<MihomoState>();
-        let guard = state
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.started_at()
-    };
-
-    // Reject a concurrent fallback before touching any state: the mode lock is
-    // released during the download, so this flag provides the mutual exclusion.
-    if GLOBAL_FALLBACK_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: Another fallback is already in progress".to_owned(),
-        ));
-    }
-
-    let mut restore_guard = ModeRestoreGuard {
-        app: app.clone(),
-        orig_mode: None,
-        orig_global_now: None,
-        candidate_node: need_node_switch.then(|| active_node.clone()),
-        lock_guard: Some(lock_guard),
-        core_started_at,
-        user_mode_generation: need_mode_switch
-            .then(|| USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)),
-        user_node_generation: need_node_switch
-            .then(|| USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)),
-        switch_dispatched: false,
-    };
-
-    // 在修改 Mihomo 状态前，先持久化恢复标记至磁盘（记录初始未切换状态）。
-    // 这样即便进程遭遇 SIGKILL、崩溃中止或意外掉电，
-    // 也能保证磁盘具备写入权限并记录预切换上下文。
-    if let Err(e) = write_global_mode_restore_marker_async(
-        app.clone(),
-        need_mode_switch.then_some(orig_mode.clone()),
-        need_node_switch.then_some(orig_global_now.clone()),
-        need_node_switch.then_some(active_node.clone()),
-        false,
-        false,
-    )
-    .await
-    {
-        crate::emit_warn!(
-            Core,
-            CORE_MODE_RESTORE_FAILED,
-            "Skipping global-mode fallback: failed to persist recovery marker: {e}"
-        );
-        return Err(DownloadStreamError::Transport(format!(
-            "Global-mode: Failed to persist recovery marker: {e}"
-        )));
-    }
-
-    let check_core_current = || -> bool {
-        let state = app.state::<MihomoState>();
-        let guard = state
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.started_at() == core_started_at && guard.started_at().is_some()
-    };
-
-    let mode_switched = if need_mode_switch {
-        if !check_core_current() {
-            restore_guard.orig_mode = None;
-            return Err(DownloadStreamError::Transport(
-                "Global-mode: Core restarted before mode switch".to_owned(),
-            ));
-        }
-        // Arm before the call: the switch may apply even if the response is lost.
-        restore_guard.orig_mode = Some(orig_mode.clone());
-        if let Err(e) = write_global_mode_restore_marker_async(
-            app.clone(),
-            Some(orig_mode.clone()),
-            need_node_switch.then_some(orig_global_now.clone()),
-            need_node_switch.then_some(active_node.clone()),
-            true,
-            false,
-        )
-        .await
-        {
-            restore_guard.orig_mode = None;
-            return Err(DownloadStreamError::Transport(format!(
-                "Global-mode: Failed to persist mode restore marker: {e}"
-            )));
-        }
-        if restore_guard
-            .user_mode_generation
-            .is_some_and(|g| USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g)
-        {
-            restore_guard.orig_mode = None;
-            let _ = remove_global_mode_restore_marker(app);
-            return Err(DownloadStreamError::Transport(
-                "Global-mode: User changed mode during preparation".to_owned(),
-            ));
-        }
-        restore_guard.switch_dispatched = true;
-        if set_mihomo_mode(app, "global").await.is_none() {
-            return Err(DownloadStreamError::Transport(
-                "Global-mode: Failed to switch Mihomo mode to global".to_owned(),
-            ));
-        }
-        true
-    } else {
-        false
-    };
-
-    if need_node_switch {
-        if !check_core_current() {
-            return Err(DownloadStreamError::Transport(
-                "Global-mode: Core restarted before node switch".to_owned(),
-            ));
-        }
-        // Arm before the call: the switch may apply even if the response is lost.
-        restore_guard.orig_global_now = Some(orig_global_now.clone());
-        if let Err(e) = write_global_mode_restore_marker_async(
-            app.clone(),
-            need_mode_switch.then_some(orig_mode.clone()),
-            Some(orig_global_now.clone()),
-            Some(active_node.clone()),
-            mode_switched,
-            true,
-        )
-        .await
-        {
-            restore_guard.orig_global_now = None;
-            return Err(DownloadStreamError::Transport(format!(
-                "Global-mode: Failed to persist node restore marker: {e}"
-            )));
-        }
-        if restore_guard
-            .user_node_generation
-            .is_some_and(|g| USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g)
-        {
-            restore_guard.orig_global_now = None;
-            // The user changed the node before the fallback switch, so drop the
-            // persisted node-restore state: crash recovery must not restore the
-            // original selection when the user may have chosen the candidate
-            // node themselves. Keep mode restoration (if the mode was switched)
-            // so recovery still restores the mode; drop the marker otherwise.
-            let keep_mode = restore_guard.orig_mode.clone();
-            if let Err(e) = write_global_mode_restore_marker_async(
-                app.clone(),
-                keep_mode,
-                None,
-                None,
-                mode_switched,
-                false,
-            )
-            .await
-            {
-                crate::emit_warn!(
-                    Core,
-                    CORE_MODE_RESTORE_FAILED,
-                    "Failed to update restore marker after user node change: {e}"
-                );
-            }
-            return Err(DownloadStreamError::Transport(
-                "Global-mode: User changed node during preparation".to_owned(),
-            ));
-        }
-        restore_guard.switch_dispatched = true;
-        if set_mihomo_proxy_group(app, "GLOBAL", &active_node)
-            .await
-            .is_err()
-        {
-            crate::emit_warn!(
-                Core,
-                CORE_GLOBAL_SWITCH_FAILED,
-                "Failed to switch GLOBAL proxy group to '{active_node}'"
-            );
-            return Err(DownloadStreamError::Transport(format!(
-                "Global-mode: Failed to select node '{active_node}'"
-            )));
-        }
-    }
-
-    // 切换后短暂等待 mihomo 生效
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    if !check_core_current() {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: Core restarted after mode switch".to_owned(),
-        ));
-    }
-
-    let rem_dl = total_deadline.saturating_duration_since(std::time::Instant::now());
-    // Reserve at least 1500ms for state restoration
-    let downstream_reserve = Duration::from_millis(1500);
-    let usable_dl = rem_dl.saturating_sub(downstream_reserve);
-    let (conn_to, req_to) = if usable_dl < Duration::from_millis(800) {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: Skipped due to deadline exhaustion".to_owned(),
-        ));
-    } else {
-        (
-            Duration::from_millis(1500).min(usable_dl),
-            Duration::from_millis(5000).min(usable_dl),
-        )
-    };
-
-    let client = build_http_client_with_proxy(
-        user_agent,
-        None,
-        Some(m_url.to_owned()),
-        None,
-        conn_to,
-        rem_dl,
-        fake_ip_ranges,
-    )
-    .map_err(|e| DownloadStreamError::Transport(format!("Global-mode client build: {e}")))?;
-
-    let download_deadline = total_deadline
-        .checked_sub(downstream_reserve)
-        .unwrap_or(total_deadline);
-    let header_deadline = (std::time::Instant::now() + req_to).min(download_deadline);
-    // Release the mode lock for the download: user mode/node switches must not
-    // block for the whole fallback window (they fail fast after 1.5s). The
-    // generation counters protect the restore decisions while the lock is
-    // released, and `GLOBAL_FALLBACK_ACTIVE` keeps fallbacks mutually exclusive.
-    drop(restore_guard.lock_guard.take());
-    let download_res = do_download_stream(
-        &client,
-        url,
-        header_deadline,
-        download_deadline,
-        true,
-        Some(app),
-        None,
-        fake_ip_ranges,
-    )
-    .await;
-
-    // Re-acquire the mode lock for the inline restore so the restore's
-    // generation check and its PUT stay serialized against concurrent user
-    // switches. If it cannot be acquired quickly, the restore is left to the
-    // `ModeRestoreGuard` Drop, which waits for the lock in a background task and
-    // holds the fallback flag until the restore finishes. Running the restore
-    // inline WITHOUT the lock would let a second fallback or a user switch
-    // interleave with its checks and updates.
-    restore_guard.lock_guard = tokio::time::timeout(
-        Duration::from_millis(1500),
-        GLOBAL_MODE_LOCK.clone().lock_owned(),
-    )
-    .await
-    .ok();
-    if restore_guard.lock_guard.is_some() {
-        // 正常流程：尝试恢复原模式和策略组选择。
-        // 传递 restore_guard 字段的可变引用，成功恢复的字段会被置为 None；
-        // 若在 inline 恢复执行期间任务被取消，guard 内部尚未恢复的字段完好无损，
-        // Drop 守卫将在后台继续接管恢复，并在恢复期间继续持有互斥锁。
-        restore_mihomo_state(
-            app,
-            &mut restore_guard.orig_global_now,
-            &mut restore_guard.orig_mode,
-            restore_guard.candidate_node.as_deref(),
-            Some(total_deadline),
-            false,
-            core_started_at,
-            restore_guard.user_mode_generation,
-            restore_guard.user_node_generation,
-        )
-        .await;
-    }
-    drop(restore_guard);
-
-    match download_res {
-        Ok(data) => Ok(data),
-        Err(DownloadStreamError::Ssrf(e)) => Err(DownloadStreamError::Ssrf(format!(
-            "Global-mode SSRF blocked: {e}"
-        ))),
-        Err(DownloadStreamError::Http(status, e)) => Err(DownloadStreamError::Http(
-            status,
-            format!("Global-mode: {e}"),
-        )),
-        Err(DownloadStreamError::Transport(e)) => {
-            Err(DownloadStreamError::Transport(format!("Global-mode: {e}")))
-        }
-    }
+    Ok(lock_guard)
 }
 
 pub(crate) async fn download_sub_inner(
@@ -2567,15 +2446,20 @@ pub(crate) async fn download_sub_inner(
     url: String,
     name: String,
     user_agent: Option<String>,
-    overwrite: bool,
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    scheduled: crate::kernel::prepared::refresh::ScheduledSave,
 ) -> Result<DownloadSubResult, String> {
     download_sub_inner_with_budget(
         app,
         url,
         name,
-        user_agent,
-        overwrite,
-        false,
+        DownloadSubOptions {
+            user_agent,
+            overwrite: true,
+            new_allow_private_network: false,
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            scheduled: Some(scheduled),
+        },
         Duration::from_millis(14000),
     )
     .await
@@ -2633,15 +2517,14 @@ impl Drop for PendingSubscriptionSave {
     }
 }
 
-pub(crate) async fn download_sub_inner_with_budget(
+async fn download_sub_inner_with_budget(
     app: &AppHandle,
     url: String,
     name: String,
-    user_agent: Option<String>,
-    overwrite: bool,
-    new_allow_private_network: bool,
+    options: DownloadSubOptions,
     budget: Duration,
 ) -> Result<DownloadSubResult, String> {
+    crate::kernel::prepared::native::startup::require_network(app)?;
     // The budget bounds download/preparation and admission to the save. Once
     // admitted, await the complete commit or rollback instead of reporting a
     // timeout while a detached blocking worker can still publish the profile.
@@ -2661,11 +2544,7 @@ pub(crate) async fn download_sub_inner_with_budget(
         app,
         url,
         name,
-        DownloadSubOptions {
-            user_agent,
-            overwrite,
-            new_allow_private_network,
-        },
+        options,
         total_deadline,
         std::sync::Arc::clone(&admission),
     );
@@ -2684,7 +2563,7 @@ pub(crate) async fn download_sub_inner_with_budget(
 }
 
 /// Whether `content` may supply a rule-derived name: either it went through
-/// the YAML parse-and-reserialize step below, or it parses on its own as a
+/// the YAML validation step below, or it parses on its own as a
 /// mapping with a `rules` sequence. Content kept unparsed is a node list,
 /// which fails this parse and keeps `None`, matching the full parser.
 fn content_may_supply_rule_name(content_is_parsed_yaml: bool, content: &str) -> bool {
@@ -2700,12 +2579,12 @@ fn content_may_supply_rule_name(content_is_parsed_yaml: bool, content: &str) -> 
 /// or JSON, is parsed, stripped of dangerous keys and written back as YAML:
 /// the profile is a `.yaml` file and every later reader (the editor, the
 /// rule and provider readers, the runtime config merge) expects YAML text.
-/// Only a node list of URLs (see [`is_url_list`]) is kept as is. Other
+/// Unchanged safe YAML and URL lists keep their source text. Other
 /// content that has a Clash marker, or whose first key starts with `http`
 /// (`http-port:`), must parse to a mapping. Content without them is
 /// accepted only as a YAML mapping holding a `proxies` or `proxy-groups`
-/// list (keys spelled `"proxies":` or `proxies :`); anything else, valid
-/// JSON that is not a Clash config included, is rejected.
+/// list (keys spelled `"proxies":` or `proxies :`); other formats must pass the
+/// independent managed import and replay checks.
 ///
 /// Returns the text and whether it went through the parse step, which is
 /// what [`content_may_supply_rule_name`] needs.
@@ -2724,13 +2603,14 @@ fn normalize_subscription_content(mut content: String) -> Result<(String, bool),
 
     // A JSON body is checked first: its text has no `proxies:` marker, and
     // when a value happens to contain one, the JSON parser still reads the
-    // whole document exactly. JSON that is not a Clash config (a sing-box
-    // config, an API reply) is not read again as YAML, where a `proxies:`
-    // inside one of its strings would let it through.
-    let mut yaml_val = if let Some(json_config) = parse_json_clash_config(&content) {
+    // whole document exactly. Other JSON goes through managed import.
+    // Never use a marker inside one of its strings as a YAML fallback.
+    let json = parse_json_clash_config(&content);
+    let from_json = json.is_some();
+    let mut yaml_val = if let Some(json_config) = json {
         json_config
     } else if is_json_document(&content) {
-        return Err(UNSUPPORTED_SUBSCRIPTION_CONTENT.to_owned());
+        return import_managed_subscription(&content);
     } else if is_url_list(&content) {
         // Checked before the markers: a URL may contain `proxies:`.
         return Ok((content, false));
@@ -2754,11 +2634,22 @@ fn normalize_subscription_content(mut content: String) -> Result<(String, bool),
         // `proxies :`), as a Base64-wrapped config may have them too.
         config
     } else {
-        return Err(UNSUPPORTED_SUBSCRIPTION_CONTENT.to_owned());
+        return import_managed_subscription(&content);
     };
 
     // Use module-level function to remove dangerous keys
     remove_dangerous_keys(&mut yaml_val, false);
+    // Preserve comments, spacing and line endings only when the original
+    // YAML parses to exactly the sanitized mapping. In particular a short-id
+    // that needed quoting or an inherited unsafe key must force a rewrite.
+    if !from_json
+        && serde_yaml::from_str::<serde_yaml::Value>(&content)
+            .ok()
+            .as_ref()
+            == Some(&yaml_val)
+    {
+        return Ok((content, true));
+    }
     let content = serde_yaml::to_string(&yaml_val)
         .map_err(|e| format!("Failed to serialize sanitized subscription: {e}"))?;
     // Only parsed YAML may supply a rule-derived name: unvalidated
@@ -2766,6 +2657,17 @@ fn normalize_subscription_content(mut content: String) -> Result<(String, bool),
     // must not gain one from the fast path. See
     // `content_may_supply_rule_name`.
     Ok((content, true))
+}
+
+// The subscription path may create only managed YAML. No native attachment
+// or local trust decision can be inferred from the response format.
+fn import_managed_subscription(content: &str) -> Result<(String, bool), String> {
+    let yaml = zephyr_kernel::canonical::graft::managed_subscription(content)
+        .map_err(|_issue| UNSUPPORTED_SUBSCRIPTION_CONTENT.to_owned())?;
+    if yaml.len() > MAX_RESPONSE_SIZE {
+        return Err(UNSUPPORTED_SUBSCRIPTION_CONTENT.to_owned());
+    }
+    Ok((yaml, true))
 }
 
 /// Whether `content` is a JSON object or array (a leading byte order mark
@@ -3125,32 +3027,84 @@ fn save_dropped_profile_with_key_status(
         let free_target = paths.profiles_dir.join(free_name);
         return write_profile_file(&free_target, content, false);
     }
-    let mut metadata = load_metadata(paths);
+    // A decode failure is never evidence that a subscription name is free.
+    let document = super::crypto::read_metadata_raw(paths)
+        .map_err(|_invalid| "Cannot verify subscription name reservations")?;
+    if document.as_ref().is_some_and(|(_, recovered)| *recovered)
+        && paths
+            .profiles_dir
+            .join("metadata.json")
+            .try_exists()
+            .unwrap_or(true)
+    {
+        return Err("Repair subscription metadata before importing a local profile".to_owned());
+    }
+    if target != paths.profiles_dir.join(name)
+        || !matches!(target.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err("Profile name is no longer available".to_owned());
+    }
     write_profile_file(target, content, encrypt)?;
-    let written = target.canonicalize().ok();
-    let before = metadata.configs.len();
-    metadata.configs.retain(|key, _| {
-        if key == name {
-            return false;
-        }
-        let path = paths.profiles_dir.join(key);
-        let is_link = path
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_symlink());
-        is_link || written.is_none() || path.canonicalize().ok() != written
-    });
-    if metadata.configs.len() != before {
-        if let Err(e) = save_metadata(paths, &metadata) {
-            // The stale entry still points at this name: take the file back
-            // out, so no profile is left that an update would overwrite
-            // from the old URL. The drop can be retried later.
+    if let Some((raw, recovered)) = document {
+        if let Err(error) = detach_dropped_profile(paths, target, name, raw, recovered) {
+            // Never expose a local file as the target of an old scheduled URL.
             return Err(match std::fs::remove_file(target) {
-                Ok(()) => e,
-                Err(remove) => format!("{e}; the dropped profile could not be removed: {remove}"),
+                Ok(()) => error,
+                Err(_) => "Subscription metadata and imported file require repair".to_owned(),
             });
         }
     }
     Ok(())
+}
+
+fn detach_dropped_profile(
+    paths: &super::AppPaths,
+    target: &std::path::Path,
+    name: &str,
+    mut raw: serde_json::Value,
+    recovered: bool,
+) -> Result<(), String> {
+    const UNKNOWN: &str = "Cannot verify subscription name reservations";
+    let written = target.canonicalize().map_err(|_io| UNKNOWN)?;
+    let records = raw
+        .get_mut("configs")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or(UNKNOWN)?;
+    let before = records.len();
+    let mut aliases = Vec::new();
+    for key in records.keys() {
+        if key == name {
+            aliases.push(key.clone());
+            continue;
+        }
+        let path = paths.profiles_dir.join(key);
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                if path.canonicalize().map_err(|_io| UNKNOWN)? == written {
+                    aliases.push(key.clone());
+                }
+            }
+            Ok(_) => (), // A symlink retains its own subscription.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(UNKNOWN.to_owned()),
+        }
+    }
+    for alias in aliases {
+        records.remove(&alias);
+    }
+    if records.len() != before || recovered {
+        let bytes = serde_json::to_string_pretty(&raw).map_err(|_invalid| UNKNOWN)?;
+        super::secure_io::write_file_secure_atomic(
+            &paths.profiles_dir.join("metadata.json"),
+            &bytes,
+        )?;
+    }
+    // A later recovery must not pair an old backup URL with this new file.
+    match std::fs::remove_file(paths.profiles_dir.join("metadata.json.bak")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(UNKNOWN.to_owned()),
+    }
 }
 
 fn dropped_profile_name_without_metadata(
@@ -3569,9 +3523,9 @@ fn migrate_settings_keys_after_overwrite(
     // treat it as a different config and restart the core. Only
     // when the runtime still points at this same file — canonicalize
     // covers any older spelling it was started under. Taking
-    // MihomoState under the caller's metadata lock follows the
+    // CoreState under the caller's metadata lock follows the
     // rename path, which does the same.
-    let mihomo = app.state::<MihomoState>();
+    let mihomo = app.state::<CoreState>();
     if let Ok(mut mihomo_guard) = mihomo.0.lock() {
         if mihomo_guard.last_config_path().is_some_and(|path| {
             paths.profiles_dir.join(path).canonicalize().ok().as_deref()
@@ -3585,26 +3539,13 @@ fn migrate_settings_keys_after_overwrite(
     // lock's temporary outlives `mihomo`, and rustc rejects it (E0597).
 }
 
-/// Whether the saved subscription `safe_name` has the per-subscription
-/// "allow local network addresses" switch (#284) on. The name is resolved to
-/// its profile file the same way the save step below does; any failure to read
-/// it counts as off, which keeps the default SSRF checks.
-fn subscription_allows_private_network(app: &AppHandle, safe_name: &str) -> bool {
+fn profile_name(safe_name: &str) -> String {
     let lower = safe_name.to_lowercase();
-    let requested = if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") {
         safe_name.to_owned()
     } else {
         format!("{safe_name}.yaml")
-    };
-    let Ok(file_name) = zephyr_core::config::sanitizer::sanitize_config_file_name(requested) else {
-        return false;
-    };
-    let Ok(paths) = ensure_app_storage(app) else {
-        return false;
-    };
-    let metadata = load_metadata(&paths);
-    super::crypto::metadata_for_config(&metadata, &paths.profiles_dir, &file_name)
-        .is_some_and(|meta| meta.allow_private_network)
+    }
 }
 
 /// Address to pin for a subscription host that opted in to local network
@@ -3639,44 +3580,22 @@ struct DownloadSubOptions {
     user_agent: Option<String>,
     overwrite: bool,
     new_allow_private_network: bool,
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    scheduled: Option<crate::kernel::prepared::refresh::ScheduledSave>,
 }
 
-/// Download a subscription, validate and normalise its content, and save it
-/// as a profile. New subscriptions (`overwrite == false`) may take their
-/// file name from the server (see `pick_new_subscription_file_name`) and get
-/// a numeric suffix on collision; updates always write to `name`.
+/// A single answer. All agents use the same destination checks, private
+/// network consent and cumulative deadline. This never writes profile state.
 #[allow(clippy::cognitive_complexity)]
-async fn download_sub_inner_raw(
+async fn download_answer(
     app: &AppHandle,
-    mut url: String,
-    name: String,
-    options: DownloadSubOptions,
+    url: &str,
+    user_agent: Option<&str>,
+    allow_private_network: bool,
     total_deadline: std::time::Instant,
-    save_admission: std::sync::Arc<SubscriptionSaveAdmission>,
-) -> Result<DownloadSubResult, String> {
-    let DownloadSubOptions {
-        user_agent,
-        overwrite,
-        new_allow_private_network,
-    } = options;
-    let trimmed = url.trim();
-    if trimmed.len() != url.len() {
-        url = trimmed.to_owned();
-    }
-    let safe_name = validate_subscription_name(&name).map_err(|e| e.to_string())?;
-
-    let (host, port, user_entered_private) = validate_subscription_url_basic(&url)?;
-    // Every subscription saves an encrypted URL in metadata, even when its
-    // profile itself is plaintext. Fail before network work or mode changes.
-    require_persistent_machine_key()?;
-    // Per-subscription opt-in (#284): an update reads the saved record; a new
-    // subscription takes the choice made in the add dialog (off by default),
-    // and that choice is saved with it below.
-    let allow_private_network = if overwrite {
-        subscription_allows_private_network(app, &safe_name)
-    } else {
-        new_allow_private_network
-    };
+) -> Result<(Vec<u8>, String, String, Option<String>), String> {
+    crate::kernel::prepared::native::startup::require_outbound(app).await?;
+    let (host, port, user_entered_private) = validate_subscription_url_basic(url)?;
     // Set when the opt-in above let this host's direct DNS answer through with
     // a private address. The download then follows the same direct-only,
     // pinned path as a user-entered private name.
@@ -3695,6 +3614,12 @@ async fn download_sub_inner_raw(
     // consume the tiers' budget. A failed read while the core runs fails
     // closed: a custom fake-IP range could not be recognised. With no core
     // running there is no fake-IP DNS and the built-in default ranges apply.
+    let source_run = app
+        .state::<CoreState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|core| core.run_ref());
     let runtime_cfg = super::fetch_util::read_active_runtime_config(
         Some(app),
         tokio::time::Instant::from_std(total_deadline),
@@ -3894,7 +3819,7 @@ async fn download_sub_inner_raw(
         let allowed_host = direct_only_private.then_some(host.as_str());
         let total_remaining = total_deadline.saturating_duration_since(std::time::Instant::now());
         match build_http_client_with_proxy(
-            user_agent.as_deref(),
+            user_agent,
             resolve_pin.as_ref(),
             None,
             allowed_host,
@@ -3916,7 +3841,7 @@ async fn download_sub_inner_raw(
                 };
                 match do_download_stream(
                     &client,
-                    &url,
+                    url,
                     tier1_deadline,
                     body_deadline,
                     false,
@@ -3982,9 +3907,10 @@ async fn download_sub_inner_raw(
                         is_ssrf_error = true;
                         append_error(&mut last_error, &msg);
                     }
-                    super::fetch_util::DownloadError::Transport(msg)
-                    | super::fetch_util::DownloadError::HttpStatus(_, msg)
-                    | super::fetch_util::DownloadError::RouteIndependent(msg) => {
+                    msg @ (super::fetch_util::DownloadError::Transport(_)
+                    | super::fetch_util::DownloadError::HttpStatus(..)
+                    | super::fetch_util::DownloadError::SizeLimit(_)
+                    | super::fetch_util::DownloadError::RouteIndependent(_)) => {
                         proxy_destination_unverified = true;
                         append_error(&mut last_error, &format!("Proxy: skipped, {msg}"));
                     }
@@ -4014,7 +3940,7 @@ async fn download_sub_inner_raw(
             if let Some(m_url) = &mihomo_proxy_url {
                 let remaining_tier2 =
                     total_deadline.saturating_duration_since(std::time::Instant::now());
-                // Reserve at least 3500ms for Tier 3 (global mode)
+                // Reserve at least 3500ms for Tier 3 (private listener)
                 let rem_tier2_ms = u64::try_from(remaining_tier2.as_millis()).unwrap_or(u64::MAX);
                 let usable_tier2_ms = rem_tier2_ms.saturating_sub(3500);
                 let mut tier2_http_error = false;
@@ -4027,7 +3953,7 @@ async fn download_sub_inner_raw(
                         let total_remaining =
                             total_deadline.saturating_duration_since(std::time::Instant::now());
                         let client_proxy = build_http_client_with_proxy(
-                            user_agent.as_deref(),
+                            user_agent,
                             None,
                             Some(m_url.clone()),
                             None,
@@ -4041,7 +3967,7 @@ async fn download_sub_inner_raw(
                                     (std::time::Instant::now() + req_to).min(total_deadline);
                                 match do_download_stream(
                                     &client,
-                                    &url,
+                                    url,
                                     tier2_deadline,
                                     tier2_deadline,
                                     true,
@@ -4111,20 +4037,14 @@ async fn download_sub_inner_raw(
                     );
                 }
 
-                // ── Tier 3: 临时切换 global 模式并选择可用节点重试 ──────────────────
-                // 直连和普通代理（规则分流）都失败后，若使用的是 Mihomo 内核代理，
-                // 尝试把 Mihomo 切到 global 模式并确保 GLOBAL 策略组选择当前活跃的代理节点，
-                // 让所有流量走代理节点（绕过分流规则可能导致的不可达），
-                // 下载完成后或任务中断时自动切回原模式和原策略组选择。
-                // 注意：如果代理已返回 4xx 客户端错误（如 400/401/404/405 等确定性错误，或非 rule 模式下的 403 错误），
-                // 说明网络已达且属于订阅本身错误，绝不应切换全局模式去打扰用户全局流量；
-                // 仅当为 rule 模式下的 403（可能因规则分流直连导致地区限制）或瞬态错误（408/429）时，才允许进入 Tier 3 全局模式重试。
+                // Only the subscription request may take the private route.
+                // No global mode change or persistent user selection write.
                 if result.is_none() && tier2_attempted && !tier2_http_error && !is_ssrf_error {
-                    match try_global_mode_tier(
+                    match private::download(
                         app,
-                        m_url,
-                        &url,
-                        user_agent.as_deref(),
+                        source_run,
+                        url,
+                        user_agent,
                         total_deadline,
                         &fake_ip_ranges,
                     )
@@ -4157,12 +4077,12 @@ async fn download_sub_inner_raw(
     // Three-tier download strategy:
     // Tier 1: Direct connection with DNS pinning (SSRF protection).
     // Tier 2: Mihomo mixed-port proxy connection.
-    // Tier 3: Mihomo global mode with active proxy node selection and auto-restoration.
+    // Tier 3: authenticated private listener, pinned to a verified remote leaf.
     //
     // System proxy fallback is intentionally removed to reduce SSRF attack surface.
     // The Mihomo proxy path is trusted (user-configured), while system proxy
     // could be set by any application/malware on the system.
-    let (bytes, sub_info_header, requested_url, disp_filename) = result.ok_or_else(|| {
+    result.ok_or_else(|| {
         if !last_error.is_empty() {
             last_error
         } else if let Some(de) = direct_error {
@@ -4172,28 +4092,58 @@ async fn download_sub_inner_raw(
         } else {
             "Network error occurred during download".to_owned()
         }
-    })?;
+    })
+}
 
-    let body = subscription_body(bytes)?;
-
-    // Reject empty responses — typically caused by expired subscriptions,
-    // server-side errors, or CDN edge returning an empty 200.
-    if body.trim().is_empty() {
-        return Err(
-            "Subscription returned empty content. The subscription may have expired or the server is unavailable.".to_owned(),
-        );
+/// Download a subscription, validate and normalise its content, and save it
+/// as a profile. New subscriptions (`overwrite == false`) may take their
+/// file name from the server (see `pick_new_subscription_file_name`) and get
+/// a numeric suffix on collision; updates always write to `name`.
+#[allow(clippy::cognitive_complexity)]
+async fn download_sub_inner_raw(
+    app: &AppHandle,
+    mut url: String,
+    name: String,
+    options: DownloadSubOptions,
+    total_deadline: std::time::Instant,
+    save_admission: std::sync::Arc<SubscriptionSaveAdmission>,
+) -> Result<DownloadSubResult, String> {
+    let overwrite = options.overwrite;
+    let new_allow_private_network = options.new_allow_private_network;
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    let (scheduled, plan_options) = (
+        options.scheduled,
+        DownloadSubOptions {
+            scheduled: None,
+            ..options
+        },
+    );
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    let plan_options = options;
+    let trimmed = url.trim();
+    if trimmed.len() != url.len() {
+        url = trimmed.to_owned();
     }
-
-    let (content, content_is_parsed_yaml) = normalize_subscription_content(body)?;
-
+    let safe_name = validate_subscription_name(&name).map_err(|e| e.to_string())?;
+    require_persistent_machine_key()?;
+    let mut clean_name = profile_name(&safe_name);
+    let host = app.clone();
+    let (plan, allow_private_network) =
+        tokio::task::spawn_blocking(move || answers::plan(&host, &safe_name, plan_options))
+            .await
+            .map_err(|_error| "Cannot load subscription preferences")??;
+    let answers::Subscription {
+        content,
+        parsed: content_is_parsed_yaml,
+        info: sub_info_header,
+        url: requested_url,
+        filename: disp_filename,
+        report: graft,
+    } = answers::fetch(&plan, total_deadline, |agent, until| {
+        download_answer(app, &url, agent, allow_private_network, until)
+    })
+    .await?;
     let paths = ensure_app_storage(app)?;
-
-    let lower_safe = safe_name.to_lowercase();
-    let mut clean_name = if lower_safe.ends_with(".yaml") || lower_safe.ends_with(".yml") {
-        safe_name.clone()
-    } else {
-        format!("{safe_name}.yaml")
-    };
 
     // Only apply enhanced naming (Content-Disposition / rules) for new subscriptions.
     // When updating (overwrite == true), always use the frontend-provided name directly.
@@ -4252,6 +4202,12 @@ async fn download_sub_inner_raw(
         // `clean_name` overflows the 255-byte file name limit for long profile names.
         let temp_path = paths.profiles_dir.join(format!(".sub-{unique_id}.tmp"));
 
+        // Exclude activation between the scheduler's last ownership check and
+        // replacement. Never wait for a lifecycle operation under a file lock.
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        let _start = scheduled.as_ref().map(|_| super::CORE_START_LOCK.try_lock())
+            .transpose().map_err(|_busy| "Core changed before scheduled save")?;
+
         // Held from reading the encryption flag all the way through the final
         // rename, not just the temp write. Releasing it at the temp write would
         // leave a window where the `patch_settings` encryption batch reads
@@ -4262,6 +4218,15 @@ async fn download_sub_inner_raw(
         // Taken before the settings lock, matching every other profile writer.
         let transform_guard = crate::lock_profile_transform();
 
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        let revision = <sha2::Sha256 as sha2::Digest>::digest(final_content.as_bytes()).into();
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        let mut saving = match scheduled {
+            Some(grant) => grant.prepare(&save_app, &paths.profiles_dir, &clean_name, revision)
+                .map_err(|_stale| "Scheduled profile changed before save")?,
+            None => None,
+        };
+
         // Write new config to temp file (encrypt if setting is enabled)
         let encrypt = {
             let settings_state = save_app.state::<crate::SettingsState>();
@@ -4271,6 +4236,14 @@ async fn download_sub_inner_raw(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             settings.encrypt_configs
         };
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        if let Some(save) = &mut saving {
+            let bytes = super::crypto::encode_profile(&final_content, encrypt)?;
+            save.stage(&temp_path, bytes.as_bytes()).map_err(|_error| "Cannot stage scheduled profile")?;
+        } else {
+            write_profile_file(&temp_path, &final_content, encrypt)?;
+        }
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         write_profile_file(&temp_path, &final_content, encrypt)?;
 
         // File swap + metadata RMW under lock to prevent cleanup_metadata_cache
@@ -4330,7 +4303,13 @@ async fn download_sub_inner_raw(
                 let _ = std::fs::remove_file(&temp_path);
                 return Err(error);
             }
-            let backup_path = if target_path.exists() {
+            let exists = target_path.exists();
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            if saving.is_some() && (!exists || stored_name != clean_name) {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err("Scheduled profile changed before replacement".to_owned());
+            }
+            let backup_path = if exists {
                 if !overwrite {
                     // Still taken after picking a free suffix: refuse to clobber it.
                     let _ = std::fs::remove_file(&temp_path);
@@ -4339,7 +4318,14 @@ async fn download_sub_inner_raw(
                     ));
                 }
                 let bp = paths.profiles_dir.join(format!(".sub-{unique_id}.bak"));
-                std::fs::rename(&target_path, &bp).map_err(|e| {
+                #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+                let backup = std::fs::rename(&target_path, &bp);
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                let backup = match saving.as_mut() {
+                    Some(save) => save.backup(&paths.profiles_dir, &clean_name, &bp),
+                    None => std::fs::rename(&target_path, &bp),
+                };
+                backup.map_err(|e| {
                     let _ = std::fs::remove_file(&temp_path);
                     format!("Failed to backup existing config (update aborted): {e}")
                 })?;
@@ -4349,10 +4335,19 @@ async fn download_sub_inner_raw(
             };
 
             // Move temp to final path (same directory — rename is always atomic, no copy fallback)
-            if let Err(e) = std::fs::rename(&temp_path, &target_path) {
+            if let Err(e) = replace_synced(&temp_path, &target_path) {
                 let _ = std::fs::remove_file(&temp_path);
                 if let Some(bp) = backup_path.as_ref() {
-                    if let Err(restore_error) = std::fs::rename(bp, &restore_path) {
+                    // Active scheduled saves copied the original; they never
+                    // displaced it. Do not overwrite it on a failed move.
+                    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                    if let Some(save) = &mut saving {
+                        if save.unchanged(&paths.profiles_dir).is_ok() {
+                            let _ = std::fs::remove_file(bp);
+                        }
+                        return Err(format!("Failed to apply config file: {e}"));
+                    }
+                    if let Err(restore_error) = replace_synced(bp, &restore_path) {
                         return Err(format!(
                             "Failed to apply config file: {e}; failed to restore the original profile: {restore_error}. Recovery backup: {}",
                             bp.display()
@@ -4447,6 +4442,10 @@ async fn download_sub_inner_raw(
                         auto_update_interval: preserved_interval,
                         user_agent: preserved_ua,
                         allow_private_network: preserved_allow_private_network,
+                        kernel: preserved.and_then(|m| m.kernel),
+                        graft,
+                        fetch_as: preserved
+                            .map_or_else(super::FetchAs::default, |m| m.fetch_as),
                     },
                 );
                 // One record per profile: drop every other spelling that names
@@ -4498,6 +4497,12 @@ async fn download_sub_inner_raw(
                     &clean_name,
                     preserved_raw,
                 )?;
+                #[cfg(all(test, target_os = "linux"))]
+                if save_app.try_state::<FailMetadataOnce>().is_some_and(|fault| {
+                    fault.0.swap(false, std::sync::atomic::Ordering::SeqCst)
+                }) {
+                    return Err("Injected metadata publication failure".into());
+                }
                 super::secure_io::write_file_secure_atomic(
                     &paths.profiles_dir.join("metadata.json"),
                     &content,
@@ -4523,6 +4528,11 @@ async fn download_sub_inner_raw(
                     }
                     Ok(())
                 }
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                Err(e) if saving.as_ref().is_some_and(|save| save.can_restore(&paths.profiles_dir).is_err()) => {
+                    saving = None;
+                    Err(format!("Metadata save failed: {e}; profile or backup changed, rollback refused"))
+                }
                 Err(e) => {
                     // Keep metadata cleanup excluded while restoring the old
                     // profile or removing a newly created one.
@@ -4535,6 +4545,13 @@ async fn download_sub_inner_raw(
                 }
             }
         };
+
+        // A compensated update also installed a new file identity. Rebind
+        // before another download, activation or restart can observe it.
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        let refresh = saving.map(|save| {
+            save.finish(&save_app, &paths.profiles_dir, metadata_result.is_ok()).map(Box::new)
+        }).transpose();
 
         // The file swap and its rollback are both complete, so nothing left in this
         // function can put stale content at `target_path` and the batch no longer
@@ -4556,6 +4573,11 @@ async fn download_sub_inner_raw(
         }
 
         Ok(DownloadSubResult {
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            refresh: refresh.map_err(|_stale| "Scheduled profile changed after save")?,
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            revision,
+            graft,
             message: format!("Config saved as {clean_name}"),
             name: clean_name,
         })
@@ -4608,7 +4630,7 @@ fn rollback_profile_after_metadata_failure(
         // Replacement rename leaves the published profile intact if the
         // backup is missing or cannot be restored. APFS may keep the replaced
         // entry's spelling, so repair that only after restoring the old bytes.
-        return match std::fs::rename(backup_path, restore_target) {
+        return match replace_synced(backup_path, restore_target) {
             Ok(()) => match restore_profile_filename_spelling(restore_target) {
                 Ok(()) => format!("Metadata save failed (config rolled back): {error}"),
                 Err(spelling) => format!(
@@ -4690,11 +4712,13 @@ pub async fn download_sub(
         &app,
         resolved_url,
         name.clone(),
-        user_agent,
-        overwrite.unwrap_or(false),
-        // Only a new subscription takes it from the caller; an update always
-        // reads the saved record.
-        allow_private_network.unwrap_or(false),
+        DownloadSubOptions {
+            user_agent,
+            overwrite: overwrite.unwrap_or(false),
+            new_allow_private_network: allow_private_network.unwrap_or(false),
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            scheduled: None,
+        },
         Duration::from_millis(25000),
     )
     .await;
@@ -4713,6 +4737,8 @@ pub struct BatchUpdateResult {
     pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) graft: Option<answers::Report>,
 }
 
 /// Tauri command: batch update multiple subscriptions without per-item rate limiting.
@@ -4723,10 +4749,6 @@ pub async fn download_sub_batch(
     items: Vec<BatchUpdateItem>,
     user_agent: Option<String>,
 ) -> Result<Vec<BatchUpdateResult>, String> {
-    // Load metadata once to resolve per-subscription UA overrides
-    let paths = ensure_app_storage(&app)?;
-    let metadata = load_metadata(&paths);
-
     let mut results = Vec::with_capacity(items.len());
     for item in items {
         let name = item.name.clone();
@@ -4737,31 +4759,29 @@ pub async fn download_sub_batch(
                 results.push(BatchUpdateResult {
                     name,
                     success: false,
+                    graft: None,
                     error: Some(redact_url_in_string(e)),
                 });
                 continue;
             }
         };
-        // Per-subscription UA takes priority over global user_agent.
-        // Resolve through `metadata_for_config` (like the URL above),
-        // not an exact key: a differently-cased or NFC/NFD spelling
-        // would otherwise drop the per-sub UA and fall back to global,
-        // while the list page (which does resolve it) shows one.
-        let ua_for_this = super::crypto::metadata_for_config(&metadata, &paths.profiles_dir, &name)
-            .and_then(|m| m.user_agent.as_ref().filter(|s| !s.is_empty()).cloned())
-            .or_else(|| user_agent.clone());
         let result = download_sub_inner_with_budget(
             &app,
             resolved_url,
             name.clone(),
-            ua_for_this,
-            true,
-            false,
+            DownloadSubOptions {
+                user_agent: user_agent.clone(),
+                overwrite: true,
+                new_allow_private_network: false,
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                scheduled: None,
+            },
             Duration::from_millis(25000),
         )
         .await;
         match result {
-            Ok(_) => results.push(BatchUpdateResult {
+            Ok(saved) => results.push(BatchUpdateResult {
+                graft: saved.graft,
                 name,
                 success: true,
                 error: None,
@@ -4771,6 +4791,7 @@ pub async fn download_sub_batch(
                 results.push(BatchUpdateResult {
                     name,
                     success: false,
+                    graft: None,
                     error: Some(e),
                 });
             }
@@ -4789,7 +4810,7 @@ pub struct BatchUpdateItem {
 
 #[tauri::command]
 pub async fn fetch_text(app: AppHandle, url: String) -> Result<String, String> {
-    fetch_url_content(&url, Some(&app)).await.map_err(|e| {
+    fetch_url_content(&url, &app).await.map_err(|e| {
         let safe_url = redact_url_in_string(url.clone());
         let safe_err = redact_url_in_string(e);
         crate::emit_error!(
@@ -4800,6 +4821,9 @@ pub async fn fetch_text(app: AppHandle, url: String) -> Result<String, String> {
         "Network error occurred during fetch".to_owned()
     })
 }
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod restore_live;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -4825,6 +4849,119 @@ mod tests {
             super::SUBSCRIPTION_SAVE_TIMEOUT
         );
         assert!(expired.begin_commit(deadline).is_err());
+    }
+
+    #[tokio::test]
+    async fn normal_download_and_global_exclude_each_other_through_body_and_restore() {
+        use super::{admit_global_download, with_normal_download, GLOBAL_FALLBACK_ACTIVE};
+        use crate::core_manager::core::{
+            fetch_util::{fetch_dependency, DependencyRoute},
+            ProxyEndpoint,
+        };
+        use futures_util::FutureExt as _;
+        use std::{sync::atomic::Ordering, time::Duration};
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+            time::Instant,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(super::GLOBAL_MODE_RESTORE_FILE);
+        let controller = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = controller.local_addr().unwrap().port();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = ProxyEndpoint::http(proxy.local_addr().unwrap().port());
+        let timeout = Duration::from_secs(10);
+        let download = || {
+            with_normal_download(Some(marker.clone()), async {
+                let observed = crate::config_manager::core_reported_endpoint(port, "test-token")
+                    .await
+                    .flatten();
+                assert!(observed == Some(endpoint));
+                fetch_dependency(
+                    None,
+                    "http://1.1.1.1/list",
+                    DependencyRoute::Proxy(endpoint),
+                    Instant::now() + timeout,
+                    &zephyr_core::config::FakeIpRanges::default(),
+                    u64::MAX,
+                )
+                .await
+            })
+        };
+        async fn request(stream: &mut tokio::net::TcpStream, prefix: &[u8]) {
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                assert!(bytes.len() < 8192);
+                bytes.push(stream.read_u8().await.unwrap());
+            }
+            assert!(bytes.starts_with(prefix));
+        }
+
+        let (sent, headers) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut api, _) = controller.accept().await.unwrap();
+            request(&mut api, b"GET /configs ").await;
+            let body = format!(r#"{{"port":{}}}"#, endpoint.port);
+            api.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            request(&mut stream, b"GET http://1.1.1.1/list ").await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
+                .await
+                .unwrap();
+            sent.send(()).unwrap();
+            // Cancelling with an unread response can close with RST on macOS.
+            match stream.read(&mut [0]).await {
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected the cancelled connection to close, got {other:?}"),
+            }
+            (controller, proxy)
+        });
+        let first = download().shared();
+        let other = first.clone();
+        let pending = tokio::select! {
+            ready = tokio::time::timeout(timeout, headers) => ready.unwrap().is_ok(),
+            _ = first.clone() => false,
+        };
+        assert!(pending);
+        let mut writes = 0;
+        let mut switch = |guard: tokio::sync::OwnedMutexGuard<()>| {
+            writes += 1;
+            GLOBAL_FALLBACK_ACTIVE.store(true, Ordering::SeqCst);
+            drop(guard);
+        };
+        if let Ok(guard) = admit_global_download(timeout).await {
+            switch(guard);
+        }
+        drop(first);
+        assert!(admit_global_download(timeout).await.is_err());
+        drop(other);
+        let (controller, proxy) = tokio::time::timeout(timeout, server)
+            .await
+            .unwrap()
+            .unwrap();
+        switch(admit_global_download(timeout).await.unwrap());
+        assert_eq!(writes, 1);
+        let active = download().await;
+        GLOBAL_FALLBACK_ACTIVE.store(false, Ordering::SeqCst);
+        assert!(active.is_err());
+        std::fs::write(&marker, "pending").unwrap();
+        assert!(download().await.is_err());
+        std::fs::remove_file(&marker).unwrap();
+        assert!(with_normal_download(Some(marker), async {}).await.is_ok());
+        assert!(controller.accept().now_or_never().is_none());
+        assert!(proxy.accept().now_or_never().is_none());
     }
 
     #[test]
@@ -4979,6 +5116,26 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn safe_yaml_keeps_original_bytes_only_after_sanitization() {
+        let source =
+            "# header\r\nproxies: [ {name: a, type: http} ]  # comment\r\nrules: [ 'MATCH,a' ]";
+        assert_eq!(
+            super::normalize_subscription_content(source.to_owned()),
+            Ok((source.to_owned(), true))
+        );
+        for suffix in [
+            "script: {code: unsafe}",
+            "external-controller-tls: unsafe",
+            "proxy-providers: {p: {type: http, path: unsafe}}",
+            "<<: {script: {code: unsafe}}",
+        ] {
+            let (clean, parsed) =
+                super::normalize_subscription_content(format!("{source}\r\n{suffix}\r\n")).unwrap();
+            assert!(parsed && !clean.contains("unsafe"));
+        }
     }
 
     #[test]
@@ -5368,8 +5525,7 @@ mod tests {
             "{err}"
         );
 
-        // JSON that is not a Clash config (a sing-box config) is still
-        // rejected, also when one of its strings holds a Clash marker.
+        // No usable nodes, even when one of the strings holds a Clash marker.
         for other in [
             r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#,
             r#"{"outbounds":[{"tag":"proxies: x"}],"script":{"code":"evil"}}"#,
@@ -5378,6 +5534,19 @@ mod tests {
             let err = normalize_subscription_content(other.to_owned()).unwrap_err();
             assert!(err.contains("neither a valid Clash YAML"), "{err}");
         }
+    }
+
+    #[test]
+    fn normalize_subscription_content_accepts_only_managed_native_nodes() {
+        let input =
+            r#"{"outbounds":[{"type":"http","server":"node.test","server_port":80,"tag":"a"}]}"#;
+        let (content, parsed) = super::normalize_subscription_content(input.to_owned()).unwrap();
+        assert!(parsed);
+        assert!(content.contains("x-origin: sing-box"));
+        assert!(content.contains("MATCH,a"));
+        assert!(!content.contains("outbounds"));
+        let unsafe_input = input.replace("outbounds", "inbounds");
+        assert!(super::normalize_subscription_content(unsafe_input).is_err());
     }
 
     #[test]
@@ -5494,6 +5663,61 @@ mod tests {
             true
         ));
         assert!(!is_reserved_subscription_name(dir.path(), "sub.yaml", true));
+    }
+
+    #[test]
+    fn profile_kernel_drop_cannot_inherit_a_scheduled_url_after_metadata_repair() {
+        use super::super::{
+            crypto, subscription_scheduler::collect_due_subscription_updates, AppPaths,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            app_data_dir: dir.path().to_owned(),
+            profiles_dir: dir.path().to_owned(),
+            core_dir: dir.path().to_owned(),
+        };
+        let path = dir.path().join("metadata.json");
+        let backup = dir.path().join("metadata.json.bak");
+        let target = dir.path().join("b.yaml");
+        std::fs::write(dir.path().join("a.yaml"), "rules: []").unwrap();
+        let mut document = serde_json::json!({"future": 7, "configs": {
+            "a.yaml": {"kernel": "singbox", "url": "opaque", "future": true},
+            "b.yaml": {"url":"https://example.org/stale", "auto_update_interval":300},
+        }});
+        let import = || {
+            super::save_dropped_profile_with_key_status(
+                &paths,
+                &target,
+                "b.yaml",
+                "rules: []",
+                false,
+                || true,
+            )
+        };
+        let original = document.to_string();
+        std::fs::write(&path, &original).unwrap();
+        std::fs::write(&backup, r#"{"configs":{}}"#).unwrap();
+        assert!(import().is_err());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(backup.exists());
+        document["configs"]["a.yaml"]["kernel"] =
+            serde_json::json!(zephyr_kernel::KernelKind::SingBox);
+        std::fs::write(&path, document.to_string()).unwrap();
+        import().unwrap();
+        assert!(!backup.exists());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "rules: []");
+        document["configs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("b.yaml");
+        assert_eq!(
+            crypto::read_metadata_raw(&paths).unwrap().unwrap().0,
+            document
+        );
+        crypto::cleanup_metadata_cache(&paths);
+        let metadata = crypto::load_metadata_strict(&paths).unwrap();
+        assert!(collect_due_subscription_updates(&metadata, dir.path(), &None, 1000).is_empty());
     }
 
     #[test]
@@ -5653,17 +5877,20 @@ mod tests {
     #[test]
     fn subscription_commit_preserves_unrelated_raw_ciphertext_and_unknown_fields() {
         let mut raw = serde_json::json!({"future": 7, "configs": {
-            "updated.yaml": {"url": "old-opaque", "future": [3, 4]},
+            "updated.yaml": {"url": "old-opaque", "future": [3, 4],
+                "graft":{"verifiedVersion":false,"variants":0,"added":0,"warning":"replay"}},
             "other.yaml": {"url": "unreadable-opaque", "sub_info": "opaque-info", "future": [1, 2]}
         }});
         let original = raw.clone();
         let mut metadata: super::super::crypto::ProfilesMetadata =
             serde_json::from_value(raw.clone()).unwrap();
-        metadata
-            .configs
-            .get_mut("updated.yaml")
-            .unwrap()
-            .last_updated = Some(42);
+        let record = metadata.configs.get_mut("updated.yaml").unwrap();
+        let previous = record.graft.take().unwrap();
+        assert_eq!(
+            serde_json::to_value(previous).unwrap(),
+            original["configs"]["updated.yaml"]["graft"]
+        );
+        record.last_updated = Some(42);
         let saved = super::serialize_updated_subscription_metadata(
             &mut raw,
             &metadata,
@@ -5679,6 +5906,7 @@ mod tests {
         );
         assert_eq!(document["configs"]["updated.yaml"]["url"], "old-opaque");
         assert_eq!(document["configs"]["updated.yaml"]["last_updated"], 42);
+        assert!(document["configs"]["updated.yaml"]["graft"].is_null());
         assert_eq!(
             document["configs"]["updated.yaml"]["future"],
             serde_json::json!([3, 4])
@@ -6611,6 +6839,39 @@ proxies:
     }
 
     #[test]
+    fn subscription_adoption_survives_missing_replies_and_cancellation() {
+        let origin = super::RestoreOrigin {
+            run: super::RunRef::new(2, 3),
+            mode_generation: Some(8),
+            node_generation: Some(12),
+            mode_switched: true,
+        };
+        for (mode, node, keep_mode, keep_node) in [
+            (8, 12, true, true),
+            (8, 13, true, false),
+            (9, 12, false, true),
+            (9, 13, false, false),
+        ] {
+            let current = super::RestoreOrigin {
+                mode_generation: Some(mode),
+                node_generation: Some(node),
+                ..origin
+            };
+            let mut restore_mode = Some("rule".to_owned());
+            let mut restore_node = Some("DIRECT".to_owned());
+            // No controller reply during inline or Drop cleanup. The same
+            // authority must still hold at the next reconciliation.
+            for attempt in 0..3 {
+                let changed =
+                    origin.discard_superseded(current, &mut restore_mode, &mut restore_node);
+                assert_eq!(changed, attempt == 0 && !(keep_mode && keep_node));
+                assert_eq!(restore_mode.is_some(), keep_mode);
+                assert_eq!(restore_node.is_some(), keep_node);
+            }
+        }
+    }
+
+    #[test]
     fn test_marker_choice_is_stale_respects_user_choice() {
         use super::{marker_choice_is_stale, process_instance_id};
 
@@ -6641,8 +6902,35 @@ proxies:
     }
 
     #[test]
+    fn retired_subscription_cannot_change_a_new_profile_or_a_newer_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::GLOBAL_MODE_RESTORE_FILE);
+        let prior = r#"{"active_config":"A","orig_global_now":"DIRECT","candidate_node":"Other","node_switched":true}"#;
+        let marker: super::GlobalModeRestoreMarker = serde_json::from_str(prior).unwrap();
+        assert!(marker.obsolete(Some(super::RunRef::new(3, 4))));
+        for newer in [
+            prior.replace("\"A\"", "\"B\""),
+            prior.replace("DIRECT", "Other"),
+        ] {
+            std::fs::write(&path, &newer).unwrap();
+            assert!(!super::quarantine_selection(&path, &marker));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        }
+        std::fs::write(super::restore_marker_tmp_path(&path), prior).unwrap();
+        std::fs::write(&path, prior).unwrap();
+        assert!(super::quarantine_selection(&path, &marker));
+        assert!(super::require_absent_restore_markers(&path).is_ok());
+        let saved = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|item| std::fs::read_to_string(item.unwrap().path()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(saved, [prior, prior]);
+    }
+
+    #[test]
     fn test_global_mode_restore_marker_serde() {
         let marker = super::GlobalModeRestoreMarker {
+            owner: None,
             orig_mode: Some("rule".to_owned()),
             orig_global_now: Some("Node1".to_owned()),
             candidate_node: Some("CandidateNode".to_owned()),
@@ -6657,8 +6945,30 @@ proxies:
         let deserialized: super::GlobalModeRestoreMarker =
             serde_json::from_str(&serialized).unwrap();
         assert_eq!(marker, deserialized);
+        let run = super::RunRef::new(2, 3);
+        assert!(!deserialized.owns(run));
+        let mut bound = deserialized;
+        bound.owner = Some(run.durable().unwrap());
+        let replay: super::GlobalModeRestoreMarker =
+            serde_json::from_slice(&serde_json::to_vec(&bound).unwrap()).unwrap();
+        assert!(replay.owns(run));
+        assert!(!replay.obsolete(None));
+        assert!(!replay.obsolete(Some(run)));
+        assert!(replay.obsolete(Some(super::RunRef::new(2, 4))));
+        assert!(marker.obsolete(None));
+        assert!(!replay.owns(super::RunRef::new(3, 3)));
+        assert!(!replay.owns(super::RunRef::new(2, 4)));
+        assert!(!replay.owns(super::RunRef {
+            session: "00000000-0000-0000-0000-000000000000",
+            ..run
+        }));
+
+        let mut retired = replay;
+        retired.owner.as_mut().unwrap().session = [0; 16];
+        assert!(retired.obsolete(None));
 
         let marker_mode_only = super::GlobalModeRestoreMarker {
+            owner: None,
             orig_mode: Some("rule".to_owned()),
             orig_global_now: None,
             candidate_node: None,
@@ -6699,6 +7009,7 @@ proxies:
         let tmp_file = temp_dir.path().join(".subscription-global-restore.tmp");
 
         let marker = super::GlobalModeRestoreMarker {
+            owner: None,
             orig_mode: Some("rule".to_owned()),
             orig_global_now: Some("NodeA".to_owned()),
             candidate_node: Some("CandA".to_owned()),
@@ -6730,6 +7041,7 @@ proxies:
 
         // 4. When marker has no restore fields, returns None and cleans up
         let empty_marker = super::GlobalModeRestoreMarker {
+            owner: None,
             orig_mode: None,
             orig_global_now: None,
             candidate_node: None,

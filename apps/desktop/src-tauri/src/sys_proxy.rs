@@ -5,6 +5,7 @@ use std::process::Command;
 use tauri::command;
 use tauri::AppHandle;
 use tauri::Manager as _;
+use zephyr_kernel::control::ProxyEndpoint;
 
 #[cfg(target_os = "windows")]
 use std::ptr;
@@ -79,13 +80,53 @@ pub fn has_ownership(app: &AppHandle) -> bool {
     read_ownership(app).is_some()
 }
 
+/// Native profiles cannot inherit a managed system proxy. An unreadable or
+/// malformed marker is an unresolved obligation, including a dangling link.
+pub(crate) fn ownership_absent(app: &AppHandle) -> bool {
+    ownership_path(app).is_some_and(|path| {
+        path.symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+/// A wake may observe a foreign proxy, but must never restore or adopt it.
+/// Without a marker there is no Zephyr proxy obligation to reconcile.
+pub(crate) fn wake_matches(app: &AppHandle, proxy: Option<ProxyEndpoint>) -> bool {
+    ownership_path(app)
+        .is_some_and(|path| check_wake_marker(&path, proxy, collect_active_sys_proxy_endpoints))
+}
+
+fn check_wake_marker(
+    path: &std::path::Path,
+    proxy: Option<ProxyEndpoint>,
+    active: impl FnOnce() -> Option<Vec<String>>,
+) -> bool {
+    let marker = || match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() <= 512 => std::fs::read_to_string(path).map(Some),
+        Ok(_) => Err(std::io::ErrorKind::InvalidData.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let owned = match marker() {
+        Ok(None) => return true,
+        Ok(Some(server)) => server,
+        Err(_) => return false,
+    };
+    let Some(endpoint) = proxy.filter(|p| p.port != 0 && p.scheme.serves_http()) else {
+        return false;
+    };
+    owned == endpoint.host_port()
+        && active().is_some_and(|addresses| all_active_endpoints_owned(&addresses, &owned))
+        && marker().is_ok_and(|after| after.as_ref() == Some(&owned))
+}
+
 /// Restore the system proxy Zephyr owns (the ownership marker exists).
 /// Called during startup (crash recovery) and during periodic guard checks.
 ///
 /// `server` is the address the running core listens on, when the caller
 /// read one. The marker keeps the address of the core that set the proxy;
 /// a later core can listen elsewhere (the profile's port changed on disk
-/// before an administrator relaunch or a restart), and restoring the old
+/// before a restart), and restoring the old
 /// address would send other applications to a closed port. Without it the
 /// marker's address is used.
 ///
@@ -98,14 +139,12 @@ pub fn restore_sys_proxy(
     server: Option<String>,
     bypass: Option<String>,
 ) -> Result<(), String> {
-    // Held through the exit check and the enable, and by the relaunch's
+    // Held through the exit check and the enable, and by the session's
     // suspend: a restore that passed the check finishes before the suspend
     // turns the proxy off, so the suspend is the last change before the core
     // stops.
     let _transition = proxy_transition_lock();
-    // Shutting down (quit, or the administrator relaunch, which turns the proxy
-    // off on purpose and leaves the marker for the next instance): a guard
-    // check still in flight must not turn it back on toward a stopped core.
+    // A guard check still in flight must not turn the proxy back on during exit.
     if app
         .try_state::<crate::ExplicitExitFlag>()
         .is_some_and(|flag| flag.0.load(std::sync::atomic::Ordering::SeqCst))
@@ -128,8 +167,7 @@ fn restore_target(owned: &str, current: Option<&str>) -> String {
         .to_owned()
 }
 
-/// Serializes a restore of the system proxy with the administrator
-/// relaunch's suspend of it.
+/// Serialize proxy restoration with suspension at session end.
 fn proxy_transition_lock() -> std::sync::MutexGuard<'static, ()> {
     static TRANSITION: std::sync::Mutex<()> = std::sync::Mutex::new(());
     TRANSITION
@@ -1039,26 +1077,11 @@ fn suspend_action(marker: Option<&str>, enabled: Option<&str>, active: Option<&s
     }
 }
 
-/// Why [`suspend_sys_proxy`] runs, which decides what it does when the proxy
-/// is Zephyr's but its ownership marker cannot be written.
-#[cfg(target_os = "windows")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SuspendFor {
-    /// A relaunch into another instance, which starts right away: the proxy
-    /// stays on, toward the address that instance starts its core on.
-    Relaunch,
-    /// Windows ending the session (sign-out, shutdown, restart): Zephyr may
-    /// not run again for a long time, so the proxy goes off all the same and
-    /// the next start leaves it off.
-    Exit,
-}
-
-/// Turn the system proxy off for a restart into another instance or for the
-/// end of the session, keeping the ownership marker so the next instance
+/// Turn the system proxy off at session end, keeping the marker so the next instance
 /// restores it (the crash-recovery path). A proxy Zephyr does not own (no
 /// marker, or another server active) is left alone.
 #[cfg(target_os = "windows")]
-pub fn suspend_sys_proxy(app: &AppHandle, reason: SuspendFor) -> Result<(), String> {
+pub fn suspend_sys_proxy(app: &AppHandle) -> Result<(), String> {
     let _transition = proxy_transition_lock();
     let marker = read_ownership(app);
     let enabled = enabled_server_slot().clone();
@@ -1078,30 +1101,11 @@ pub fn suspend_sys_proxy(app: &AppHandle, reason: SuspendFor) -> Result<(), Stri
                     // An older marker would have the next instance put back
                     // an older address.
                     remove_ownership(app);
-                    match reason {
-                        // Without a marker the next instance would leave the
-                        // proxy off. Left on, it points at the same address
-                        // the next instance starts its core on, so it works
-                        // again then.
-                        SuspendFor::Relaunch => {
-                            emit_warn!(
-                                System,
-                                SYS_PROXY_FAILED,
-                                "Leaving the system proxy on for the relaunch: its ownership could not be recorded"
-                            );
-                            return Ok(());
-                        }
-                        // Left on, it would point at a stopped core until
-                        // Zephyr runs again, and no program using it could
-                        // connect. Off, the next start does not turn it back on.
-                        SuspendFor::Exit => {
-                            emit_warn!(
-                                System,
-                                SYS_PROXY_FAILED,
-                                "Turning the system proxy off on exit without recording its ownership: the next start leaves it off"
-                            );
-                        }
-                    }
+                    emit_warn!(
+                        System,
+                        SYS_PROXY_FAILED,
+                        "Turning the system proxy off on exit without recording its ownership: the next start leaves it off"
+                    );
                 }
             }
             // The marker stays as it is: removing and rewriting it could lose it.
@@ -1724,6 +1728,40 @@ pub fn get_sys_proxy() -> Result<bool, String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_requires_the_live_http_listener_and_a_stable_owner() -> std::io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let marker = home.path().join(OWNERSHIP_FILE);
+        let proxy = ProxyEndpoint::http(7890);
+        let active = || Some(vec![proxy.host_port()]);
+        assert!(check_wake_marker(&marker, None, || panic!("unowned")));
+        std::fs::write(&marker, proxy.host_port())?;
+        assert!(check_wake_marker(&marker, Some(proxy), active));
+        for wrong in [
+            None,
+            Some(ProxyEndpoint::socks5h(7890)),
+            Some(ProxyEndpoint::http(7891)),
+        ] {
+            assert!(!check_wake_marker(&marker, wrong, active));
+        }
+        for reply in [
+            None,
+            Some(Vec::new()),
+            Some(vec![proxy.host_port(), "127.0.0.1:7891".into()]),
+        ] {
+            assert!(!check_wake_marker(&marker, Some(proxy), || reply));
+        }
+        assert!(!check_wake_marker(&marker, Some(proxy), || {
+            std::fs::write(&marker, "127.0.0.1:7891").unwrap();
+            active()
+        }));
+        assert_eq!(std::fs::read_to_string(&marker)?, "127.0.0.1:7891");
+        std::fs::remove_file(&marker)?;
+        std::fs::create_dir(&marker)?;
+        assert!(!check_wake_marker(&marker, Some(proxy), active));
+        Ok(())
+    }
 
     #[test]
     fn restore_prefers_the_running_core_address() {

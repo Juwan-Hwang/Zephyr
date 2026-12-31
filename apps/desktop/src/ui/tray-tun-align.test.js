@@ -20,7 +20,7 @@ vi.mock('@zephyr/shared', () => ({
         GET_TRAY_PROXY_STATUS: 'get_tray_proxy_status',
         GET_TRAY_ICON_MODE: 'get_tray_icon_mode',
         GET_SETTINGS: 'get_settings',
-        CAN_RUN_TUN: 'can_run_tun',
+        IS_PROCESS_ELEVATED: 'is_process_elevated',
         CORE: { READ_CONFIG: 'read_config' },
     },
 }));
@@ -49,16 +49,16 @@ describe('TUN switch while the core is stopped', () => {
         setUa(realUa);
     });
 
-    const backend = (canRunTun) => async (cmd) => ({
+    const backend = (elevated) => async (cmd) => ({
         get_sys_proxy: false,
         has_sysproxy_ownership: false,
         get_tray_proxy_status: 'stopped',
         get_tray_icon_mode: 'default',
         get_settings: { tun_enabled: true },
-        can_run_tun: canRunTun,
+        is_process_elevated: elevated,
     })[cmd];
 
-    it('shows TUN off on Windows when the core cannot run TUN (no elevation, no TUN service)', async () => {
+    it('shows TUN off on Windows when this process is not elevated', async () => {
         setUa('Mozilla/5.0 (Windows NT 10.0; Win64; x64)');
         api.invoke.mockImplementation(backend(false));
         startUnifiedSync();
@@ -66,7 +66,7 @@ describe('TUN switch while the core is stopped', () => {
         expect(appStore.get('isTunEnabled')).toBe(false);
     });
 
-    it('keeps the saved preference when the core can run TUN (elevated or through the TUN service)', async () => {
+    it('keeps the saved preference when elevated', async () => {
         setUa('Mozilla/5.0 (Windows NT 10.0; Win64; x64)');
         api.invoke.mockImplementation(backend(true));
         startUnifiedSync();
@@ -74,12 +74,12 @@ describe('TUN switch while the core is stopped', () => {
         expect(appStore.get('isTunEnabled')).toBe(true);
     });
 
-    it('does not ask whether TUN can run off Windows', async () => {
+    it('does not ask about elevation off Windows', async () => {
         setUa('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)');
         api.invoke.mockImplementation(backend(false));
         startUnifiedSync();
         await tick();
         expect(appStore.get('isTunEnabled')).toBe(true);
-        expect(api.invoke).not.toHaveBeenCalledWith('can_run_tun');
+        expect(api.invoke).not.toHaveBeenCalledWith('is_process_elevated');
     });
 });

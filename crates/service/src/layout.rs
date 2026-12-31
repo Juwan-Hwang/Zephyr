@@ -9,8 +9,7 @@
 //! %ProgramData%\Zephyr\                    owned by Administrators, protected ACL
 //!   service\
 //!     zephyr-service.exe                   the installed service binary
-//!     logs\service.log                     the service's own log
-//!     core\<user SID>\zephyr-mihomo.exe    each user's core copy, run from here
+//!     core\<user SID>\<run>\           private snapshots per launch
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -59,33 +58,16 @@ impl Layout {
         self.service_dir().join(SERVICE_BINARY)
     }
 
-    /// The service's own log directory.
-    #[must_use]
-    pub fn logs_dir(&self) -> PathBuf {
-        self.service_dir().join("logs")
-    }
-
-    /// The service's own log.
-    #[must_use]
-    pub fn service_log(&self) -> PathBuf {
-        self.logs_dir().join("service.log")
-    }
-
     /// Where the core copies live.
     #[must_use]
     pub fn cores_dir(&self) -> PathBuf {
         self.service_dir().join("core")
     }
 
-    /// The core copy run for the account `sid`; `None` for a string that is
-    /// not a SID, so nothing but a SID ever becomes a path component.
+    /// Only validated Windows SIDs may enter a host path.
     #[must_use]
-    pub fn core_exe(&self, sid: &str) -> Option<PathBuf> {
-        is_sid_string(sid).then(|| {
-            self.cores_dir()
-                .join(sid)
-                .join(crate::protocol::CORE_BINARY)
-        })
+    pub fn account_dir(&self, sid: &str) -> Option<PathBuf> {
+        is_sid_string(sid).then(|| self.cores_dir().join(sid))
     }
 }
 
@@ -154,12 +136,8 @@ mod tests {
         assert_eq!(layout.zephyr_dir(), Path::new("PD").join("Zephyr"));
         assert_eq!(layout.service_exe(), service.join("zephyr-service.exe"));
         assert_eq!(
-            layout.service_log(),
-            service.join("logs").join("service.log")
-        );
-        assert_eq!(
-            layout.core_exe(SID),
-            Some(service.join("core").join(SID).join("zephyr-mihomo.exe"))
+            layout.account_dir(SID),
+            Some(service.join("core").join(SID))
         );
     }
 
@@ -176,7 +154,7 @@ mod tests {
             "",
         ] {
             assert!(!is_sid_string(bad), "{bad}");
-            assert_eq!(layout.core_exe(bad), None);
+            assert_eq!(layout.account_dir(bad), None);
         }
         assert!(is_sid_string("S-1-5-18"));
         assert!(is_sid_string(SID));

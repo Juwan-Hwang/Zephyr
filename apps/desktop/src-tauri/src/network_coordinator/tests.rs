@@ -85,14 +85,14 @@ fn test_network_state_masking_privacy() {
         is_connected: true,
         ssid: Some("Office".to_owned()),
     };
-    assert_eq!(state_medium.masked(), "wifi(O***)");
+    assert_eq!(state_medium.masked(), "wifi(***)");
 
     let state_long = NetworkState {
         interface_type: InterfaceType::Wifi,
         is_connected: true,
         ssid: Some("ZephyrOfficeWiFi".to_owned()),
     };
-    assert_eq!(state_long.masked(), "wifi(Ze***Fi)");
+    assert_eq!(state_long.masked(), "wifi(***)");
 
     let state_eth = NetworkState {
         interface_type: InterfaceType::Ethernet,
@@ -103,23 +103,23 @@ fn test_network_state_masking_privacy() {
 }
 
 #[test]
-fn test_mask_ssid_sanitizes_control_chars() {
-    // SSID with bidi override, zero-width, and BOM — sanitize_text must strip these
-    // before masking, preventing log injection and text reordering.
+fn network_diagnostics_discard_supplied_text() {
     let state = NetworkState {
         interface_type: InterfaceType::Wifi,
         is_connected: true,
         ssid: Some("\u{202e}Home\u{200b}WiFi\u{feff}".to_owned()),
     };
-    // After sanitization, the SSID should be "HomeWiFi" (8 chars).
-    // mask_ssid shows first 2 + *** + last 2 = "Ho***Fi"
-    assert_eq!(state.masked(), "wifi(Ho***Fi)");
+    assert_eq!(state.masked(), "wifi(***)");
+    let reason =
+        NetworkChangeReason::from_notification(Some("https://private.invalid/?key=secret"));
+    assert_eq!(reason.to_string(), "native_event");
+    assert!(!serde_json::to_string(&reason).unwrap().contains("secret"));
 }
 
 #[test]
 fn test_network_change_reason_display() {
     let r1 = NetworkChangeReason::NativeEvent("win32".to_owned());
-    assert_eq!(r1.to_string(), "native_event(win32)");
+    assert_eq!(r1.to_string(), "native_event");
 
     let r2 = NetworkChangeReason::Polling;
     assert_eq!(r2.to_string(), "polling");

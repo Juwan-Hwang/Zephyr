@@ -39,21 +39,20 @@ pub fn install() -> Result<(), String> {
     // Removing a directory someone else created may need these; an
     // administrator holds both, and a failure shows up below anyway.
     for privilege in ["SeTakeOwnershipPrivilege", "SeRestorePrivilege"] {
-        if let Err(e) = super::token::enable_privilege(privilege) {
-            eprintln!("{e}");
-        }
+        let _result = super::token::enable_privilege(privilege);
     }
     stop_existing_service()?;
 
-    let layout = super::layout();
+    let layout = super::layout()?;
     secure_directory(layout.zephyr_dir())?;
     // Recreated from scratch inside the secured directory: anything already
     // there (left by an earlier version or planted by someone else) goes,
     // links included, so everything inside inherits the protected ACL.
     let service_dir = layout.service_dir();
     remove_tree_when_released(&service_dir)?;
-    for dir in [layout.logs_dir(), layout.cores_dir()] {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::create_dir_all(layout.cores_dir()).map_err(|e| e.to_string())?;
+    if !is_trusted_dir(&layout.cores_dir()) {
+        return Err("insecure host directory".to_owned());
     }
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     std::fs::copy(&exe, layout.service_exe())
@@ -62,16 +61,11 @@ pub fn install() -> Result<(), String> {
     // An unreadable list fails the install rather than being replaced by
     // this account alone, which would lock out the others.
     let users = with_user(&read_authorized_users()?, &sid);
-    register_service(&layout.service_exe(), &users)?;
+    register_service(&layout.service_exe())?;
     write_authorized_users(&users)?;
     stop_if_started_early()?;
     zephyr_service::win::start_service(SERVICE_WAIT)
         .map_err(|e| format!("starting the service failed: {e}"))?;
-    super::log::write(&format!(
-        "installed version {} for {sid} ({} account(s) allowed)",
-        env!("CARGO_PKG_VERSION"),
-        users.len()
-    ));
     Ok(())
 }
 
@@ -81,6 +75,7 @@ pub fn uninstall() -> Result<(), String> {
     match open_service(SERVICE_ALL_ACCESS) {
         Ok(service) => {
             stop_and_wait(&service)?;
+            super::wfp::release().map_err(zephyr_service::protocol::ErrorCode::as_str)?;
             // SAFETY: `service` was opened with SERVICE_ALL_ACCESS (DELETE).
             if unsafe { DeleteService(service.raw()) } == 0 {
                 return Err(format!("DeleteService failed: {}", last_error()));
@@ -89,15 +84,13 @@ pub fn uninstall() -> Result<(), String> {
         Err(ERROR_SERVICE_DOES_NOT_EXIST) => {}
         Err(e) => return Err(format!("opening the service failed: {e}")),
     }
-    let layout = super::layout();
+    let layout = super::layout()?;
     // Files only in the directory an install made: never through a link,
     // nor in a directory another account made before any install.
     if !is_trusted_dir(&layout.service_dir()) {
         return Ok(());
     }
-    for dir in [layout.logs_dir(), layout.cores_dir()] {
-        let _ = remove_tree(&dir);
-    }
+    remove_tree(&layout.cores_dir())?;
     // This binary may be the one running (the app's uninstaller starts it
     // from the service directory). Renamed out of the way, its deletion at
     // the next restart cannot hit a service installed again before then.
@@ -110,8 +103,6 @@ pub fn uninstall() -> Result<(), String> {
         let parked = installed_exe.with_extension(format!("{}.old", std::process::id()));
         if std::fs::rename(&installed_exe, &parked).is_ok() {
             leftovers.push((parked, false));
-        } else {
-            super::log::write("the service binary is in use and stays until removed again");
         }
     }
     leftovers.extend([
@@ -134,10 +125,7 @@ pub fn uninstall() -> Result<(), String> {
 /// The accounts allowed to use the service, from its registry key; none
 /// when it cannot be read (the pipe then admits no one).
 pub fn authorized_users() -> Vec<String> {
-    read_authorized_users().unwrap_or_else(|e| {
-        super::log::write(&e);
-        Vec::new()
-    })
+    read_authorized_users().unwrap_or_default()
 }
 
 /// The accounts allowed to use the service; none when the value is not set
@@ -270,8 +258,8 @@ fn stop_and_wait(service: &ScHandle) -> Result<(), String> {
 }
 
 /// Create the service, or point the existing one at `exe`, and give it its
-/// description and security descriptor (which lets `users` signal it).
-fn register_service(exe: &Path, users: &[String]) -> Result<(), String> {
+/// description and administrator-only control rights.
+fn register_service(exe: &Path) -> Result<(), String> {
     // SAFETY: null names select the local, active database.
     let manager = ScHandle::new(unsafe {
         OpenSCManagerW(
@@ -345,7 +333,7 @@ fn register_service(exe: &Path, users: &[String]) -> Result<(), String> {
             std::ptr::from_ref(&info).cast(),
         )
     };
-    let descriptor = SecurityDescriptor::from_sddl(&service_sddl(users))
+    let descriptor = SecurityDescriptor::from_sddl(service_sddl())
         .map_err(|e| format!("service security descriptor: {e}"))?;
     // SAFETY: `service` has WRITE_DAC and the descriptor is valid.
     if unsafe {
@@ -370,7 +358,7 @@ fn register_service(exe: &Path, users: &[String]) -> Result<(), String> {
 /// made again, with the protected ACL from the moment it exists.
 fn secure_directory(dir: &Path) -> Result<(), String> {
     let reusable =
-        is_plain_dir(dir) && owned_by_administrators(dir) && only_administrators_change(dir);
+        is_plain_dir(dir) && owned_by_administrators(dir) && only_administrators_change(dir, false);
     let descriptor = SecurityDescriptor::from_sddl(data_dir_sddl())
         .map_err(|e| format!("directory security descriptor: {e}"))?;
     if !reusable {
@@ -506,7 +494,7 @@ fn owned_by_administrators(path: &Path) -> bool {
 /// it (see `grants_change`); entries that only children inherit, and deny
 /// entries, change nothing here. A missing ACL (everyone may do anything), an
 /// unreadable one or an entry of another kind counts as no.
-fn only_administrators_change(path: &Path) -> bool {
+fn only_administrators_change(path: &Path, private: bool) -> bool {
     use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
     use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
     use windows_sys::Win32::Security::{
@@ -554,7 +542,9 @@ fn only_administrators_change(path: &Path) -> bool {
             }
             // SAFETY: every entry starts with an ACE_HEADER.
             let header = unsafe { *ace.cast::<ACE_HEADER>() };
-            if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 || header.AceType == DENIED {
+            if (!private && u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0)
+                || header.AceType == DENIED
+            {
                 continue;
             }
             if header.AceType != ALLOWED {
@@ -569,7 +559,10 @@ fn only_administrators_change(path: &Path) -> bool {
                 unsafe { std::ptr::addr_of_mut!((*allowed).SidStart) }.cast::<core::ffi::c_void>();
             // SAFETY: `sid` points at the entry's SID.
             let is = |kind| unsafe { IsWellKnownSid(sid, kind) } != 0;
-            if grants_change(mask) && !is(WinBuiltinAdministratorsSid) && !is(WinLocalSystemSid) {
+            if (private || grants_change(mask))
+                && !is(WinBuiltinAdministratorsSid)
+                && !is(WinLocalSystemSid)
+            {
                 only = false;
                 break;
             }
@@ -594,18 +587,25 @@ fn is_plain_dir(path: &Path) -> bool {
 /// removing there as SYSTEM cannot be redirected elsewhere. Before an install
 /// `%ProgramData%\Zephyr` may be anything another account made.
 pub fn is_trusted_dir(dir: &Path) -> bool {
-    let layout = super::layout();
+    let Ok(layout) = super::layout() else {
+        return false;
+    };
     let root = layout.zephyr_dir();
     let Ok(rest) = dir.strip_prefix(root) else {
         return false;
     };
-    if !is_plain_dir(root) || !owned_by_administrators(root) || !only_administrators_change(root) {
+    if !is_plain_dir(root)
+        || !owned_by_administrators(root)
+        || !only_administrators_change(root, true)
+    {
         return false;
     }
     let mut current = root.to_path_buf();
     rest.components().all(|part| {
         current.push(part);
         is_plain_dir(&current)
+            && owned_by_administrators(&current)
+            && only_administrators_change(&current, true)
     })
 }
 

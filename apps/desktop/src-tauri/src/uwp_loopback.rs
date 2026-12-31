@@ -37,7 +37,7 @@ fn check_rate_limit() -> Result<(), String> {
 /// Validate that this is a legitimate call by checking various security markers
 fn validate_legitimate_call(app: &AppHandle) -> Result<(), String> {
     // Check if the app is in a valid state
-    let app_state = app.state::<crate::MihomoState>();
+    let app_state = app.state::<crate::CoreState>();
     let core_running = app_state
         .0
         .lock()

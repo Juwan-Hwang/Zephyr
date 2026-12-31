@@ -1,6 +1,8 @@
 #[path = "core/mod.rs"]
 pub mod core;
 
+pub(crate) use core::grant_linux_tun_permission;
+
 // Re-export all public items from core submodules
 pub use core::{
     // core_process
@@ -21,7 +23,6 @@ pub use core::{
     get_core_exe_path,
     get_core_uptime,
     get_core_version,
-    grant_linux_tun_permission,
     init_tun_mode_from_config,
     // crypto
     is_machine_key_persisted,
@@ -29,7 +30,6 @@ pub use core::{
     is_tun_toggling,
     kill_all_mihomo_as_root_cmd,
     kill_managed_root_mihomo_as_root,
-    kill_mihomo,
     list_configs,
     open_config_folder,
     open_log_folder,
@@ -37,11 +37,9 @@ pub use core::{
     // core_log
     read_core_log,
     read_profile_file,
-    record_tun_enabled,
     release_tun_toggle,
     rename_config,
     resolve_app_paths,
-    restart_core_as_root_cmd,
     save_profile_file,
     set_tun_enabled,
     set_tun_mode,
@@ -52,6 +50,7 @@ pub use core::{
     update_config_url,
     update_profile_file,
     update_profile_file_resolved_within,
+    update_subscription_fetch_as,
     update_subscription_interval,
     update_subscription_private_network,
     update_subscription_ua,
@@ -64,7 +63,7 @@ pub use core::{
     ConfigInfo,
     CoreData,
     CoreStartResult,
-    MihomoState,
+    CoreState,
     ReadLogResult,
     // Constants
     CORE_ALREADY_STARTING,
@@ -93,8 +92,8 @@ mod tests {
     }
 
     #[test]
-    fn test_core_manager_mihomo_state_initialization() {
-        let state = MihomoState(std::sync::Mutex::new(CoreData::new()));
+    fn test_core_manager_core_state_initialization() {
+        let state = CoreState(std::sync::Mutex::new(CoreData::new()));
         let lock = state.0.lock().unwrap();
         assert!(lock.process().is_none());
         assert!(lock.last_secret().is_empty());

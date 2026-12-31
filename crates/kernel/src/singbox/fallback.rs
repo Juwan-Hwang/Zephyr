@@ -1,0 +1,222 @@
+//! Verify the effective terminal policy, including the special case where
+//! sing-box implements a rejecting MATCH with an unconditional last action.
+use super::{routes::Networks, rules::BoundRules};
+use crate::ImpactCode;
+use serde_json::{json, Value};
+use serde_yaml::Value as Yaml;
+
+impl BoundRules {
+    /// Verify the terminal policy even if the initial controller mode bypasses it.
+    /// Earlier rules and listener-specific overrides still need an ordered audit.
+    pub fn audit_fallback(&self) -> Result<(), ImpactCode> {
+        self.fallback_with(Some(&Networks::collect(&self.managed.0.output)))
+    }
+
+    // The preliminary pass that locates missing resolve actions runs before
+    // network restrictions are applied. The final audit always supplies them.
+    pub(super) fn fallback_with(&self, networks: Option<&Networks<'_>>) -> Result<(), ImpactCode> {
+        let source = &self.managed.0.source;
+        let output = &self.managed.0.output;
+        mode_boundary(output)?;
+        let rules = source
+            .get("rules")
+            .and_then(Yaml::as_sequence)
+            .ok_or(ImpactCode::PathUnknown)?;
+        let mut final_target = None;
+        let mut udp_handled = false;
+        for item in rules {
+            let line = item.as_str().ok_or(ImpactCode::PathUnknown)?;
+            let (kind, rest) = line.split_once(',').ok_or(ImpactCode::PathUnknown)?;
+            if kind.trim().eq_ignore_ascii_case("match")
+                || kind.trim().eq_ignore_ascii_case("final")
+            {
+                if rest.trim().is_empty() || rest.contains(',') {
+                    return Err(ImpactCode::PathUnknown);
+                }
+                final_target = Some(rest.trim());
+                break;
+            }
+            // Only an unconditional UDP decision can make a TCP-only final
+            // safe. The ordered audit separately proves its exact delivery.
+            if kind.trim().eq_ignore_ascii_case("network") {
+                if let Some((network, outbound)) = rest.split_once(',') {
+                    udp_handled |= network.trim().eq_ignore_ascii_case("udp")
+                        && networks.is_some_and(|set| set.accepts_udp(outbound.trim()));
+                }
+            }
+        }
+        let target = final_target.ok_or(ImpactCode::PathUnknown)?;
+        let actual = output.pointer("/route/final").and_then(Value::as_str);
+        if matches!(target, "REJECT" | "REJECT-DROP") {
+            let expected = if target == "REJECT-DROP" {
+                json!({"action":"reject","method":"drop"})
+            } else {
+                json!({"action":"reject"})
+            };
+            if output.pointer("/route/final").is_some()
+                || output
+                    .pointer("/route/rules")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.last())
+                    != Some(&expected)
+            {
+                return Err(ImpactCode::RejectionWeakened);
+            }
+            return Ok(());
+        }
+        if actual != Some(target) {
+            return Err(if actual == Some("DIRECT") {
+                ImpactCode::ImplicitDirect
+            } else {
+                ImpactCode::RuleTargetLost
+            });
+        }
+        let found = ["outbounds", "endpoints"].iter().any(|key| {
+            output
+                .get(*key)
+                .and_then(Value::as_array)
+                .is_some_and(|list| {
+                    list.iter()
+                        .any(|node| node.get("tag").and_then(Value::as_str) == Some(target))
+                })
+        });
+        if !found {
+            return Err(ImpactCode::RuleTargetLost);
+        }
+        // Mihomo skips a TCP-only MATCH and can implicitly go direct.
+        // Neither invent a direct route nor silently turn it into a timeout.
+        if !udp_handled && networks.is_some_and(|set| !set.accepts_udp(target)) {
+            return Err(ImpactCode::ProtectionLost);
+        }
+        Ok(())
+    }
+}
+
+// The controller discovers available modes from the rules and its default.
+// When starting outside Rule, explicitly identify the remaining policy as
+// Rule-only. Unexpected modes cannot fall through to a permissive MATCH.
+pub(super) fn rule_guard() -> Value {
+    json!({"clash_mode":"rule","invert":true,"action":"reject"})
+}
+
+pub(super) fn declare_rule(output: &mut Value) -> Option<()> {
+    let rules = output.pointer_mut("/route/rules")?.as_array_mut()?;
+    let global = rules
+        .iter()
+        .position(|rule| rule.get("clash_mode").and_then(Value::as_str) == Some("global"))?;
+    rules.insert(global + 1, rule_guard());
+    Some(())
+}
+
+pub(super) fn mode_boundary(output: &Value) -> Result<usize, ImpactCode> {
+    Ok(mode_section(output)?.end)
+}
+
+// The policy section starts immediately after DNS interception and mode
+// dispatch. Refuse a shifted, duplicate or weakened controller override.
+pub(super) fn mode_section(output: &Value) -> Result<std::ops::Range<usize>, ImpactCode> {
+    let lost = ImpactCode::ProtectionLost;
+    let rules = output
+        .pointer("/route/rules")
+        .and_then(Value::as_array)
+        .ok_or(lost)?;
+    let mut modes = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.get("clash_mode").is_some());
+    let (at, direct) = modes.next().ok_or(lost)?;
+    let start = match at.checked_sub(1) {
+        Some(before)
+            if rules.get(before).is_some_and(|rule| {
+                rule == &super::dns::direct_resolve(false)
+                    || rule == &super::dns::direct_resolve(true)
+            }) =>
+        {
+            before
+        }
+        _ => at,
+    };
+    let (end, global) = modes.next().ok_or(lost)?;
+    if at + 1 != end
+        || direct != &json!({"clash_mode":"direct", "outbound":"DIRECT"})
+        || (global != &json!({"clash_mode":"global", "outbound":"GLOBAL"})
+            && (at == start || global != &rule_guard()))
+    {
+        return Err(lost);
+    }
+    let boundary = match output
+        .pointer("/experimental/clash_api/default_mode")
+        .and_then(Value::as_str)
+    {
+        Some("rule" | "direct") if global == &rule_guard() => end + 1,
+        Some("global") if global == &rule_guard() => return Err(lost),
+        Some("rule") => end + 1,
+        Some("global" | "direct") if modes.next() == Some((end + 1, &rule_guard())) => end + 2,
+        _ => return Err(lost),
+    };
+    if modes.next().is_some() {
+        return Err(lost);
+    }
+    Ok(start..boundary)
+}
+
+/// Frozen with the audited bytes. A successful PATCH alone is never proof
+/// that the controller accepted the mode or advertises the required set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModePolicy {
+    initial: &'static str,
+    global: bool,
+}
+
+impl ModePolicy {
+    pub(super) fn read(output: &Value) -> Result<Self, ImpactCode> {
+        let initial = match output
+            .pointer("/experimental/clash_api/default_mode")
+            .and_then(Value::as_str)
+        {
+            Some("rule") => "rule",
+            Some("direct") => "direct",
+            Some("global") => "global",
+            _ => return Err(ImpactCode::ProtectionLost),
+        };
+        let global = output
+            .pointer("/route/rules")
+            .and_then(Value::as_array)
+            .ok_or(ImpactCode::ProtectionLost)?
+            .iter()
+            .any(|v| v.get("clash_mode").and_then(Value::as_str) == Some("global"));
+        Ok(Self { initial, global })
+    }
+
+    #[must_use]
+    pub const fn initial(self) -> &'static str {
+        self.initial
+    }
+
+    #[must_use]
+    pub fn allows(self, mode: &str) -> bool {
+        matches!(mode, "rule" | "direct") || (mode == "global" && self.global)
+    }
+
+    pub fn patch(self, mode: &str) -> Result<crate::ClashRequest, ImpactCode> {
+        if !self.allows(mode) {
+            return Err(ImpactCode::ProtectionLost);
+        }
+        Ok(crate::ClashRequest::patch_mode(mode))
+    }
+
+    #[must_use]
+    pub fn confirmed(self, mode: &str, configs: &Value) -> bool {
+        self.allows(mode)
+            && configs.get("mode").and_then(Value::as_str) == Some(mode)
+            && configs
+                .get("mode-list")
+                .and_then(Value::as_array)
+                .is_some_and(|list| {
+                    list.len() == 2 + usize::from(self.global)
+                        && ["rule", "direct", "global"].iter().all(|name| {
+                            self.allows(name) == list.iter().any(|v| v.as_str() == Some(name))
+                        })
+                })
+    }
+}

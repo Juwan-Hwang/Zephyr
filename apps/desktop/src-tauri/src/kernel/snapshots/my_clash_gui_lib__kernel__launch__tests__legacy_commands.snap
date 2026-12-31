@@ -1,0 +1,8 @@
+---
+source: apps/desktop/src-tauri/src/kernel/launch.rs
+expression: commands
+---
+run "/test/core/zephyr-mihomo" ["-d", ".", "-f", "run_config.yaml", "-m"] Some("/test/core")
+check "/test/core/zephyr-mihomo" ["-d", ".", "-t", "-f", "run_config.yaml", "-m"] Some("/test/core")
+prism "/test/core/zephyr-mihomo" ["-t", "-f", "/test/core/_prism_validate.yaml"] None
+do shell script "sleep 0.3; (umask 077; /bin/rm -f '/private/var/run/zephyr-501.log' && : > '/private/var/run/zephyr-501.log' && /usr/sbin/chown 501 '/private/var/run/zephyr-501.log') 2>/dev/null; cd '/test/user'\\''s core' && /bin/sh -c 'set -eu; record=$1; birth=$(/usr/bin/sudo -n -u \"$2\" -- \"$3\" --kernel-process-time $$); shift 3; case $birth in '\\'''\\''|0|*[!0-9]*) exit 1;; esac; tmp=$(/usr/bin/mktemp \"$record.XXXXXXXX\"); trap '\\''/bin/rm -f \"$tmp\"'\\'' EXIT; printf '\\''%s %s\\n'\\'' $$ \"$birth\" > \"$tmp\"; /bin/chmod 0644 \"$tmp\"; /bin/mv -f \"$tmp\" \"$record\"; exec \"$@\"' zephyr-launch '/private/var/run/zephyr-501.kernel' '#501' '/Applications/Zephyr.app/Contents/MacOS/Zephyr' '/test/user'\\''s core/zephyr-mihomo' -d '.' -f 'run_config.yaml' </dev/null 2>&1 | ( /usr/bin/sudo -n -u '#501' -- '/Applications/Zephyr.app/Contents/MacOS/Zephyr' --kernel-filter-output; /bin/cat ) >/dev/null 2>&1 &" with administrator privileges

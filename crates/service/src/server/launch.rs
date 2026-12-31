@@ -1,32 +1,29 @@
-//! Starting the core with the caller's elevated token.
-
-use super::token::{owned, raw, Impersonation};
-use std::io::Read as _;
-use std::os::windows::fs::OpenOptionsExt as _;
-use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
-use std::path::Path;
-use windows_sys::Win32::Foundation::{
-    DuplicateHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+//! Fixed executable and command line in a host-only run directory.
+use super::{
+    runtime::Runtime,
+    token::{owned, raw},
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+use std::{os::windows::io::OwnedHandle, sync::Arc};
+use windows_sys::Win32::{
+    Foundation::{DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::{
+        JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        },
+        Threading::{
+            CreateProcessAsUserW, GetCurrentProcess, ResumeThread, TerminateProcess,
+            WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+        },
+    },
 };
-use windows_sys::Win32::System::Threading::{
-    CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess,
-    InitializeProcThreadAttributeList, OpenProcess, ResumeThread, TerminateProcess,
-    UpdateProcThreadAttribute, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    EXTENDED_STARTUPINFO_PRESENT, PROCESS_DUP_HANDLE, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW,
+use zephyr_service::{
+    protocol::ErrorCode,
+    session::Process,
+    win::{last_error, wide},
 };
-use zephyr_service::copy::MAX_CORE_BYTES;
-use zephyr_service::win::{last_error, wide};
-
-/// `SYNCHRONIZE`: wait on the process.
 const SYNCHRONIZE: u32 = 0x0010_0000;
 
 /// A Job Object that ends every core when the service process ends, however
@@ -56,97 +53,122 @@ pub fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
     Ok(job)
 }
 
-/// Read the caller's core while acting as the caller, so nothing the caller
-/// could not read is ever copied.
-pub fn read_core_as_caller(caller: &OwnedHandle, core: &Path) -> Result<Vec<u8>, String> {
-    let _as_caller = Impersonation::begin(caller)?;
-    let file = std::fs::File::open(core).map_err(|e| format!("{}: {e}", core.display()))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_CORE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{}: {e}", core.display()))?;
-    Ok(bytes)
+pub struct Core {
+    guard: super::wfp::Launch,
+    process: OwnedHandle,
+    pid: u32,
+    client: Arc<OwnedHandle>,
+    _snapshot: super::snapshot::Snapshot,
 }
 
-/// Open the log file for appending while acting as the caller (it is created
-/// if missing), as a handle the core can inherit.
-pub fn open_log_as_caller(caller: &OwnedHandle, path: &str) -> Result<std::fs::File, String> {
-    let file = {
-        let _as_caller = Impersonation::begin(caller)?;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            // No FILE_SHARE_DELETE, as the app opens it for a local core: a
-            // cleaner cannot unlink the log of a running core.
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(path)
-            .map_err(|e| format!("{path}: {e}"))?
-    };
-    // SAFETY: `file` holds a valid handle; only its inherit flag changes.
-    if unsafe {
-        SetHandleInformation(
-            file.as_raw_handle(),
-            HANDLE_FLAG_INHERIT,
-            HANDLE_FLAG_INHERIT,
+impl Process for Core {
+    fn guard(
+        action: zephyr_service::protocol::GuardAction,
+        active: Option<&Self>,
+        sid: Option<&str>,
+    ) -> Result<bool, ErrorCode> {
+        super::wfp::control(
+            action,
+            active.map(|core| &core.guard),
+            sid.ok_or(ErrorCode::NotAuthorized)?,
         )
-    } == 0
-    {
-        return Err(format!("SetHandleInformation failed: {}", last_error()));
     }
-    Ok(file)
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+    fn running(&self) -> Result<bool, ErrorCode> {
+        // SAFETY: the retained process handle has synchronization access.
+        match unsafe { WaitForSingleObject(raw(&self.process), 0) } {
+            WAIT_OBJECT_0 => Ok(false),
+            WAIT_TIMEOUT => Ok(true),
+            _ => Err(ErrorCode::Internal),
+        }
+    }
+    fn stop_and_wait(&self) -> Result<(), ErrorCode> {
+        // SAFETY: only the original process handle can be terminated here.
+        unsafe { TerminateProcess(raw(&self.process), 1) };
+        // SAFETY: the handle remains owned through the wait.
+        if unsafe { WaitForSingleObject(raw(&self.process), 5000) } == WAIT_OBJECT_0 {
+            Ok(())
+        } else {
+            Err(ErrorCode::Internal)
+        }
+    }
+    fn duplicate_for_client(&self) -> Result<u64, ErrorCode> {
+        let mut target: HANDLE = std::ptr::null_mut();
+        // SAFETY: returns the calling process's pseudo-handle.
+        let current = unsafe { GetCurrentProcess() };
+        // SAFETY: both processes are pinned by handle. The client only receives
+        // query and wait rights. Stopping always requires the instance guard.
+        if unsafe {
+            DuplicateHandle(
+                current,
+                raw(&self.process),
+                raw(&self.client),
+                &mut target,
+                SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                0,
+            )
+        } == 0
+            || target.is_null()
+        {
+            return Err(ErrorCode::Internal);
+        }
+        Ok(target as usize as u64)
+    }
 }
 
-/// A started core.
-pub struct Started {
-    pub process: OwnedHandle,
-    pub pid: u32,
-}
-
-/// Start `exe` with `command_line` as the user of `primary_token` (the
-/// caller's elevated token), in `working_dir`, with its output going to
-/// `log`. It joins `job` before it runs a single instruction.
-pub fn spawn_core(
+pub fn start(
+    state: &Runtime,
+    client: Arc<OwnedHandle>,
     primary_token: &OwnedHandle,
-    job: &OwnedHandle,
-    exe: &Path,
-    command_line: &str,
-    working_dir: &str,
-    log: Option<&std::fs::File>,
-) -> Result<Started, String> {
-    // Same session as the service, so the log handle can be inherited.
-    let session_token = super::token::in_service_session(primary_token)?;
-    let primary_token = &session_token;
-    let environment = Environment::for_token(primary_token)?;
-    let log_handle: Option<HANDLE> = log.map(std::os::windows::io::AsRawHandle::as_raw_handle);
-    // Only the log handle is inherited, never another handle of the service.
-    let attributes = log_handle.map(HandleList::new).transpose()?;
-
-    let application = wide(exe.as_os_str());
-    let mut command = wide(command_line);
-    let directory = wide(working_dir);
-
-    // SAFETY: STARTUPINFOEXW is a plain C struct; all-zero means "not set".
-    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-    startup.StartupInfo.cb =
-        u32::try_from(std::mem::size_of::<STARTUPINFOEXW>()).map_err(|e| e.to_string())?;
-    // An empty desktop name (not none, which would inherit the service's
-    // SYSTEM-only desktop and fail user32 start-up): Windows gives the core a
-    // non-interactive desktop of its own logon session; it shows no window.
-    let mut desktop: [u16; 1] = [0];
-    startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
-    let mut flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
-    if let (Some(handle), Some(list)) = (log_handle, attributes.as_ref()) {
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdOutput = handle;
-        startup.StartupInfo.hStdError = handle;
-        startup.lpAttributeList = list.as_ptr();
-        flags |= EXTENDED_STARTUPINFO_PRESENT;
+    snapshot: super::snapshot::Snapshot,
+    primary: OwnedHandle,
+) -> Result<Core, String> {
+    if state.stopping() {
+        return Err("stopping".to_owned());
     }
+    let spec = snapshot.launch();
+    let sid = super::token::user_sid(raw(primary_token))?;
+    let guard = super::wfp::Launch::prepare(&spec.program, sid).map_err(ErrorCode::as_str)?;
+    let application = wide(&spec.program);
+    let mut line = std::ffi::OsString::from("\"");
+    line.push(&spec.program);
+    line.push("\"");
+    // All current privileged flags are fixed ASCII words. A new adapter
+    // requiring quoting needs its own contract test before it is accepted.
+    for argument in &spec.args {
+        let word = argument.to_str().ok_or("argument")?;
+        if word.is_empty()
+            || !word
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+        {
+            return Err("argument".to_owned());
+        }
+        line.push(" ");
+        line.push(word);
+    }
+    let mut command = wide(line);
+    let directory = wide(spec.cwd.as_ref().ok_or("missing home")?);
+    // No user-controlled DLL search paths, debug options or proxy settings.
+    let system = std::env::var_os("SystemRoot").ok_or("system directory")?;
+    let mut entry = std::ffi::OsString::from("SystemRoot=");
+    entry.push(system);
+    let mut environment = wide(entry);
+    environment.push(0);
+    // SAFETY: all fields are optional pointers or integers, initially unset.
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = u32::try_from(std::mem::size_of::<STARTUPINFOW>()).map_err(|e| e.to_string())?;
+    let mut desktop = [0u16];
+    startup.lpDesktop = desktop.as_mut_ptr();
+    let job = &state.job;
     // SAFETY: PROCESS_INFORMATION is plain handles and integers.
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: every string is NUL-terminated and outlives the call (`command`
-    // is writable, as the API requires); `startup` is initialised and its
-    // attribute list, when set, holds only the inheritable log handle;
+    // is writable, as the API requires). No service handles are inherited.
+    // handles are not inherited and the environment is a private UTF-16 block;
     // `environment` is a block for `primary_token`, a primary token.
     let ok = unsafe {
         CreateProcessAsUserW(
@@ -155,11 +177,11 @@ pub fn spawn_core(
             command.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
-            i32::from(log_handle.is_some()),
-            flags,
-            environment.as_ptr(),
+            0,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            environment.as_ptr().cast(),
             directory.as_ptr(),
-            std::ptr::from_ref(&startup.StartupInfo),
+            std::ptr::from_ref(&startup),
             &mut info,
         )
     };
@@ -176,6 +198,30 @@ pub fn spawn_core(
         unsafe { TerminateProcess(raw(&process), 1) };
         return Err(format!("AssignProcessToJobObject failed: {err}"));
     }
+    {
+        let mut remote = std::ptr::null_mut();
+        // SAFETY: the current process pseudo-handle is always available.
+        let current = unsafe { GetCurrentProcess() };
+        // SAFETY: the suspended process is in our kill-on-close job. Only
+        // this non-inheritable, wait-only duplicate lives until its exit.
+        let copied = unsafe {
+            DuplicateHandle(
+                current,
+                raw(&primary),
+                raw(&process),
+                &mut remote,
+                SYNCHRONIZE,
+                0,
+                0,
+            )
+        };
+        if copied == 0 || remote.is_null() {
+            // SAFETY: the process is still suspended and owned by this call.
+            unsafe { TerminateProcess(raw(&process), 1) };
+            return Err("primary lease transfer failed".to_owned());
+        }
+    }
+    drop(primary);
     // SAFETY: `thread` is the suspended main thread of the new process.
     if unsafe { ResumeThread(raw(&thread)) } == u32::MAX {
         let err = last_error();
@@ -183,148 +229,11 @@ pub fn spawn_core(
         unsafe { TerminateProcess(raw(&process), 1) };
         return Err(format!("ResumeThread failed: {err}"));
     }
-    Ok(Started {
+    Ok(Core {
+        guard,
         process,
         pid: info.dwProcessId,
+        client,
+        _snapshot: snapshot,
     })
-}
-
-/// Give the client process `client_pid` its own handle to `process`, with
-/// the rights the app needs to watch the core and end it: synchronize, query
-/// and terminate. Returns the handle's value in the client.
-pub fn duplicate_into_client(process: &OwnedHandle, client_pid: u32) -> Result<u64, String> {
-    // SAFETY: plain value arguments; a null handle is checked below.
-    let client = owned(unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, client_pid) })
-        .ok_or_else(|| format!("OpenProcess(client) failed: {}", last_error()))?;
-    let mut target: HANDLE = std::ptr::null_mut();
-    // SAFETY: returns this process's pseudo-handle; no preconditions.
-    let this_process = unsafe { GetCurrentProcess() };
-    // SAFETY: the source is this process's valid handle, the target process
-    // was opened with PROCESS_DUP_HANDLE, and `target` is a valid out-pointer.
-    let ok = unsafe {
-        DuplicateHandle(
-            this_process,
-            raw(process),
-            raw(&client),
-            &mut target,
-            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-            0,
-            0,
-        )
-    };
-    if ok == 0 {
-        return Err(format!("DuplicateHandle failed: {}", last_error()));
-    }
-    Ok(target as usize as u64)
-}
-
-/// End `process` and wait (up to `timeout_ms`) until it is gone; whether it
-/// is gone.
-pub fn terminate(process: &OwnedHandle, timeout_ms: u32) -> bool {
-    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
-    // SAFETY: `process` has full access, as returned by CreateProcess.
-    unsafe { TerminateProcess(raw(process), 1) };
-    // SAFETY: as above; a wait on a process handle.
-    unsafe { WaitForSingleObject(raw(process), timeout_ms) == WAIT_OBJECT_0 }
-}
-
-/// Whether `process` still runs.
-pub fn is_running(process: &OwnedHandle) -> bool {
-    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
-    // SAFETY: a zero-timeout wait on a valid process handle.
-    unsafe { WaitForSingleObject(raw(process), 0) == WAIT_TIMEOUT }
-}
-
-/// The environment block of a user, freed on drop.
-struct Environment(*mut core::ffi::c_void);
-
-impl Environment {
-    fn for_token(token: &OwnedHandle) -> Result<Self, String> {
-        let mut block: *mut core::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: `token` is a valid primary token; `block` is a valid out-pointer.
-        if unsafe { CreateEnvironmentBlock(&mut block, raw(token), 0) } == 0 {
-            return Err(format!("CreateEnvironmentBlock failed: {}", last_error()));
-        }
-        Ok(Self(block))
-    }
-
-    const fn as_ptr(&self) -> *const core::ffi::c_void {
-        self.0
-    }
-}
-
-impl Drop for Environment {
-    fn drop(&mut self) {
-        // SAFETY: the block came from CreateEnvironmentBlock and is freed once.
-        unsafe { DestroyEnvironmentBlock(self.0) };
-    }
-}
-
-/// A process attribute list naming the one handle a child may inherit.
-struct HandleList {
-    /// The initialised list (8-byte aligned storage).
-    buffer: Vec<u64>,
-    /// The handle array the list points at; boxed so it never moves.
-    _handles: Box<[HANDLE; 1]>,
-}
-
-impl HandleList {
-    fn new(handle: HANDLE) -> Result<Self, String> {
-        let mut size = 0_usize;
-        // SAFETY: a null list asks for the size needed; this call "fails"
-        // with ERROR_INSUFFICIENT_BUFFER by design.
-        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
-        if size == 0 {
-            return Err(format!(
-                "InitializeProcThreadAttributeList failed: {}",
-                last_error()
-            ));
-        }
-        let mut buffer = vec![0_u64; size.div_ceil(8)];
-        let handles = Box::new([handle]);
-        let list: *mut core::ffi::c_void = buffer.as_mut_ptr().cast();
-        // SAFETY: the buffer is at least `size` bytes and 8-byte aligned.
-        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
-            return Err(format!(
-                "InitializeProcThreadAttributeList failed: {}",
-                last_error()
-            ));
-        }
-        // SAFETY: the list was initialised for one attribute; the value is an
-        // array of one handle that lives (boxed, unmoved) as long as the list.
-        let ok = unsafe {
-            UpdateProcThreadAttribute(
-                list,
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                handles.as_ptr().cast(),
-                std::mem::size_of::<HANDLE>(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        if ok == 0 {
-            let err = last_error();
-            // SAFETY: the list was initialised above and is deleted once.
-            unsafe { DeleteProcThreadAttributeList(list) };
-            return Err(format!("UpdateProcThreadAttribute failed: {err}"));
-        }
-        Ok(Self {
-            buffer,
-            _handles: handles,
-        })
-    }
-
-    const fn as_ptr(&self) -> *mut core::ffi::c_void {
-        self.buffer.as_ptr().cast_mut().cast()
-    }
-}
-
-impl Drop for HandleList {
-    fn drop(&mut self) {
-        // SAFETY: the list was initialised in `new` and is deleted once.
-        unsafe { DeleteProcThreadAttributeList(self.as_ptr()) };
-    }
 }

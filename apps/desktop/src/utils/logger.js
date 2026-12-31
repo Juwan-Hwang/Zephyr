@@ -103,24 +103,6 @@ class Logger {
 // Console logger — colored prefix output
 // ---------------------------------------------------------------------------
 
-/**
- * Format a single argument for log forwarding.
- * Handles Error objects (with stack), strings, and objects.
- * @param {*} arg
- * @returns {string}
- */
-function _formatArg(arg) {
-    if (arg instanceof Error) {
-        return arg.stack || `${arg.name}: ${arg.message}`;
-    }
-    if (typeof arg === 'string') return arg;
-    try {
-        return JSON.stringify(arg) ?? String(arg);
-    } catch {
-        return String(arg);
-    }
-}
-
 /** @type {Record<string, string>} */
 const CONSOLE_STYLES = {
     debug: 'color:#6b7280;font-weight:bold',
@@ -133,22 +115,18 @@ class ConsoleLogger extends Logger {
     /**
      * @param {'debug'|'info'|'warn'|'error'} level
      * @param {string} prefix
-     * @param {*[]} args
+     * @param {*[]} _args
      */
-    _write(level, prefix, args) {
+    _write(level, prefix, _args) {
         const style = CONSOLE_STYLES[level] || CONSOLE_STYLES.info;
         /** @type {'log'|'info'|'warn'|'error'} */
         const method = level === 'debug' ? 'log' : level;
         if (typeof console[method] === 'function') {
-            console[method](`%c${prefix}`, style, ...args);
+            console[method](`%c${prefix}`, style);
         }
 
-        // Forward all levels to the backend app log (fire-and-forget, rate-limited).
-        // Use logger name (not the timestamped prefix) so the dedup hash is stable
-        // across repeated identical messages — the prefix contains a per-call
-        // timestamp that would otherwise break deduplication entirely.
-        const msg = args.map(_formatArg).join(' ');
-        forwardToBackend(level, 'console', `[${this.name}] ${msg}`);
+        // Error objects and arguments may contain profile data or credentials.
+        forwardToBackend(level, 'console');
     }
 }
 

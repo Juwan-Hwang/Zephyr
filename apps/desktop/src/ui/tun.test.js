@@ -5,14 +5,18 @@ const mShow = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 const mIsVisible = vi.hoisted(() => vi.fn().mockResolvedValue(false));
 
 vi.mock('../api.js', () => ({
-    patchConfig: vi.fn().mockResolvedValue(undefined),
     closeAllConnections: vi.fn().mockResolvedValue(true),
     invoke: vi.fn(),
+    invokeWithStartTicket: vi.fn(),
+    currentKernelSession: vi.fn(),
     restartCore: vi.fn().mockResolvedValue({}),
     whileCoreReplaced: vi.fn((/** @type {() => Promise<any>} */ replace) => replace()),
     coreReplacements: vi.fn(() => 0),
+    bundledWriteRun: vi.fn(() => ({ session: 'local', instance: 1, apply: 1 })),
+    ownsWriteRun: vi.fn(() => true),
+    refreshKernelSession: vi.fn(async () => null),
     coreReplacementInProgress: vi.fn(() => false),
-    setSecret: vi.fn(),
+    attachStartedCore: vi.fn(async receipt => ({ active_config: 'live.yaml', run: receipt.run })),
     getConfig: vi.fn(),
     getCurrentWindow: vi.fn(() => ({
         show: mShow,
@@ -30,27 +34,19 @@ vi.mock('./lifecycle.js', () => ({
     restartedProfile: vi.fn((/** @type {any} */ r, /** @type {string} */ req) =>
         r && 'active_config' in r ? r.active_config ?? '' : req),
 }));
-vi.mock('./settings/subscriptions.js', () => ({ keepFallbackProfile: vi.fn().mockResolvedValue(true) }));
-vi.mock('./tun-privilege.js', async (importOriginal) => ({
-    ...(/** @type {object} */ (await importOriginal())),
-    chooseWindowsTunPrivilege: vi.fn(),
-}));
 
-import { invoke, getConfig, patchConfig, restartCore, setSecret, coreReplacements, coreReplacementInProgress, closeAllConnections } from '../api.js';
+import { invoke, invokeWithStartTicket, currentKernelSession, refreshKernelSession, bundledWriteRun, ownsWriteRun, getConfig, restartCore, attachStartedCore, coreReplacements, coreReplacementInProgress, closeAllConnections } from '../api.js';
 import { Bus, Events } from './events.js';
-import { postRestartRecovery } from './lifecycle.js';
-import { keepFallbackProfile } from './settings/subscriptions.js';
+import { noteRunningProfile } from './active-profile.js';
 import { showNotification, showConfirmModal } from './notifications.js';
 import { appStore } from './state.js';
 import { translations } from '../i18n.js';
-import { initTunToggle, mirrorTunToggle } from './tun.js';
-import { chooseWindowsTunPrivilege } from './tun-privilege.js';
+import { initTunToggle, mirrorTunToggle, requestWindowsTunService } from './tun.js';
 
 const mInvoke = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (invoke));
 const mGetConfig = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (getConfig));
 const mConfirm = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (showConfirmModal));
 const mNotify = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (showNotification));
-const mChoose = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (chooseWindowsTunPrivilege));
 const t = /** @type {Record<string, string>} */ (/** @type {unknown} */ (translations.en));
 
 const navDesc = {
@@ -95,8 +91,8 @@ function click(el) {
 
 beforeEach(() => {
     vi.clearAllMocks();
+    noteRunningProfile(undefined);
     vi.mocked(coreReplacements).mockReturnValue(0);
-    vi.mocked(restartCore).mockResolvedValue(/** @type {any} */ ({}));
     vi.mocked(coreReplacementInProgress).mockReturnValue(false);
     appStore.set('isTunEnabled', false);
     appStore.set('isNetworkUpdating', false);
@@ -104,7 +100,7 @@ beforeEach(() => {
     mGetConfig.mockResolvedValue({ tun: { enable: false } });
     mInvoke.mockImplementation(async (/** @type {string} */ cmd) => {
         if (cmd === 'get_core_instance_revision') return 1;
-        if (cmd === 'is_process_elevated') return false;
+        if (cmd === 'apply_runtime_tun') return false;
         return null;
     });
 });
@@ -153,7 +149,7 @@ describe('console TUN switch follows the home toggle', () => {
 
     it.each([false, true])('retires follow-up recording without leaving a configuring status (replacementPainted=%s)', async (replacementPainted) => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
-        mGetConfig.mockRejectedValueOnce(new Error('read unavailable')).mockResolvedValue({ tun: { enable: true } });
+        mGetConfig.mockResolvedValue({ tun: { enable: true } });
         let finish;
         mInvoke.mockImplementation(async (command) => {
             if (command === 'get_core_instance_revision') return 1;
@@ -177,10 +173,10 @@ describe('console TUN switch follows the home toggle', () => {
     });
     it.each([false, true])('keeps native uncertainty sticky when recording an acknowledged TUN write (followup=%s)', async (followup) => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
-        if (followup) mGetConfig.mockRejectedValueOnce(new Error('temporarily unreadable'));
         mGetConfig.mockResolvedValue({ tun: { enable: true } });
         mInvoke.mockImplementation(async (command) => {
             if (command === 'get_core_instance_revision') return 1;
+            if (command === 'apply_runtime_tun') return followup ? null : true;
             if (command === 'record_tun_enabled') throw new Error('TUN_UPDATE_UNCONFIRMED');
             return null;
         });
@@ -193,7 +189,7 @@ describe('console TUN switch follows the home toggle', () => {
         expect(home.checked).toBe(false);
         expect(mirror.checked).toBe(false);
         expect(home.dataset.tunUnconfirmedInstance).toBe('1');
-        expect(mGetConfig).toHaveBeenCalledTimes(followup ? 2 : 1);
+        expect(mGetConfig).toHaveBeenCalledTimes(followup ? 1 : 0);
         expect(mInvoke.mock.calls.filter(([command]) => command === 'record_tun_enabled')).toHaveLength(1);
         expect(mNotify).not.toHaveBeenCalledWith(t.tunEnabled, 'success');
         expect(mNotify).not.toHaveBeenCalledWith(t.tunPrefSaveFailed, 'warning');
@@ -204,7 +200,8 @@ describe('console TUN switch follows the home toggle', () => {
     });
     it('does not persist an opposite value returned by follow-up confirmation', async () => {
         setPlatform('Mozilla/5.0 (X11; FreeBSD amd64)', 'FreeBSD amd64');
-        mGetConfig.mockRejectedValueOnce(new Error('temporary read failure')).mockResolvedValue({ tun: { enable: false } });
+        mInvoke.mockImplementation(async command => command === 'get_core_instance_revision' ? 1 : null);
+        mGetConfig.mockResolvedValue({ tun: { enable: false } });
         const { home } = mount();
         click(home);
         await settle();
@@ -215,8 +212,7 @@ describe('console TUN switch follows the home toggle', () => {
     });
     it.each(['TUN_UPDATE_UNCONFIRMED', 'TUN_RECORD_UNCONFIRMED', 'preference save failed'])('publishes a follow-up TUN observation only after native validation: %s', async (recordError) => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
-        mGetConfig.mockRejectedValueOnce(new Error('first read unavailable'))
-            .mockResolvedValueOnce({ tun: { enable: true } });
+        mGetConfig.mockResolvedValueOnce({ tun: { enable: true } });
         let rejectRecord;
         mInvoke.mockImplementation(async (command) => {
             if (command === 'get_core_instance_revision') return 1;
@@ -239,36 +235,67 @@ describe('console TUN switch follows the home toggle', () => {
         } finally { rejectRecord?.(new Error(recordError)); await settle(); }
     });
 
-    it.each(['identity', 'TUN_RECORD_RETIRED', 'TUN_UPDATE_UNCONFIRMED', 'preference save failed', 'TUN_RECORD_APPLIED: disk full'])('restarts Linux fallback only when native confirms the off rollback: %s', async (failure) => {
+    it.each(['stopped', 'refused', 'changed', 'unknown', 'success'])('grants Linux TUN without preempting the running profile (%s)', async (outcome) => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
-        mShow.mockResolvedValue(undefined);
         mConfirm.mockResolvedValue(true);
+        let instance = 1;
+        const run = () => ({ session: 'local', instance, apply: 1 });
+        vi.mocked(bundledWriteRun).mockImplementation(run);
+        vi.mocked(ownsWriteRun).mockImplementation(expected => outcome !== 'stopped' && expected.instance === instance);
         const mRestart = vi.mocked(restartCore);
-        mRestart.mockReset().mockRejectedValueOnce(new Error('TUN restart failed')).mockResolvedValue({});
-        mInvoke.mockImplementation(async (command, args) => {
-            if (command === 'apply_runtime_tun') throw new Error('permission denied');
+        mRestart.mockImplementation(async () => {
+            if (outcome === 'refused') throw new Error('candidate rejected');
+            instance = outcome === 'changed' ? 3 : 2;
+            return { run: { ...run(), instance: 2 }, active_config: 'a.yaml' };
+        });
+        mInvoke.mockImplementation(async (command) => {
+            if (command === 'apply_runtime_tun') {
+                if (instance === 1) throw new Error('permission denied');
+                if (outcome === 'unknown') throw new Error('TUN_UPDATE_UNCONFIRMED');
+                return true;
+            }
             if (command === 'get_settings') return { last_config: 'a.yaml', custom_args: [] };
-            if (command === 'get_core_instance_revision') return failure === 'identity' && mRestart.mock.calls.length > 0 ? null : 1;
-            if (command === 'record_tun_enabled' && args.enable === false) throw new Error(failure);
+            if (command === 'grant_linux_tun_permission') return 14;
+            if (command === 'get_core_instance_revision') return instance;
             return null;
         });
+        mGetConfig.mockResolvedValue({ tun: { enable: true } });
         const { home } = mount();
         click(home);
         try {
             await settle();
-            expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: false });
-            const applied = failure.startsWith('TUN_RECORD_APPLIED:');
-            expect(mRestart).toHaveBeenCalledTimes(applied ? 2 : 1);
-            expect(mRestart).toHaveBeenLastCalledWith('a.yaml', []);
-            expect(home.indeterminate).toBe(!applied);
-            expect(mNotify).toHaveBeenCalledWith(t.tunPrefSaveFailedOff, 'warning');
-        } finally { mRestart.mockReset().mockResolvedValue({}); mConfirm.mockReset(); }
+            const commands = mInvoke.mock.calls.map(([command]) => command);
+            expect(commands).not.toContain('stop_core');
+            expect(closeAllConnections).not.toHaveBeenCalled();
+            const original = { session: 'local', instance: 1, apply: 1 };
+            expect(mInvoke).toHaveBeenCalledWith('grant_linux_tun_permission', { run: original });
+            expect(mRestart).toHaveBeenCalledTimes(outcome === 'stopped' ? 0 : 1);
+            if (outcome !== 'stopped') expect(mRestart).toHaveBeenCalledWith('', [], { run: original, stops: 14 });
+            expect(commands.filter(command => command === 'apply_runtime_tun')).toHaveLength(['unknown', 'success'].includes(outcome) ? 2 : 1);
+            if (outcome === 'success') {
+                expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 2, run: { session: 'local', instance: 2, apply: 1 } });
+                expect(home.checked).toBe(true);
+            } else {
+                expect(commands).not.toContain('record_tun_enabled');
+                expect(home.indeterminate).toBe(outcome !== 'refused');
+            }
+            if (outcome === 'unknown') expect(home.dataset.tunUnconfirmedInstance).toBe('2');
+        } finally {
+            vi.mocked(bundledWriteRun).mockReturnValue({ session: 'local', instance: 1, apply: 1 });
+            vi.mocked(ownsWriteRun).mockReturnValue(true);
+            mRestart.mockReset().mockResolvedValue({});
+            mConfirm.mockReset();
+        }
     });
 
-    it('does not persist a TUN observation across native instance replacement', async () => {
+    it.each([false, true])('does not persist a TUN observation across native instance replacement (duringRead=%s)', async (duringRead) => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
         let instance = 1;
-        mInvoke.mockImplementation(async (command) => command === 'get_core_instance_revision' ? instance : null);
+        mInvoke.mockImplementation(async command => {
+            if (command === 'get_core_instance_revision') return instance;
+            if (command === 'apply_runtime_tun' && !duringRead) instance = 2;
+            return null;
+        });
         mGetConfig.mockImplementationOnce(async () => { instance = 2; return { tun: { enable: true } }; });
         const { home } = mount();
         click(home);
@@ -276,11 +303,15 @@ describe('console TUN switch follows the home toggle', () => {
         expect(mInvoke.mock.calls.some(([command]) => command === 'record_tun_enabled')).toBe(false);
         expect(home.indeterminate).toBe(true);
     });
-    it('keeps a replacement confirmation when an old connection cleanup completes', async () => {
+    it('keeps a replacement confirmation when an old preference write completes', async () => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
         mGetConfig.mockResolvedValue({ tun: { enable: true } });
         let finish;
-        vi.mocked(closeAllConnections).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+        mInvoke.mockImplementation(async command => {
+            if (command === 'get_core_instance_revision') return 1;
+            if (command === 'record_tun_enabled') return new Promise(resolve => { finish = resolve; });
+            return null;
+        });
         const { home } = mount();
         click(home);
         try {
@@ -290,6 +321,7 @@ describe('console TUN switch follows the home toggle', () => {
             home.indeterminate = false;
             document.getElementById('tun-status-text').dataset.i18n = 'stateOff';
             appStore.set('isTunEnabled', false);
+            expect(closeAllConnections).not.toHaveBeenCalled();
             finish(true);
             await settle();
             expect(home.indeterminate).toBe(false);
@@ -299,8 +331,8 @@ describe('console TUN switch follows the home toggle', () => {
     });
     it.each(['TUN_UPDATE_BUSY', 'Core rejected request'])('keeps unreadable TUN unknown after retry refusal: %s', async (retryError) => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
-        mGetConfig.mockRejectedValueOnce(new Error('unreadable after accepted write'))
-            .mockRejectedValueOnce(new Error('unreadable confirmation'));
+        mInvoke.mockImplementation(async command => command === 'get_core_instance_revision' ? 1 : null);
+        mGetConfig.mockRejectedValueOnce(new Error('unreadable confirmation'));
         const { home, mirror } = mount();
         click(home);
         await settle();
@@ -325,7 +357,7 @@ describe('console TUN switch follows the home toggle', () => {
 
     it.each([false, true])('keeps a successful TUN write unknown until the follow-up read succeeds: %s', async (readable) => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
-        mGetConfig.mockRejectedValueOnce(new Error('controller unavailable'));
+        mInvoke.mockImplementation(async command => command === 'get_core_instance_revision' ? 1 : null);
         if (readable) mGetConfig.mockResolvedValueOnce({ tun: { enable: true } });
         else mGetConfig.mockRejectedValueOnce(new Error('still unavailable'));
         const { home } = mount();
@@ -340,9 +372,10 @@ describe('console TUN switch follows the home toggle', () => {
 
     it('does not record TUN when the core changes after a successful write', async () => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
-        mGetConfig.mockImplementationOnce(async () => {
-            vi.mocked(coreReplacements).mockReturnValue(1);
-            return { tun: { enable: true } };
+        mInvoke.mockImplementation(async command => {
+            if (command === 'get_core_instance_revision') return 1;
+            if (command === 'apply_runtime_tun') vi.mocked(coreReplacements).mockReturnValue(1);
+            return true;
         });
         const { home } = mount();
         click(home);
@@ -372,6 +405,7 @@ describe('console TUN switch follows the home toggle', () => {
 
     it('discards a TUN observation returned by a replaced core', async () => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
+        mInvoke.mockImplementation(async command => command === 'get_core_instance_revision' ? 1 : null);
         let answer = (/** @type {any} */ _value) => {};
         mGetConfig.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
         const { home } = mount();
@@ -443,9 +477,19 @@ describe('console TUN switch follows the home toggle', () => {
         expect(mirror.checked).toBe(true);
     });
 
+    it.each([null, { session: 'local', instance: 4, apply: 1 }])('refuses TUN for a missing or retired run %j', async run => {
+        vi.mocked(bundledWriteRun).mockReturnValueOnce(run);
+        const { home } = mount();
+        click(home);
+        await settle();
+        expect(home.indeterminate).toBe(true);
+        expect(mInvoke).not.toHaveBeenCalledWith('apply_runtime_tun', expect.anything());
+        expect(mConfirm).not.toHaveBeenCalled();
+    });
+
     it('stays on when the core accepts TUN', async () => {
         setPlatform('Mozilla/5.0 (X11; FreeBSD amd64)', 'FreeBSD amd64');
-        mGetConfig.mockResolvedValue({ tun: { enable: true } });
+        mInvoke.mockImplementation(async command => command === 'get_core_instance_revision' ? 1 : true);
         const { home, mirror } = mount();
 
         click(mirror);
@@ -454,9 +498,9 @@ describe('console TUN switch follows the home toggle', () => {
         expect(appStore.get('isTunEnabled')).toBe(true);
         expect(home.checked).toBe(true);
         expect(mirror.checked).toBe(true);
-        expect(mInvoke).toHaveBeenCalledWith('apply_runtime_tun', { enable: true, expectedInstance: 1 });
-        expect(patchConfig).not.toHaveBeenCalled();
-        expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 1 });
+        expect(mInvoke).toHaveBeenCalledWith('apply_runtime_tun', { enable: true, run: { session: 'local', instance: 1, apply: 1 } });
+        expect(mGetConfig).not.toHaveBeenCalled();
+        expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 1, run: { session: 'local', instance: 1, apply: 1 } });
     });
 
     it('does not record TUN when the serialized runtime command is refused', async () => {
@@ -488,525 +532,162 @@ describe('console TUN switch follows the home toggle', () => {
     });
 });
 
-describe('Windows: TUN without administrator rights', () => {
-    const WIN_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Edg/130.0';
-
-    it('offers to relaunch as administrator and asks the backend to do it', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        mConfirm.mockResolvedValue(true);
-        const { home, mirror } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mConfirm).toHaveBeenCalledWith('TUN', t.tunWindowsAdminPrompt);
-        // Shown first: a tray-started switch may come from a hidden window.
-        expect(mShow).toHaveBeenCalled();
-        expect(mShow.mock.invocationCallOrder[0]).toBeLessThan(mConfirm.mock.invocationCallOrder[0]);
-        expect(mInvoke).toHaveBeenCalledWith('restart_as_admin_cmd', { enableTun: true });
-        expect(home.checked).toBe(false);
-        expect(mirror.checked).toBe(false);
-        expect(mNotify).not.toHaveBeenCalledWith(t.tunFailed, 'error');
+describe('Windows service delivery', () => {
+    beforeEach(() => setPlatform('Windows NT', 'Win32'));
+    it.each(['not_installed', 'outdated'])('requires consent and a new handshake for %s', async state => {
+        mInvoke.mockResolvedValueOnce({ state }).mockResolvedValueOnce({ state: 'ready' });
+        mConfirm.mockResolvedValueOnce(true);
+        await requestWindowsTunService();
+        expect(mConfirm).toHaveBeenCalledOnce();
+        expect(mInvoke.mock.calls.map(([cmd]) => cmd)).toEqual(['get_tun_service_status', 'install_tun_service']);
     });
 
-    it('reports the original failure when the prompt is declined', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        mConfirm.mockResolvedValue(false);
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mInvoke).not.toHaveBeenCalledWith('restart_as_admin_cmd', expect.anything());
-        expect(mNotify).toHaveBeenCalledWith(t.tunFailed, 'error');
-        expect(mNotify).not.toHaveBeenCalledWith(t.tunAuthCanceled, expect.anything());
-    });
-
-    it('still reports the failure when the relaunch prompt itself fails', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        mConfirm.mockRejectedValue(new Error('modal broke'));
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mInvoke).not.toHaveBeenCalledWith('restart_as_admin_cmd', expect.anything());
-        expect(mNotify).toHaveBeenCalledWith(t.tunFailed, 'error');
-        expect(home.checked).toBe(false);
-        expect(appStore.get('isNetworkUpdating')).toBe(false);
-    });
-
-    it('reports a cancelled UAC prompt', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        mConfirm.mockResolvedValue(true);
-        mInvoke.mockImplementation(async (/** @type {string} */ cmd) => {
-        if (cmd === 'get_core_instance_revision') return 1;
-            if (cmd === 'is_process_elevated') return false;
-            // Tauri rejects with the command's error string, not an Error.
-            // eslint-disable-next-line no-throw-literal
-            if (cmd === 'restart_as_admin_cmd') throw 'canceled';
-            return null;
-        });
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mNotify).toHaveBeenCalledWith(t.tunAuthCanceled, 'error');
-        expect(home.checked).toBe(false);
-    });
-
-    it.each([
-        ['not_admin_user', 'tunWindowsNotAdmin', 'error'],
-        ['pref_save_failed: disk full', 'tunPrefSaveFailedNotEnabled', 'warning'],
-        ['Elevated relaunch failed (error 5)', 'tunWindowsRelaunchFailed', 'error'],
-    ])('reports a relaunch refused with %s', async (reason, key, level) => {
-        setPlatform(WIN_UA, 'Win32');
-        mConfirm.mockResolvedValue(true);
-        mInvoke.mockImplementation(async (/** @type {string} */ cmd) => {
-        if (cmd === 'get_core_instance_revision') return 1;
-            if (cmd === 'is_process_elevated') return false;
-            if (cmd === 'restart_as_admin_cmd') throw reason;
-            return null;
-        });
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(t[key]).toBeTruthy();
-        expect(mNotify).toHaveBeenCalledWith(t[key], level);
-        expect(home.checked).toBe(false);
-        expect(appStore.get('isNetworkUpdating')).toBe(false);
-    });
-
-    it('tells a standard account it is not an administrator instead of offering a restart', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        mInvoke.mockImplementation(async (/** @type {string} */ cmd) => {
-        if (cmd === 'get_core_instance_revision') return 1;
-            if (cmd === 'is_process_elevated') return false;
-            if (cmd === 'can_elevate_as_self') return false;
-            return null;
-        });
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mConfirm).not.toHaveBeenCalled();
-        expect(mInvoke).not.toHaveBeenCalledWith('restart_as_admin_cmd', expect.anything());
-        expect(mNotify).toHaveBeenCalledWith(t.tunWindowsNotAdmin, 'error');
-        expect(home.checked).toBe(false);
-    });
-
-    it('reports the failure instead of prompting in a window that could not be shown', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        mShow.mockRejectedValueOnce(new Error('show failed'));
-        mIsVisible.mockResolvedValueOnce(false);
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mConfirm).not.toHaveBeenCalled();
-        expect(mNotify).toHaveBeenCalledWith(t.tunFailed, 'error');
-        expect(home.checked).toBe(false);
-        expect(appStore.get('isNetworkUpdating')).toBe(false);
-    });
-
-    it('still prompts when only the show call failed and the window is on screen', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        mShow.mockRejectedValueOnce(new Error('show failed'));
-        mIsVisible.mockResolvedValueOnce(true);
-        mConfirm.mockResolvedValue(false);
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mConfirm).toHaveBeenCalledWith('TUN', t.tunWindowsAdminPrompt);
-    });
-
-    it('says TUN failed, without the run-as-administrator advice, when already elevated', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        mInvoke.mockImplementation(async (/** @type {string} */ cmd) => {
-        if (cmd === 'get_core_instance_revision') return 1;
-            if (cmd === 'is_process_elevated') return true;
-            return null;
-        });
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mConfirm).not.toHaveBeenCalled();
-        expect(mNotify).toHaveBeenCalledWith(t.tunFailedElevated, 'error');
-        expect(mNotify).not.toHaveBeenCalledWith(t.tunFailed, 'error');
+    it('does not install after cancellation or grant access on a mismatched handshake', async () => {
+        mInvoke.mockResolvedValue({ state: 'outdated' });
+        mConfirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+        await expect(requestWindowsTunService()).rejects.toThrow('canceled');
+        expect(mInvoke).toHaveBeenCalledOnce();
+        await expect(requestWindowsTunService()).rejects.toThrow('Service unavailable');
+        expect(mInvoke).toHaveBeenCalledTimes(3);
     });
 });
 
-describe('Windows: TUN through the TUN service', () => {
-    const WIN_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Edg/130.0';
+describe.each(['Win32', 'MacIntel'])('%s: bundled TUN service handoff', platform => {
+    const windows = platform === 'Win32';
+    const failure = windows ? t.tunWindowsServiceFailed : t.tunToggleFailed;
+    const initial = { session: 'local', instance: 1, apply: 1 };
+    const next = { ...initial, instance: 3 };
+    const launch = vi.mocked(invokeWithStartTicket);
+    const restarted = vi.fn();
+    let off;
 
-    /**
-     * A Windows backend whose core refuses TUN, with the service in `state`.
-     * @param {string} state
-     * @param {Record<string, (args?: any) => any>} [overrides]
-     */
-    function windowsBackend(state, overrides = {}) {
-        mInvoke.mockImplementation(async (/** @type {string} */ cmd, /** @type {any} */ args) => {
-            if (cmd in overrides) return overrides[cmd](args);
-            if (cmd === 'get_core_instance_revision') return 1;
-            if (cmd === 'is_process_elevated') return false;
-            if (cmd === 'can_elevate_as_self') return true;
-            if (cmd === 'get_tun_service_status') return { state, version: null, detail: null };
-            if (cmd === 'get_settings') return { last_config: 'a.yaml', custom_args: [] };
-            return null;
-        });
-    }
-
-    /** The restarted core (through the service) reports TUN on. */
-    function restartedCoreRunsTun() {
-        vi.mocked(restartCore).mockImplementation(async () => {
-            mGetConfig.mockResolvedValue({ tun: { enable: true } });
-            return /** @type {any} */ ({});
-        });
-    }
-
-    it('installs the service when chosen, then restarts the core with TUN without relaunching', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        windowsBackend('not_installed', { install_tun_service: () => ({ state: 'ready' }) });
-        restartedCoreRunsTun();
-        mChoose.mockResolvedValue('service');
-        const { home, mirror } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mChoose).toHaveBeenCalledWith(t, { outdated: false });
-        // Shown first: a tray-started switch may come from a hidden window.
-        expect(mShow.mock.invocationCallOrder[0]).toBeLessThan(mChoose.mock.invocationCallOrder[0]);
-        const calls = mInvoke.mock.calls.map(([cmd]) => cmd);
-        expect(calls).toContain('install_tun_service');
-        expect(calls.indexOf('install_tun_service')).toBeLessThan(calls.indexOf('record_tun_enabled'));
-        expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: false });
-        expect(calls.indexOf('record_tun_enabled')).toBeLessThan(calls.indexOf('stop_core'));
-        expect(vi.mocked(restartCore)).toHaveBeenCalledWith('a.yaml', []);
-        expect(calls).not.toContain('restart_as_admin_cmd');
-        expect(mNotify).toHaveBeenCalledWith(t.tunServiceInstalled, 'success');
-        expect(mNotify).toHaveBeenCalledWith(t.tunEnabled, 'success');
-        expect(mNotify).not.toHaveBeenCalledWith(t.tunFailed, 'error');
-        expect(home.checked).toBe(true);
-        expect(mirror.checked).toBe(true);
-        expect(appStore.get('isTunEnabled')).toBe(true);
+    beforeEach(() => {
+        setPlatform(windows ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' : 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', platform);
+        mInvoke.mockResolvedValue({ state: 'ready' });
+        launch.mockReset();
+        vi.mocked(currentKernelSession).mockReturnValue({ activeConfig: 'live.yaml', info: { run: initial }, facts: {} });
+        off = Bus.on(Events.CORE_RESTARTED, restarted);
     });
 
-    it('relaunches as administrator when that is chosen instead', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        windowsBackend('not_installed');
-        mChoose.mockResolvedValue('relaunch');
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mInvoke).toHaveBeenCalledWith('restart_as_admin_cmd', { enableTun: true });
-        expect(mInvoke).not.toHaveBeenCalledWith('install_tun_service');
+    afterEach(() => {
+        off();
+        expect(mInvoke.mock.calls.map(([cmd]) => cmd).filter(cmd => cmd !== 'cancel_kernel_preflight' && !(windows && cmd === 'get_tun_service_status'))).toEqual([]);
         expect(mConfirm).not.toHaveBeenCalled();
-        expect(home.checked).toBe(false);
-    });
-
-    it('reports the original failure when the choice is dismissed', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        windowsBackend('not_installed');
-        mChoose.mockResolvedValue(null);
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mInvoke).not.toHaveBeenCalledWith('install_tun_service');
-        expect(mInvoke).not.toHaveBeenCalledWith('restart_as_admin_cmd', expect.anything());
-        expect(mNotify).toHaveBeenCalledWith(t.tunFailed, 'error');
-        expect(home.checked).toBe(false);
         expect(appStore.get('isNetworkUpdating')).toBe(false);
     });
 
     it.each([
-        ['canceled', 'tunAuthCanceled'],
-        ['not_admin_user', 'tunWindowsNotAdmin'],
-        ['install_failed: exit code 1', 'tunServiceInstallFailed'],
-    ])('reports an install refused with %s and leaves TUN off', async (reason, key) => {
-        setPlatform(WIN_UA, 'Win32');
-        windowsBackend('not_installed', {
-            install_tun_service: () => {
-                // Tauri rejects with the command's error string, not an Error.
-                throw reason;
-            },
+        { enable: true, rollback: false }, { enable: false, rollback: false },
+        { enable: true, rollback: true }, { enable: false, rollback: true },
+    ])('attaches the verified replacement and updates both switches: %j', async ({ enable, rollback }) => {
+        const actual = rollback ? !enable : enable;
+        const receipt = { run: next, status: rollback ? 'rolled_back' : 'observing' };
+        appStore.set('isTunEnabled', !enable);
+        launch.mockImplementationOnce(async () => {
+            vi.mocked(currentKernelSession).mockReturnValue({
+                activeConfig: 'live.yaml', info: { run: next },
+                facts: { tunEnabled: { source: actual ? 'observed' : 'kernel', value: actual } },
+            });
+            return receipt;
         });
-        mChoose.mockResolvedValue('service');
-        const { home } = mount();
-
-        click(home);
+        const { home, mirror } = mount();
+        click(mirror);
         await settle();
-
-        expect(t[key]).toBeTruthy();
-        expect(mNotify).toHaveBeenCalledWith(t[key], 'error');
-        expect(mInvoke).not.toHaveBeenCalledWith('record_tun_enabled', expect.anything());
-        expect(mInvoke).not.toHaveBeenCalledWith('stop_core');
-        expect(home.checked).toBe(false);
-        expect(appStore.get('isNetworkUpdating')).toBe(false);
+        expect(mShow.mock.invocationCallOrder[0]).toBeLessThan(launch.mock.invocationCallOrder[0]);
+        expect(launch).toHaveBeenCalledWith('switch_bundled_tun', { run: initial, enable }, expect.any(Function));
+        expect(attachStartedCore).toHaveBeenCalledWith(receipt);
+        expect(restarted).toHaveBeenCalledExactlyOnceWith({ activeConfig: 'live.yaml', trafficUpdated: true, prepared: true, dnsOverlay: false });
+        expect(appStore.get('isTunEnabled')).toBe(actual);
+        expect(home.checked).toBe(actual);
+        expect(mirror.checked).toBe(actual);
+        expect(mirror.indeterminate).toBe(false);
+        if (rollback) expect(mNotify).toHaveBeenCalledExactlyOnceWith(t.kernelRolledBack, 'warning');
+        else expect(mNotify).toHaveBeenCalledExactlyOnceWith(enable ? t.tunEnabled : t.tunDisabled, 'success');
     });
 
-    it('starts the core again when a failed update had already stopped it', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        windowsBackend('outdated', {
-            // Tauri rejects with the command's error string, not an Error.
-            install_tun_service: () => Promise.reject('core_stopped: install_failed: exit code 1'),
-        });
-        vi.mocked(restartCore).mockResolvedValue(/** @type {any} */ ({ secret: 'fresh' }));
-        mChoose.mockResolvedValue('service');
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mNotify).toHaveBeenCalledWith(t.tunServiceInstallFailed, 'error');
-        expect(vi.mocked(restartCore)).toHaveBeenCalledWith('a.yaml', []);
-        expect(vi.mocked(setSecret)).toHaveBeenCalledWith('fresh');
-        expect(mInvoke).not.toHaveBeenCalledWith('record_tun_enabled', expect.anything());
-        expect(home.checked).toBe(false);
-        expect(appStore.get('isNetworkUpdating')).toBe(false);
-    });
-
-    it('starts the core again when an update stopped it and TUN could not be recorded', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        windowsBackend('outdated', {
-            install_tun_service: () => ({ state: 'ready', coreStopped: true }),
-            record_tun_enabled: () => Promise.reject('read-only settings'),
-        });
-        vi.mocked(restartCore).mockResolvedValue(/** @type {any} */ ({ secret: 'fresh' }));
-        mChoose.mockResolvedValue('service');
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mNotify).toHaveBeenCalledWith(t.tunPrefSaveFailedNotEnabled, 'warning');
-        expect(mInvoke).not.toHaveBeenCalledWith('stop_core');
-        expect(vi.mocked(restartCore)).toHaveBeenCalledWith('a.yaml', []);
-        expect(vi.mocked(setSecret)).toHaveBeenCalledWith('fresh');
-        expect(home.checked).toBe(false);
-        expect(appStore.get('isNetworkUpdating')).toBe(false);
-    });
-
-    it.each(['outdated', 'not_authorized', 'unavailable'])('offers the install for a service that is %s', async (state) => {
-        setPlatform(WIN_UA, 'Win32');
-        windowsBackend(state);
-        mChoose.mockResolvedValue(null);
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mChoose).toHaveBeenCalledWith(t, { outdated: state === 'outdated' });
-        expect(mConfirm).not.toHaveBeenCalled();
-    });
-
-    it('does not report TUN on when the restarted core runs without it', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        // The service went away after the grant: the core restarts locally,
-        // with TUN forced off, and says so.
-        windowsBackend('ready');
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mNotify).not.toHaveBeenCalledWith(t.tunEnabled, 'success');
-        expect(mNotify).toHaveBeenCalledWith(t.tunFailed, 'error');
-        expect(home.checked).toBe(false);
-        expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', expect.objectContaining({ enable: false }));
-        // That core is already the fallback without TUN: it is not started
-        // a second time.
-        expect(vi.mocked(restartCore)).toHaveBeenCalledTimes(1);
-    });
-
-    it('restarts into the ready service without any prompt', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        windowsBackend('ready');
-        restartedCoreRunsTun();
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mChoose).not.toHaveBeenCalled();
-        expect(mConfirm).not.toHaveBeenCalled();
-        expect(mInvoke).not.toHaveBeenCalledWith('install_tun_service');
-        expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: false });
-        expect(mNotify).toHaveBeenCalledWith(t.tunServiceRestarting, 'success');
-        expect(home.checked).toBe(true);
-    });
-
-    it('does not start the core again when the user stopped it during the service restart', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        windowsBackend('ready');
-        vi.mocked(restartCore).mockRejectedValue('core was stopped by the user meanwhile');
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(vi.mocked(restartCore)).toHaveBeenCalledTimes(1);
-        expect(mInvoke).not.toHaveBeenCalledWith('record_tun_enabled', expect.objectContaining({ enable: false }));
-        expect(mNotify).not.toHaveBeenCalledWith(t.tunFailed, 'error');
-        // TUN stays the preference for the next start, and the switch says so.
-        expect(home.checked).toBe(true);
-    });
-
-    it('does not restart a core that already runs through the service', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        windowsBackend('ready', { get_tun_privilege: () => ({ runningCorePrivileged: true, serviceRunsCore: true }) });
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mInvoke).not.toHaveBeenCalledWith('record_tun_enabled', expect.anything());
-        expect(mInvoke).not.toHaveBeenCalledWith('stop_core');
-        expect(mNotify).toHaveBeenCalledWith(t.tunFailedElevated, 'error');
-        expect(home.checked).toBe(false);
-    });
-
-    it('offers the administrator relaunch when the ready service would not run this core', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        windowsBackend('ready', { get_tun_privilege: () => ({ runningCorePrivileged: false, serviceRunsCore: false }) });
-        mConfirm.mockResolvedValue(true);
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mChoose).not.toHaveBeenCalled();
-        expect(mConfirm).toHaveBeenCalledWith('TUN', t.tunWindowsAdminPrompt);
-        expect(mInvoke).toHaveBeenCalledWith('restart_as_admin_cmd', { enableTun: true });
-        expect(mInvoke).not.toHaveBeenCalledWith('record_tun_enabled', expect.anything());
-    });
-
-    it('does not offer installing the service when it would not run this core', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        windowsBackend('not_installed', { get_tun_privilege: () => ({ runningCorePrivileged: false, serviceRunsCore: false }) });
-        mConfirm.mockResolvedValue(true);
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mChoose).not.toHaveBeenCalled();
-        expect(mInvoke).not.toHaveBeenCalledWith('install_tun_service');
-        expect(mConfirm).toHaveBeenCalledWith('TUN', t.tunWindowsAdminPrompt);
-        expect(mInvoke).toHaveBeenCalledWith('restart_as_admin_cmd', { enableTun: true });
-    });
-
-    it('falls back to the administrator relaunch prompt where the service is unsupported', async () => {
-        setPlatform(WIN_UA, 'Win32');
-        windowsBackend('unsupported');
-        mConfirm.mockResolvedValue(true);
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mChoose).not.toHaveBeenCalled();
-        expect(mConfirm).toHaveBeenCalledWith('TUN', t.tunWindowsAdminPrompt);
-        expect(mInvoke).toHaveBeenCalledWith('restart_as_admin_cmd', { enableTun: true });
-    });
-});
-
-describe('recovery restart after a failed root TUN start', () => {
-    it('keeps the native instance when macOS preference recording becomes unconfirmed', async () => {
-        setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
-        mInvoke.mockImplementation(async (command) => {
-            if (command === 'get_core_instance_revision') return 7;
-            if (command === 'restart_core_as_root_cmd') return 'root-secret';
-            if (command === 'record_tun_enabled') throw new Error('TUN_UPDATE_UNCONFIRMED');
-            return null;
-        });
+    it.each(['cancelled', 'privilege', 'rebuild_profile'])('keeps the old controller on %s', async state => {
+        launch.mockRejectedValueOnce({ status: 'blocked', reason: { state } });
         const { home, mirror } = mount();
         click(home);
         await settle();
-        expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 7 });
-        expect(home.dataset.tunUnconfirmedInstance).toBe('7');
+        expect(attachStartedCore).not.toHaveBeenCalled();
+        expect(refreshKernelSession).not.toHaveBeenCalled();
+        expect(restarted).not.toHaveBeenCalled();
+        expect(home.checked || mirror.checked || home.indeterminate || mirror.indeterminate).toBe(false);
+        if (state === 'cancelled') expect(mNotify).toHaveBeenCalledWith(t.tunAuthCanceled, 'info');
+        else if (state === 'rebuild_profile') expect(mNotify).toHaveBeenCalledWith(t.kernelReapplyProfile, 'warning');
+        else expect(mNotify).toHaveBeenCalledWith(failure, 'error');
+    });
+
+    it('preserves prior uncertainty when authorization is cancelled', async () => {
+        launch.mockRejectedValueOnce({ status: 'blocked', reason: { state: 'cancelled' } });
+        const { home, mirror } = mount();
+        home.dataset.tunUnknown = '1';
+        home.indeterminate = true;
+        click(home);
+        await settle();
+        expect(home.indeterminate && mirror.indeterminate).toBe(true);
+        expect(restarted).not.toHaveBeenCalled();
+        expect(restartCore).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])('cancels only this ticket across pagehide (ticket first: %s)', async first => {
+        launch.mockImplementationOnce(async (_cmd, _args, started) => {
+            if (first) started('local-ticket');
+            window.dispatchEvent(new Event('pagehide'));
+            if (!first) started('local-ticket');
+            return Promise.reject({ status: 'blocked', reason: { state: 'cancelled' } });
+        });
+        const { home } = mount();
+        click(home);
+        await settle();
+        window.dispatchEvent(new Event('pagehide'));
+        expect(mInvoke.mock.calls.filter(([cmd]) => cmd === 'cancel_kernel_preflight')).toEqual([
+            ['cancel_kernel_preflight', { id: 'local-ticket' }],
+        ]);
+        expect(refreshKernelSession).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        { run: initial, status: 'observing' }, { run: { ...next, session: 'other' }, status: 'observing' },
+        { run: { ...next, apply: -1 }, status: 'observing' }, { run: next, status: 'started' },
+    ])('refreshes after an ambiguous receipt without adopting it: %j', async receipt => {
+        launch.mockResolvedValueOnce(receipt);
+        const { home, mirror } = mount();
+        click(home);
+        await settle();
+        expect(attachStartedCore).not.toHaveBeenCalled();
+        expect(refreshKernelSession).toHaveBeenCalledWith({ invalidate: true, notify: true });
+        expect(restarted).not.toHaveBeenCalled();
+        expect(home.indeterminate && mirror.indeterminate).toBe(true);
+        expect(appStore.get('isTunEnabled')).toBe(false);
+    });
+
+    it.each(['retired', 'unverified'])('never credits a %s device observation', async reason => {
+        launch.mockImplementationOnce(async () => {
+            vi.mocked(currentKernelSession).mockReturnValue({
+                activeConfig: 'live.yaml', info: { run: next },
+                facts: { tunEnabled: { source: reason === 'retired' ? 'observed' : 'expected', value: true } },
+            });
+            if (reason === 'retired') vi.mocked(ownsWriteRun).mockReturnValueOnce(false);
+            return { status: 'observing', run: next };
+        });
+        const { home } = mount();
+        click(home);
+        await settle();
         expect(home.indeterminate).toBe(true);
-        expect(mirror.indeterminate).toBe(true);
+        expect(restarted).not.toHaveBeenCalled();
+        expect(refreshKernelSession).not.toHaveBeenCalled();
     });
-    it.each([false, true])('retains prior uncertainty after a cancelled macOS prompt (unknown=%s)', async (unknown) => {
-        setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
-        mInvoke.mockImplementation(async (command) => {
-            if (command === 'restart_core_as_root_cmd') throw new Error('cancelled');
-            return null;
-        });
-        const { home, mirror } = mount();
-        if (unknown) { home.dataset.tunUnknown = '1'; home.indeterminate = true; }
-        click(home);
-        await settle();
-        expect(home.indeterminate).toBe(unknown);
-        expect(mirror.indeterminate).toBe(unknown);
-        expect(document.getElementById('tun-status-text').dataset.i18n).toBe(unknown ? 'unknown' : 'stateOff');
-    });
-    it('announces a successful privileged replacement after installing its secret', async () => {
-        setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
-        mInvoke.mockImplementation(async (cmd) => cmd === 'get_core_instance_revision' ? 1 : cmd === 'restart_core_as_root_cmd' ? 'new-secret' : null);
-        const replaced = vi.fn(() => vi.mocked(setSecret).mock.calls.at(-1)?.[0]);
-        const unsubscribe = Bus.on(Events.CORE_RESTARTED, replaced);
-        try {
-            const { home } = mount();
-            click(home);
-            await settle();
-            expect(replaced).toHaveBeenCalledOnce();
-            expect(replaced).toHaveReturnedWith('new-secret');
-        } finally { unsubscribe(); }
-    });
-    it('keeps the fallback profile and recovers the one the core loaded', async () => {
-        setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
-        const mRestart = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (restartCore));
-        const coreResult = { active_config: 'b.yaml' };
-        mRestart.mockResolvedValueOnce(coreResult);
-        mInvoke.mockImplementation(async (/** @type {string} */ cmd) => {
-        if (cmd === 'get_core_instance_revision') return 1;
-            // Tauri rejects with the command's error string.
-            // eslint-disable-next-line no-throw-literal
-            if (cmd === 'restart_core_as_root_cmd') throw 'root_start_failed: exit 1';
-            if (cmd === 'get_settings') return { last_config: 'a.yaml', custom_args: ['-x'] };
-            return null;
-        });
+
+    it.each(['hidden', 'retired'])('does not authorize from a %s window or run', async reason => {
+        if (reason === 'hidden') mShow.mockRejectedValueOnce(new Error('show failed'));
+        else vi.mocked(ownsWriteRun).mockReturnValueOnce(false);
         const { home } = mount();
-
         click(home);
         await settle();
-
-        expect(mRestart).toHaveBeenCalledWith('a.yaml', ['-x']);
-        expect(keepFallbackProfile).toHaveBeenCalledWith(coreResult, 'a.yaml');
-        expect(postRestartRecovery).toHaveBeenCalledWith('b.yaml');
-    });
-
-    it('warns when recovery after the restart left something unrestored', async () => {
-        setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
-        const mRecovery = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (postRestartRecovery));
-        mRecovery.mockResolvedValueOnce({ failed: 1 });
-        mInvoke.mockImplementation(async (/** @type {string} */ cmd) => {
-        if (cmd === 'get_core_instance_revision') return 1;
-            // eslint-disable-next-line no-throw-literal
-            if (cmd === 'restart_core_as_root_cmd') throw 'root_start_failed: exit 1';
-            if (cmd === 'get_settings') return { last_config: 'a.yaml' };
-            return null;
-        });
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mNotify).toHaveBeenCalledWith(t.restartRecoveryWarn, 'warning');
+        expect(launch).not.toHaveBeenCalled();
+        expect(home.checked).toBe(false);
+        expect(mNotify).toHaveBeenCalledWith(failure, 'error');
     });
 });

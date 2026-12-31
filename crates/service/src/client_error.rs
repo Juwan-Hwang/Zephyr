@@ -17,7 +17,7 @@ pub enum ClientError {
     /// The service speaks another protocol version.
     Outdated { protocol: u32 },
     /// The service refused or failed the request.
-    Service { code: ErrorCode, message: String },
+    Service { code: ErrorCode },
     /// The service did not answer in time; `step` says what was waited on
     /// (`connect`, or the request).
     TimedOut { step: &'static str },
@@ -62,7 +62,7 @@ impl std::fmt::Display for ClientError {
                 f,
                 "the TUN service speaks protocol {protocol}, this app {PROTOCOL_VERSION}"
             ),
-            Self::Service { code, message } => write!(f, "{}: {message}", code.as_str()),
+            Self::Service { code } => write!(f, "{}", code.as_str()),
             Self::TimedOut { step } => write!(f, "the TUN service did not answer in time ({step})"),
             Self::Io(e) => write!(f, "TUN service pipe: {e}"),
         }
@@ -89,18 +89,15 @@ mod tests {
             ClientError::Outdated { protocol: 9 },
             ClientError::Service {
                 code: ErrorCode::NotAuthorized,
-                message: String::new(),
             },
             ClientError::Service {
                 code: ErrorCode::NotAdmin,
-                message: String::new(),
             },
         ] {
             assert!(error.is_unreachable(), "{error}");
         }
         assert!(!ClientError::Service {
-            code: ErrorCode::InvalidRequest,
-            message: "argument '-d' is not allowed".to_owned(),
+            code: ErrorCode::InvalidRequest
         }
         .is_unreachable());
     }

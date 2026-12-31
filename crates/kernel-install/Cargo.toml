@@ -1,0 +1,37 @@
+[package]
+name = "zephyr-kernel-install"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Offline desktop kernel extension verification and staging"
+
+[features]
+default = []
+singbox = ["zephyr-kernel/singbox"]
+xray = ["zephyr-kernel/xray"]
+
+[dependencies]
+aes-gcm = "0.11"
+zephyr-kernel = { path = "../kernel", version = "0.1.0" }
+flate2 = "1"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+zip = { version = "9.0", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Pipes", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "render_fixture"
+required-features = ["singbox"]

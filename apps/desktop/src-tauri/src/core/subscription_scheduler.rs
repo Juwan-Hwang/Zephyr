@@ -46,6 +46,10 @@ pub struct SubscriptionUpdated {
     /// Whether the profile itself changed, not only its usage figures: only
     /// then does a core running it need the new content.
     pub profile_changed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub host_managed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) graft: Option<super::subscription::answers::Report>,
 }
 
 /// The profile as YAML, with comments and layout set aside: a provider that
@@ -197,7 +201,9 @@ pub fn start_scheduler(app: AppHandle) -> Arc<SchedulerState> {
     let state_clone = Arc::clone(&state);
 
     tauri::async_runtime::spawn(async move {
-        run_scheduler_loop(app, state_clone).await;
+        if crate::kernel::prepared::native::startup::wait_for_scheduler(&app).await {
+            run_scheduler_loop(app, state_clone).await;
+        }
     });
 
     state
@@ -314,7 +320,7 @@ const RESTORE_DEFERRAL_ERROR: &str =
 /// auto-update interval in seconds, last update timestamp).
 type SubscriptionCandidate = (String, Option<String>, Option<String>, u64, u64);
 
-fn collect_due_subscription_updates(
+pub(super) fn collect_due_subscription_updates(
     metadata: &super::crypto::ProfilesMetadata,
     profiles_dir: &std::path::Path,
     global_user_agent: &Option<String>,
@@ -484,7 +490,7 @@ async fn check_and_update_subscriptions(
     let to_update =
         collect_due_subscription_updates(&metadata, &paths.profiles_dir, &global_user_agent, now);
 
-    if to_update.is_empty() {
+    if to_update.is_empty() && restore_timed_out {
         return Ok(0);
     }
 
@@ -542,19 +548,49 @@ async fn check_and_update_subscriptions(
             break;
         }
 
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        let Ok(refresh) = crate::kernel::prepared::refresh::Target::capture(app, &name).await
+        else {
+            emit_warn!(
+                Subscription,
+                SUB_UPDATE_FAILED,
+                "Active subscription authorization changed"
+            );
+            continue;
+        };
         let before = read_profile_yaml_blocking(paths.profiles_dir.join(&name)).await;
 
         // The download owns its deadline and refuses a late save. Once the
         // transaction is admitted, observe its commit/rollback before proceeding.
-        let result = download_sub_inner(app, url, name.clone(), per_sub_ua, true).await;
+        let result = download_sub_inner(
+            app,
+            url,
+            name.clone(),
+            per_sub_ua,
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            crate::kernel::prepared::refresh::ScheduledSave::new(refresh.as_ref()),
+        )
+        .await;
 
         match result {
             Ok(saved) => {
                 emit_info!(Subscription, SUB_UPDATE_SUCCESS, "Updated {name}");
                 let after = read_profile_yaml_blocking(paths.profiles_dir.join(&saved.name)).await;
+                let changed = profile_changed(before.as_ref(), after.as_ref());
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                let host_managed = if let Some(target) = saved.refresh {
+                    target.saved(app, &saved.name, saved.revision, changed);
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+                let host_managed = false;
                 let payload = SubscriptionUpdated {
-                    profile_changed: profile_changed(before.as_ref(), after.as_ref()),
+                    profile_changed: changed,
+                    host_managed,
                     name: saved.name,
+                    graft: saved.graft,
                 };
                 crate::backend_event::emit_to_main(app, SUBSCRIPTION_UPDATED_EVENT, payload);
                 updated += 1;
@@ -572,6 +608,10 @@ async fn check_and_update_subscriptions(
         }
     }
 
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    if !state.should_shutdown() && !restore_timed_out {
+        crate::kernel::prepared::refresh::rules(app).await;
+    }
     Ok(updated)
 }
 
@@ -657,6 +697,8 @@ mod tests {
         let payload = SubscriptionUpdated {
             name: "a.yaml".to_owned(),
             profile_changed: true,
+            host_managed: false,
+            graft: None,
         };
         assert_eq!(
             serde_json::to_value(&payload).unwrap(),

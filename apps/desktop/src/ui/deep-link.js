@@ -2,7 +2,7 @@
 /**
  * Deep Link handler module.
  *
- * Listens for `deep-link` events from the Rust backend (clash:// protocol)
+ * Listens for queued subscription and kernel intents from the Rust backend
  * and routes them to the appropriate UI actions.
  */
 
@@ -50,10 +50,7 @@ async function activateIfFirst(configName) {
 }
 
 /**
- * @typedef {Object} DeepLinkPayload
- * @property {string} action
- * @property {string} url
- * @property {string} name
+ * @typedef {{action: 'install-config', url: string, name: string} | {action: 'kernel-switch', kind: string}} DeepLinkPayload
  */
 
 /**
@@ -128,11 +125,12 @@ async function revealWindow() {
 }
 
 /** @param {DeepLinkPayload} payload */
-async function handleDeepLink({ action, url, name }) {
-    if (action === 'install-config') {
-        await handleInstallConfig(url, name);
-    } else {
-        apiLogger.warn(`[DeepLink] Unknown action: ${action}`);
+async function handleDeepLink(payload) {
+    if (payload.action === 'install-config') {
+        await handleInstallConfig(payload.url, payload.name);
+    } else if (payload.action === 'kernel-switch') {
+        const { previewRequestedKernel } = await import('./kernel/preferences.js');
+        await previewRequestedKernel(payload.kind);
     }
 }
 

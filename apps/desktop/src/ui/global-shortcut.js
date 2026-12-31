@@ -1000,7 +1000,7 @@ async function switchMode(/** @type {string} */ mode) {
     const lang = localStorage.getItem('lang') || 'en';
     const t = /** @type {Record<string, string>} */ (/** @type {any} */ (translations)[lang] || /** @type {any} */ (translations).en);
     try {
-        const outcome = await applyMode(mode, { silent: true });
+        const outcome = await applyMode(mode);
         if (!outcome) {
             // Another network change holds the lock; say so, the window may be hidden.
             void reportShortcutResult(t.consoleSubUpdateBusy || 'Update in progress, please wait', 'info');
@@ -1008,9 +1008,7 @@ async function switchMode(/** @type {string} */ mode) {
         }
         const modeNames = /** @type {Record<string, string>} */ ({ rule: t.modeRule || 'Rule', global: t.modeGlobal || 'Global', direct: t.modeDirect || 'Direct' });
         const switched = `${t.switchedTo || 'Switched to'} ${modeNames[mode] || mode}`;
-        // The node could not carry over: one warning, on the channel the user can see.
-        if (outcome === 'partial') void reportShortcutResult(`${switched} — ${t.notifSwitchFailed || 'Failed to switch node'}`, 'warning');
-        else void reportShortcutResult(switched, 'success');
+        void reportShortcutResult(switched, 'success');
         await updateTrayStatus();
         updateTrayMenu().catch(() => {});
     } catch (err) {
