@@ -472,10 +472,11 @@ impl<B, D> Applying<B, D> {
         self,
         store: &mut Store,
         host: &mut H,
+        protect: impl FnOnce(&B) -> io::Result<()>,
         start: impl FnOnce(D, B, ProcessOwner, Snapshot, &Store, &mut H) -> io::Result<R>,
     ) -> io::Result<R> {
         let change = self.change();
-        let (live, expected) = self.launch_pending(store, host, start)?;
+        let (live, expected) = self.launch_pending(store, host, protect, start)?;
         store.update(&expected, |j| j.verified(change))?;
         Ok(live)
     }
@@ -485,6 +486,7 @@ impl<B, D> Applying<B, D> {
         self,
         store: &mut Store,
         host: &mut H,
+        protect: impl FnOnce(&B) -> io::Result<()>,
         start: impl FnOnce(D, B, ProcessOwner, Snapshot, &Store, &mut H) -> io::Result<R>,
     ) -> io::Result<(R, Journal)> {
         let Reservation {
@@ -500,6 +502,12 @@ impl<B, D> Applying<B, D> {
         let transition = self.expected.active().ok_or(io::ErrorKind::InvalidData)?;
         let launch = || -> io::Result<R> {
             host.authorize(&binding)?;
+            if host.stopping() || store.stop_requested()? {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            // Only a durable Applying may create a machine-wide block. From
+            // here a failure belongs to rollback, never reservation cleanup.
+            protect(&binding)?;
             if host.stopping() || store.stop_requested()? {
                 return Err(io::ErrorKind::Interrupted.into());
             }
@@ -528,6 +536,7 @@ impl NativeApplying {
         self.launch_with(
             store,
             host,
+            |_| Ok(()),
             |checked, binding, owner, target, _store, lifecycle| {
                 supervisor.start_native(checked, binding, owner, target, lifecycle)
             },
@@ -546,10 +555,12 @@ impl Applying<super::bundled::Binding, super::bundled::Standby> {
         store: &mut Store,
         supervisor: &Supervisor,
         host: &mut impl SessionHost<super::bundled::Binding, super::bundled::Restored>,
+        protect: impl FnOnce(&super::bundled::Binding) -> io::Result<()>,
     ) -> io::Result<(super::bundled::Restored, Journal)> {
         self.launch_pending(
             store,
             host,
+            protect,
             |standby, binding, owner, snapshot, journal_store, lifecycle| {
                 supervisor.start_bundled(
                     super::bundled::StartInput {
@@ -1015,6 +1026,50 @@ mod tests {
         fn commit(&mut self, _: &()) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn only_durable_applying_can_arm_before_retirement() -> io::Result<()> {
+        for durable in [false, true] {
+            let root = tempfile::tempdir()?;
+            let mut store = Store::acquire(root.path())?;
+            let candidate =
+                Candidate::prepare_with(ProcessOwner::primary(1), (), (), |_, _, id| {
+                    SealedSnapshot::seal(&[7; 32], id, vec![1])
+                })?;
+            let current = store.read()?;
+            let pending = candidate.reserve(&mut store, &current, None, None)?;
+            let expected = pending
+                .expected
+                .apply(pending.change, None)
+                .map_err(io::Error::other)?;
+            if durable {
+                store.apply_reserved(&pending.expected, pending.change, None)?;
+            } else {
+                store.cancel_reserved(&pending.expected, pending.change)?;
+            }
+            let applying = Applying {
+                #[cfg(any(windows, target_os = "macos"))]
+                host: None,
+                standby: None,
+                expected,
+                candidate: pending,
+            };
+            let mut armed = false;
+            let result = applying.launch_pending(
+                &mut store,
+                &mut ProofHost,
+                |_| {
+                    armed = true;
+                    Err(io::ErrorKind::PermissionDenied.into())
+                },
+                |_, _, _, _, _, _| panic!("unprotected launch"),
+            );
+            assert!(result.is_err());
+            assert_eq!(armed, durable);
+            assert_eq!(store.read()?.active().is_some(), durable);
+        }
+        Ok(())
     }
 
     #[test]

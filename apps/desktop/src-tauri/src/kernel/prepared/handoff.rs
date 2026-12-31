@@ -291,8 +291,6 @@ impl ManagedPlan {
                     .process()
                     .and_then(crate::kernel::supervisor::ManagedChild::identity);
                 drop(state);
-                crate::kernel::guard::ensure(app, binding.elevated)
-                    .map_err(|_guard| Issue::Unconfirmed)?;
                 ticket.admit().map_err(Issue::from)?;
                 reserved
                     .take()
@@ -392,9 +390,13 @@ impl ManagedPlan {
         let change = applying.change();
         super::diagnostics::admitted(app, change);
         let standby = applying.take_standby();
-        let started = applying.launch_committing(&mut store, supervisor, &mut host, |verified| {
-            access.verified(app, &lifecycle, verified)
-        });
+        let started = applying.launch_committing(
+            &mut store,
+            supervisor,
+            &mut host,
+            |binding| crate::kernel::guard::ensure(app, binding.elevated).map_err(io::Error::other),
+            |verified| access.verified(app, &lifecycle, verified),
+        );
         if let Ok(live) = started {
             let run = live.owner.run;
             if let Some(window) = StabilityWindow::managed(&live).filter(|_| {

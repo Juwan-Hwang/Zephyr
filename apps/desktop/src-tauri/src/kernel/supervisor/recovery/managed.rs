@@ -236,7 +236,7 @@ impl ManagedApplying {
         supervisor: &Supervisor,
         host: &mut impl SessionHost<Binding, ManagedRun>,
     ) -> io::Result<ManagedRun> {
-        self.launch_committing(store, supervisor, host, |_| Ok(()))
+        self.launch_committing(store, supervisor, host, |_| Ok(()), |_| Ok(()))
     }
 
     /// A failed save leaves the journal in Applying. Never publish or mark
@@ -246,6 +246,7 @@ impl ManagedApplying {
         store: &mut Store,
         supervisor: &Supervisor,
         host: &mut impl SessionHost<Binding, ManagedRun>,
+        protect: impl FnOnce(&Binding) -> io::Result<()>,
         commit: impl FnOnce(&Binding) -> io::Result<()>,
     ) -> io::Result<ManagedRun> {
         #[cfg(any(windows, target_os = "macos"))]
@@ -259,6 +260,7 @@ impl ManagedApplying {
         applying.launch_with(
             store,
             host,
+            protect,
             |candidate, binding, owner, snapshot, _store, lifecycle| {
                 let live = supervisor.start_managed(
                     candidate.into_delivery(),

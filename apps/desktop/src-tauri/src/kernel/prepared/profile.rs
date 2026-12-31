@@ -910,8 +910,6 @@ impl BundledPlan {
                         return Err(Issue::Stale.into());
                     }
                     drop(current);
-                    crate::kernel::guard::ensure(app, self.activation.elevated)
-                        .map_err(|_guard| Issue::Unconfirmed)?;
                     self.ticket.admit().map_err(Issue::from)?;
                     Ok(reserved
                         .take()
@@ -939,7 +937,9 @@ impl BundledPlan {
         super::diagnostics::admitted(app, change);
         let file = applying.run_file();
         let started = applying
-            .launch_bundled(&mut store, supervisor, &mut host)
+            .launch_bundled(&mut store, supervisor, &mut host, |binding| {
+                crate::kernel::guard::ensure(app, binding.elevated).map_err(std::io::Error::other)
+            })
             .ok()
             .and_then(|(live, expected)| {
                 let window = crate::kernel::supervisor::observe::StabilityWindow::bundled(
