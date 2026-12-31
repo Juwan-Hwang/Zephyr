@@ -2140,6 +2140,18 @@ mod tests {
     }
 
     #[test]
+    fn converted_naive_listener_is_not_an_audited_desktop_socket() -> Result<(), PathIssue> {
+        let source = format!("{SOURCE}listeners: [{{name: extra, type: naive, listen: 127.0.0.1, port: 17891, users: [{{username: user, password: pass}}]}}]\n");
+        let candidate = bound(&source)?;
+        assert_eq!(
+            candidate.managed.0.output.pointer("/inbounds/1/type"),
+            Some(&json!("naive"))
+        );
+        assert_eq!(candidate.audit_listeners(), Err(ImpactCode::ProtectionLost));
+        Ok(())
+    }
+
+    #[test]
     fn wildcard_and_mapped_listener_conflicts_include_the_controller() -> Result<(), PathIssue> {
         for address in ["0.0.0.0", "::", "::ffff:127.0.0.1", "127.0.0.2"] {
             for port in [17890, 19090, 17891] {

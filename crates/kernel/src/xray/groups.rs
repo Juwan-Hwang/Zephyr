@@ -2,12 +2,25 @@
 //! tags keep user names out of gRPC and remove Xray prefix ambiguity. Only the
 //! temporary submorph copy is rewritten. No settings are inferred from logs.
 use super::control::Group;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use submorph::{model::GroupKind, Config};
+use submorph::{model::GroupKind, Config, XrayVersion};
+
+// Only this unconditional firewall is equivalent to blackhole. A plain
+// freedom outbound, even one tagged REJECT, would send traffic directly.
+pub(super) fn reject_outbound(version: XrayVersion) -> Value {
+    if version >= XrayVersion::V26_12_22 {
+        json!({
+            "tag":"REJECT", "protocol":"freedom",
+            "settings":{"firewall":[{"action":"block", "delay":0, "logLevel":"none"}]}
+        })
+    } else {
+        json!({"tag":"REJECT", "protocol":"blackhole"})
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Issue {
@@ -288,7 +301,11 @@ impl Projection {
 
     /// Audit against the delivered array, including all actual handlers,
     /// selector order and the first-member fallback used when none is live.
-    pub fn bind(&self, output: &Value) -> Result<BTreeMap<usize, Group>, Issue> {
+    pub fn bind(
+        &self,
+        output: &Value,
+        version: XrayVersion,
+    ) -> Result<BTreeMap<usize, Group>, Issue> {
         let invalid = Issue::Delivery;
         let outbounds = output
             .get("outbounds")
@@ -316,7 +333,8 @@ impl Projection {
                 .and_then(Value::as_str)
                 .ok_or(invalid)?;
             let via = match (tag, protocol) {
-                ("DIRECT", "freedom") | ("REJECT", "blackhole") => None,
+                ("DIRECT", "freedom") => None,
+                ("REJECT", _) if node == &reject_outbound(version) => None,
                 (_, "freedom" | "blackhole" | "dns" | "loopback") => return Err(invalid),
                 _ => expected.remove(tag).ok_or(invalid)?,
             };
@@ -327,7 +345,7 @@ impl Projection {
                 return Err(invalid);
             }
         }
-        if !expected.is_empty() || !names.contains("DIRECT") {
+        if !expected.is_empty() || !names.contains("DIRECT") || !names.contains("REJECT") {
             return Err(invalid);
         }
         let mut balancers = BTreeMap::new();
@@ -458,7 +476,9 @@ rules:
                     .map_err(|_issue| "rules")?,
                 [(0, 0), (1, 1), (2, 2)]
             );
-            let controls = projection.bind(&output).map_err(|_issue| "bind")?;
+            let controls = projection
+                .bind(&output, XrayVersion::default())
+                .map_err(|_issue| "bind")?;
             assert!(controls.keys().copied().eq([1, 2]));
             for pointer in [
                 "/routing/balancers/0/selector/0",
@@ -469,7 +489,7 @@ rules:
                 let field = output.pointer_mut(pointer).ok_or("missing field")?;
                 let original = field.take();
                 *field = Value::from("DIRECT");
-                assert!(projection.bind(&output).is_err());
+                assert!(projection.bind(&output, XrayVersion::default()).is_err());
                 *output.pointer_mut(pointer).ok_or("missing field")? = original;
             }
         }

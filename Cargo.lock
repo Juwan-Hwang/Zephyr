@@ -4996,9 +4996,9 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "submorph"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "214de82ed8175114b40bbd53dbce10348245b927ae76bb4a604d526cda392057"
+checksum = "00b770bdb484b3f7545feb1530359b7da6aa21da04ad1c5c5a9e6b82c522ac0b"
 dependencies = [
  "base64 0.23.1",
  "percent-encoding",

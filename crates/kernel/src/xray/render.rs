@@ -5,7 +5,7 @@ mod paths;
 pub(crate) mod profile;
 use super::{
     control::Group,
-    groups::{Issue, Projection, Target},
+    groups::{reject_outbound, Issue, Projection, Target},
     BalancerAccess,
 };
 use crate::{
@@ -21,7 +21,7 @@ use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeMap, net::IpAddr, path::Path};
 use submorph::{
     model::{GroupKind, Protocol, Proxy, SourceFormat},
-    Config, ConvertOptions,
+    Config, ConvertOptions, XrayVersion,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,7 +283,12 @@ fn endpoint(proxy: &Proxy, emitted: &Value) -> bool {
             == pin.as_deref()
 }
 
-fn localize(output: &mut Value, mixed: u16, socket: Option<&Path>) -> Result<(), Failure> {
+fn localize(
+    output: &mut Value,
+    mixed: u16,
+    socket: Option<&Path>,
+    version: XrayVersion,
+) -> Result<(), Failure> {
     let root = output.as_object_mut().ok_or(Failure::Output)?;
     if root.keys().any(|k| {
         !matches!(
@@ -329,13 +334,12 @@ fn localize(output: &mut Value, mixed: u16, socket: Option<&Path>) -> Result<(),
         .get_mut("outbounds")
         .and_then(Value::as_array_mut)
         .ok_or(Failure::Output)?;
+    // Xray falls back to the first outbound. Keep it closed even when the
+    // source never uses REJECT and the converter omits that handler.
     let deny = outbounds
         .iter()
         .position(|node| node.get("tag").and_then(Value::as_str) == Some("REJECT"))
-        .map_or_else(
-            || json!({"tag":"REJECT","protocol":"blackhole"}),
-            |i| outbounds.remove(i),
-        );
+        .map_or_else(|| reject_outbound(version), |i| outbounds.remove(i));
     outbounds.insert(0, deny);
     if let Some(path) = socket {
         let address = path
@@ -376,6 +380,10 @@ pub fn prepare(
     let projection = Projection::project(&mut config, choices).map_err(Failure::Policy)?;
     let mut options = ConvertOptions::default();
     options.add_defaults = false;
+    let version = &build.identity.version.version;
+    options.xray_version = format!("{}.{}.{}", version.major, version.minor, version.patch)
+        .parse()
+        .map_err(|_error| Failure::Build)?;
     let target = submorph::target_by_id(KernelKind::Xray.id()).ok_or(Failure::Build)?;
     let converted = submorph::convert_config(
         &config,
@@ -388,8 +396,10 @@ pub fn prepare(
     }
     let mut output: Value =
         serde_json::from_str(&converted.output).map_err(|_error| Failure::Output)?;
-    localize(&mut output, mixed, socket)?;
-    let mut controls = projection.bind(&output).map_err(Failure::Policy)?;
+    localize(&mut output, mixed, socket, options.xray_version)?;
+    let mut controls = projection
+        .bind(&output, options.xray_version)
+        .map_err(Failure::Policy)?;
     if socket.is_none() {
         controls.clear();
     }
@@ -460,6 +470,56 @@ rules:
             identity,
             advertised: None,
         })
+    }
+
+    #[test]
+    fn reject_and_unmatched_fallback_follow_the_checked_build() -> Result<(), Failure> {
+        let mut build = build()?;
+        let legacy = json!({"tag":"REJECT","protocol":"blackhole"});
+        let firewall = json!({
+            "tag":"REJECT", "protocol":"freedom",
+            "settings":{"firewall":[{"action":"block","delay":0,"logLevel":"none"}]}
+        });
+        for (token, expected) in [
+            ("26.12.21", &legacy),
+            ("v26.12.22", &firewall),
+            ("26.12.23+local", &firewall),
+        ] {
+            build.identity.version =
+                KernelVersion::parse_token(token).map_err(|_e| Failure::Build)?;
+            for source in ["rules: ['MATCH,REJECT']", "rules: ['MATCH,DIRECT']"] {
+                let rendered = prepare(source, &build, 7891, None, &BTreeMap::new())?;
+                let doc: Value =
+                    serde_json::from_slice(rendered.bytes()).map_err(|_e| Failure::Output)?;
+                assert_eq!(doc.pointer("/outbounds/0"), Some(expected));
+            }
+        }
+        build.identity.version =
+            KernelVersion::parse_token("27.1.1").map_err(|_e| Failure::Build)?;
+        assert_eq!(
+            prepare(SOURCE, &build, 7891, None, &BTreeMap::new()).err(),
+            Some(Failure::Build)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reject_cannot_be_replaced_with_direct_or_conditional_freedom() -> Result<(), Failure> {
+        let rendered = prepare(SOURCE, &build()?, 7891, None, &BTreeMap::new())?;
+        let mut doc: Value =
+            serde_json::from_slice(rendered.bytes()).map_err(|_e| Failure::Output)?;
+        let projection = rendered.projection();
+        assert!(projection.bind(&doc, XrayVersion::V26_11_9).is_err());
+        for settings in [
+            json!({}),
+            json!({"firewall":[{"action":"allow","delay":0,"logLevel":"none"}]}),
+            json!({"firewall":[{"action":"block","delay":0,"logLevel":"none","port":80}]}),
+        ] {
+            *doc.pointer_mut("/outbounds/0/settings")
+                .ok_or(Failure::Output)? = settings;
+            assert!(projection.bind(&doc, XrayVersion::V26_12_22).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -538,10 +598,7 @@ rules: ['MATCH,Pick']";
             assert_eq!(rendered.projection().detours, [None, None, Some(choice)]);
             let doc: Value =
                 serde_json::from_slice(rendered.bytes()).map_err(|_error| Failure::Output)?;
-            assert_eq!(
-                doc.pointer("/outbounds/0/protocol"),
-                Some(&json!("blackhole"))
-            );
+            assert_eq!(doc.pointer("/outbounds/0/tag"), Some(&json!("REJECT")));
             assert_eq!(doc.pointer("/log/loglevel"), Some(&json!("none")));
             assert_eq!(doc.pointer("/api/listen"), Some(&json!(socket)));
             for path in [

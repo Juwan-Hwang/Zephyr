@@ -12340,6 +12340,8 @@ Apache License 2.0 (SPDX: Apache-2.0):
 Apache License 2.0 (SPDX: Apache-2.0):
   * gethostname 1.1.0 — https://codeberg.org/swsnr/gethostname.rs.git
   * insta 1.49.0 — https://github.com/mitsuhiko/insta
+  * prost-derive 0.14.6 — https://github.com/tokio-rs/prost
+  * prost 0.14.6 — https://github.com/tokio-rs/prost
   * similar 2.7.0 — https://github.com/mitsuhiko/similar
 
 Apache License 2.0 (SPDX: Apache-2.0):
@@ -13225,7 +13227,7 @@ MIT License (SPDX: MIT):
   * smappservice-rs 0.1.3 — https://github.com/gethopp/smappservice-rs
 
 MIT License (SPDX: MIT):
-  * submorph 0.1.2 — https://github.com/Juwan-Hwang/submorph
+  * submorph 0.1.3 — https://github.com/Juwan-Hwang/submorph
 
 MIT License (SPDX: MIT):
   * block2 0.6.2 — https://github.com/madsmtm/objc2
