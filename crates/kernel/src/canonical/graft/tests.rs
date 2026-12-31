@@ -16,6 +16,28 @@ const BASE: &str = "# 订阅 🚀\r\nproxies:\r\n  - {name: A, type: http, serve
 const EXTRA: &str = r#"{"outbounds":[{"type":"http","tag":"A","server":"other.test","server_port":80},{"type":"naive","tag":"B","server":"b.test","server_port":443,"username":"u","password":"p","detour":"A","tls":{"enabled":true}}]}"#;
 
 #[test]
+fn explicit_global_is_a_selector_not_a_reserved_proxy() -> Test {
+    let primary = BASE
+        .replace("name: G,", "name: GLOBAL,")
+        .replace("MATCH,G", "MATCH,GLOBAL");
+    Base::parse(primary.clone())?;
+    for invalid in [
+        primary.replace("[A, DIRECT]", "[GLOBAL]"),
+        primary.replace("[A, DIRECT]", "[missing]"),
+        primary.replace("name: A,", "name: GLOBAL,"),
+        primary.replace("name: GLOBAL,", "name: DIRECT,"),
+        primary.replace("type: select", "type: fallback"),
+        primary.replace(
+            "proxy-groups:",
+            "proxy-groups:\n  - {name: GLOBAL, type: select, proxies: [DIRECT]}",
+        ),
+    ] {
+        assert!(Base::parse(invalid).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn collision_and_chain_follow_the_source_without_rewriting_original_lines() -> Test {
     let graft = Base::parse(BASE.to_owned())?.graft_variants(EXTRA)?;
     assert_eq!((graft.added, graft.variants), (2, 0));

@@ -19,14 +19,7 @@ pub struct NodeMapping {
     pub target_index: Option<usize>,
 }
 
-const BUILTINS: &[&str] = &[
-    "DIRECT",
-    "REJECT",
-    "REJECT-DROP",
-    "PASS",
-    "COMPATIBLE",
-    "GLOBAL",
-];
+const BUILTINS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
 const MAX_EDGES: usize = 250_000;
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
@@ -99,6 +92,9 @@ impl<'a> Entry<'a> {
                 name: name.to_owned(),
             }
         };
+        if name == "GLOBAL" && !(group && kind == "select") {
+            return Err(problem(source, ImpactCode::AmbiguousName, name));
+        }
         let mut dependencies = Vec::new();
         if group {
             let members = list(value, "proxies")?;
@@ -142,7 +138,8 @@ fn resolve<'a>(entries: &[Entry<'a>]) -> Result<BTreeSet<&'a str>, Box<Impact>> 
     for entry in entries {
         let mut count = 0;
         for &child in &entry.dependencies {
-            if BUILTINS.contains(&child) {
+            // An explicit GLOBAL selector is a real vertex, including for cycle detection.
+            if BUILTINS.contains(&child) || (child == "GLOBAL" && !remaining.contains_key(child)) {
                 continue;
             }
             if !remaining.contains_key(child) {

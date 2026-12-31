@@ -142,7 +142,7 @@ export function initTunServiceSetting() {
         const t = strings();
         const confirmed = await showConfirmModal(
             t.tunServiceTitle || 'TUN service',
-            t.tunServiceUninstallConfirm || 'Remove the TUN service? Windows asks for permission. Afterwards TUN mode needs Zephyr to run as administrator.',
+            t.tunServiceUninstallConfirm || 'Remove the TUN service? Windows will ask for permission. To use TUN again, reinstall the service.',
             { danger: true, confirmText: t.tunServiceUninstallAction || 'Remove' },
         );
         if (!confirmed) return;

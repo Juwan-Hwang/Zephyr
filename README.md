@@ -93,7 +93,7 @@ Zephyr 正受到开发者与用户的关注。
 
 ### 选择与切换内核
 
-在**设置 → 内核**查看运行状态、配置覆盖和全局默认值。Full 仅随附 Mihomo，Lite 需已有内核资源。扩展独立运行，按 [kernels.toml](kernels.toml) 固定的版本和 SHA-256 校验下载包、可执行文件与配套库。已安装不代表当前配置可用，本机握手成功也不代表外网可达。
+在**设置 → 内核**查看运行状态、配置覆盖和全局默认值。Full 仅随附 Mihomo，Lite 需已有内核资源。扩展独立运行。安装固定版本时，Zephyr 按 [kernels.toml](kernels.toml) 中的 SHA-256 校验下载包、可执行文件与配套库。更新到上游最新版时，Zephyr 用 GitHub 发布信息中的 SHA-256 校验下载包，再在本地计算解包文件的摘要。需要固定版本的运行模式可能拒绝这类更新。已安装不代表当前配置可用，本机握手成功也不代表外网可达。
 
 - **托管配置**：从 Mihomo YAML 或订阅开始。有配置覆盖时，修改全局默认值不会切换当前内核。临时试用可选“仅切换，不改偏好”。可用选项取决于平台、权限和当前会话。
 - **预览**：缺少扩展时可能触发下载。确认前请检查受影响的规则、节点选择和重连提示。跨进程切换可能中断现有连接。若显示“撤销上次切换”，撤销时仍需重新验证旧配置。
@@ -102,7 +102,7 @@ Zephyr 正受到开发者与用户的关注。
 
 系统代理仅影响遵循代理设置的应用。Windows、macOS 和 Linux 的托管 TUN 默认启用全机断线保护。`protect_during_disconnect` 为 `true` 时必须建立系统保护，`false` 则明确关闭。无法核实时拒绝启动和下载。保护会在内核或界面退出后继续阻断直连；请在内核状态中确认解除后再卸载。解除会保存 `false`。
 
-须配套 v11 宿主。Windows 使用 WFP；macOS 要求标准 PF 通配锚且无遗留状态；Linux 需要 nftables、cgroup v2、pkexec 和 root 安装的 `/usr/libexec/zephyr-service`（deb/rpm 随包，AppImage 需另装）。首次启用前请先安装内核并保留本地恢复入口。测试范围与中断测量见[本地验证说明](bench/kernel/README.md)。
+Windows 和 macOS 使用 v11 宿主协议，Linux 断线保护使用 v12。Windows 使用 WFP；macOS 要求标准 PF 通配锚且无遗留状态；Linux 需要 nftables、cgroup v2、pkexec 和 root 安装的 `/usr/libexec/zephyr-service`（deb/rpm 随包，AppImage 需另装）。首次启用前请先安装内核并保留本地恢复入口。测试范围与中断测量见[本地验证说明](bench/kernel/README.md)。
 
 ### Prism Engine
 

@@ -704,7 +704,7 @@ mod tests {
         }
     }
 
-    fn request() -> Request {
+    fn request(secret: &str) -> Request {
         Request {
             target: NATIVE,
             intent: Intent::Activate,
@@ -719,7 +719,7 @@ mod tests {
                 source: "private-source".into(),
                 controller_port: 19090,
                 launch: providers::Launch::default(),
-                secret: "private-secret".to_owned(),
+                secret: secret.to_owned(),
                 approved_native_revision: None,
                 speed: None,
                 selections: providers::Selections::default(),
@@ -733,6 +733,8 @@ mod tests {
 
     #[test]
     fn admission_requires_the_exact_executable_intent() {
+        let secret = crate::core_manager::core::core_process::generate_secret();
+        let request = || request(&secret);
         let original = request();
         assert_eq!(original.require(&request()), Ok(()));
         let mut check = request();

@@ -49,6 +49,15 @@ impl Drop for Engine {
 }
 
 struct Allocation<T>(*mut T);
+impl<T> Allocation<T> {
+    const fn checked(raw: *mut T) -> Result<Self> {
+        if raw.is_null() {
+            return Err(ErrorCode::Internal);
+        }
+        Ok(Self(raw))
+    }
+}
+
 impl<T> Drop for Allocation<T> {
     fn drop(&mut self) {
         // SAFETY: all instances own a successful WFP allocation.
@@ -98,7 +107,7 @@ impl Engine {
             return Ok(false);
         }
         check(code)?;
-        let owned = Allocation(raw);
+        let owned = Allocation::checked(raw)?;
         // SAFETY: the successful lookup owns the record and its provider blob.
         let sub = unsafe { &*owned.0 };
         let data = &sub.providerData;
@@ -122,7 +131,7 @@ impl Engine {
             return Ok(None);
         }
         check(code)?;
-        let owned = Allocation(filter);
+        let owned = Allocation::checked(filter)?;
         // SAFETY: successful lookup owns this record until `owned` drops.
         let f = unsafe { &*owned.0 };
         if !same(f.subLayerKey, SUB)
@@ -255,7 +264,7 @@ impl Engine {
             let mut blob = ptr::null_mut();
             // SAFETY: terminated private snapshot path and writable blob pointer.
             check(unsafe { w::FwpmGetAppIdFromFileName0(wide(path).as_ptr(), &mut blob) })?;
-            let app = Allocation(blob);
+            let app = Allocation::checked(blob)?;
             rule.fieldKey = w::FWPM_CONDITION_ALE_APP_ID;
             rule.conditionValue.r#type = w::FWP_BYTE_BLOB_TYPE;
             rule.conditionValue.Anonymous.byteBlob = app.0;
@@ -332,6 +341,9 @@ fn adapters() -> Result<BTreeMap<u32, u64>> {
     let mut table = ptr::null_mut();
     // SAFETY: writable output receives an IP Helper table.
     check(unsafe { GetIfTable2(&mut table) })?;
+    if table.is_null() {
+        return Err(ErrorCode::Internal);
+    }
     // SAFETY: the table header gives the initialized flexible array length.
     let count = unsafe { (*table).NumEntries } as usize;
     // SAFETY: the OS allocation remains live throughout iteration.

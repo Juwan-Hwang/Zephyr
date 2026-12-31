@@ -33,6 +33,8 @@ run_config.yaml
 .env.local
 .env.*.local
 *.env
+*.env.*
+!*.env.example
 
 # Rust build artifacts
 target/

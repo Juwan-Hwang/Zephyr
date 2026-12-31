@@ -372,6 +372,11 @@ fn bounded_output(
     collect_output(command, timeout, active)
 }
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn sandbox_fixture_output(command: &mut Command) -> io::Result<Output> {
+    collect_output(command, PROBE_TIMEOUT, &|| true)
+}
+
 fn collect_output(
     command: &mut Command,
     timeout: Duration,
@@ -691,7 +696,7 @@ mod tests {
             Some(io::ErrorKind::TimedOut)
         );
         assert!(run(
-            Path::new("/bin/false"),
+            Path::new("/usr/bin/false"),
             work.path(),
             &[],
             PROBE_TIMEOUT,

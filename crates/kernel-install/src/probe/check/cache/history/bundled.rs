@@ -48,9 +48,14 @@ impl BundledPool {
     // Check the same file Mihomo opens, never an alternate copy. The pinned
     // binary creates cache.db with the process umask, usually 0644 on Unix.
     fn database(&self) -> io::Result<(File, [u8; 32])> {
+        self.open_database(false)
+    }
+
+    fn open_database(&self, for_sync: bool) -> io::Result<(File, [u8; 32])> {
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::MetadataExt as _;
+            let _ = for_sync;
             let file = crate::provider_file::open_below(&self.core, "cache.db")?;
             let meta = file.metadata()?;
             if !meta.is_file()
@@ -70,6 +75,8 @@ impl BundledPool {
             };
             let file = File::options()
                 .read(true)
+                // FlushFileBuffers needs write access, but previews do not.
+                .write(for_sync)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .open(self.core.join("cache.db"))?;
@@ -246,7 +253,7 @@ impl BundledWriter {
             return Ok(());
         };
         self.confirm()?;
-        let (file, id) = self.pool.database()?;
+        let (file, id) = self.pool.open_database(true)?;
         if id != active.identity || file.metadata()?.len() == 0 {
             return Err(invalid());
         }

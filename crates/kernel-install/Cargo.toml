@@ -13,7 +13,7 @@ xray = ["zephyr-kernel/xray"]
 
 [dependencies]
 aes-gcm = "0.11"
-zephyr-kernel = { path = "../kernel" }
+zephyr-kernel = { path = "../kernel", version = "0.1.0" }
 flate2 = "1"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }

@@ -818,13 +818,15 @@ mod tests {
             BTreeSet::from([format!("http://{addr}/list")]),
             FakeIpRanges::default(),
         ));
+        let secret = crate::core_manager::core::core_process::generate_secret();
         let text = include_str!("testdata/managed-dependencies.yaml")
-            .replace("PORT", &addr.port().to_string());
+            .replace("PORT", &addr.port().to_string())
+            .replace("CONTROLLER_SECRET", &secret);
         let input = Arc::new(Input {
             source: text.into(),
             controller_port: 19090,
             launch: Launch::default(),
-            secret: "abcdefghijklmnopqrstuvwxyz012345".to_owned(),
+            secret,
             approved_native_revision: None,
             speed: None,
             selections: Selections::default(),

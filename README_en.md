@@ -92,7 +92,7 @@ Zephyr is gaining attention from developers and users.
 
 ### Choosing a kernel
 
-Open **Settings → Kernels** to compare the running kernel, profile override and global default. Full bundles only Mihomo. Lite requires existing local resources. Extensions run in separate processes. Zephyr checks archives, executables and companion libraries against the version and SHA-256 pins in [kernels.toml](kernels.toml). Installation does not validate a profile, and a local handshake does not prove Internet access.
+Open **Settings → Kernels** to compare the running kernel, profile override and global default. Full bundles only Mihomo. Lite requires existing local resources. Extensions run in separate processes. For pinned releases, Zephyr checks archives, executables and companion libraries against the SHA-256 hashes in [kernels.toml](kernels.toml). For updates to the latest upstream release, Zephyr checks the archive against the SHA-256 digest in GitHub release metadata and computes the extracted file hashes locally. Modes that require a pinned build may reject these updates. Installation does not validate a profile, and a local handshake does not prove Internet access.
 
 - **Managed profiles**: Start with a subscription or Mihomo YAML. Changing the global default leaves an active override in effect. Choose **Switch without saving** for a temporary change. Available choices depend on the platform, permissions and current session.
 - **Preview**: This may download missing extensions. Review affected rules, node selections and reconnection costs before confirming. Switching processes can interrupt connections. When **Undo last switch** is available, Zephyr revalidates the previous configuration before restoring it.
@@ -101,7 +101,7 @@ Open **Settings → Kernels** to compare the running kernel, profile override an
 
 The system proxy covers only applications that respect it. Managed TUN enables system-wide disconnect protection by default on Windows, macOS and Linux. `protect_during_disconnect: true` requires protection; `false` opts out. Failed verification blocks startup and downloads. Direct traffic stays blocked after the core or GUI exits. Confirm release in kernel status before uninstalling. This saves `false`.
 
-Use the matching v11 host. Windows uses WFP. macOS requires the standard PF wildcard anchor and no pre-existing states. Linux needs nftables, cgroup v2, pkexec and a root-installed `/usr/libexec/zephyr-service` (included in deb/rpm, separate for AppImage). Install the kernel first and keep local console access. See the [local verification guide](bench/kernel/README.md) for coverage and handoff measurements.
+Windows and macOS use host protocol v11. Linux disconnect protection uses v12. Windows uses WFP. macOS requires the standard PF wildcard anchor and no pre-existing states. Linux needs nftables, cgroup v2, pkexec and a root-installed `/usr/libexec/zephyr-service` (included in deb/rpm, separate for AppImage). Install the kernel first and keep local console access. See the [local verification guide](bench/kernel/README.md) for coverage and handoff measurements.
 
 ### Prism Engine
 

@@ -47,7 +47,8 @@ jobs:
           ZEPHYR_SINGBOX_DIR: ${{ runner.temp }}/singbox-fixture
         shell: bash
         run: |
-          sudo apt-get install -y bubblewrap iproute2
+          sudo apt-get -o Acquire::Retries=3 update -y
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap iproute2
           python3 scripts/kernel_manifest.py fetch-host-extension "$ZEPHYR_RELEASE_DIR"
           python3 scripts/kernel_manifest.py fetch-host-xray "$ZEPHYR_RELEASE_DIR"
           python3 scripts/kernel_manifest.py fetch-host-mihomo "$ZEPHYR_RELEASE_DIR"
@@ -129,7 +130,12 @@ jobs:
         run: pnpm check:i18n
 
       - name: Check kernel isolation boundary
-        run: ./scripts/check-kernel-isolation.sh
+        run: |
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update -y
+            sudo apt-get install -y --no-install-recommends ripgrep
+          fi
+          ./scripts/check-kernel-isolation.sh
 
       - name: Lint JavaScript (ESLint)
         run: pnpm lint
@@ -230,7 +236,7 @@ jobs:
         run: |
           success=0
           for i in 1 2 3; do
-            if sudo apt-get update -y && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils xvfb xauth bubblewrap iproute2; then
+            if sudo apt-get update -y && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils xvfb xauth bubblewrap iproute2 uidmap; then
               success=1
               break
             elif [ "$i" -lt 3 ]; then

@@ -41,6 +41,14 @@ pub struct OrdinaryLaunch {
 }
 
 impl OrdinaryLaunch {
+    /// Preflight only. The privileged host still verifies the running image.
+    pub fn check_pinned(home: &Path, exe: &Path) -> io::Result<()> {
+        let installed = Self::capture(home, exe)?;
+        Mihomo::installed_plan(&digest(&installed.executable, &|| true)?)
+            .map_err(|_pin| invalid())?;
+        installed.confirm(home, exe)
+    }
+
     pub fn capture(home: &Path, exe: &Path) -> io::Result<Self> {
         let filename = name(exe)?;
         if !home.is_absolute()
@@ -226,6 +234,7 @@ mod tests {
         std::fs::write(&exe, b"local")?;
         let guard = OrdinaryLaunch::capture(&home, &exe)?;
         guard.confirm(&home, &exe)?;
+        assert!(OrdinaryLaunch::check_pinned(&home, &exe).is_err());
         assert!(guard.confirm(root.path(), &exe).is_err());
         assert!(OrdinaryLaunch::capture(root.path(), &exe).is_err());
         #[cfg(unix)]

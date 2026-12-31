@@ -130,6 +130,7 @@ mod tests {
     fn native_sandbox_denies_network_writes_and_live_files() -> io::Result<()> {
         use std::{fs, io::Read as _, net::TcpListener, process::Stdio};
         const CHILD: &str = "ZEPHYR_SANDBOX_TEST";
+        const DONE: &str = "sandbox assertions complete";
         if let Some(outside) = std::env::var_os(CHILD) {
             let mut input = Vec::new();
             io::stdin().read_to_end(&mut input)?;
@@ -138,6 +139,7 @@ mod tests {
             assert!(fs::read(outside).is_err());
             assert!(fs::write("dependency", b"changed").is_err());
             assert!(TcpListener::bind("127.0.0.1:0").is_err());
+            writeln!(io::stdout(), "{DONE}")?;
             return Ok(());
         }
         let root = tempfile::tempdir()?;
@@ -146,13 +148,24 @@ mod tests {
         fs::write(work.join("dependency"), b"checked")?;
         let outside = root.path().join("live");
         fs::write(&outside, b"private")?;
-        let mut child = command(&std::env::current_exe()?.canonicalize()?, &work);
+        let source = File::open(std::env::current_exe()?)?;
+        let pin = super::super::super::digest(&source, &|| true)?;
+        let (exe, _file, _version) = stage(&source, &pin, &work, &|| true)?;
+        let mut child = command(&exe, &work);
         child.env(CHILD, outside).args([
             "native_sandbox_denies_network_writes_and_live_files",
+            "--test-threads=1",
             "--nocapture",
         ]);
-        super::super::Startup::new(b"synthetic")?.attach(&mut child, Stdio::null())?;
-        crate::probe::check_status(&mut child, &|| true)?;
+        // Only this synthetic child may report sandbox and test harness errors.
+        super::super::Startup::new(b"synthetic")?.attach(&mut child, Stdio::inherit())?;
+        let output = crate::probe::sandbox_fixture_output(&mut child)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(DONE),
+            "sandbox child {}: {stdout}",
+            output.status
+        );
         assert_eq!(fs::read(work.join("dependency"))?, b"checked");
         Ok(())
     }

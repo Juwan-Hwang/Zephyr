@@ -4920,7 +4920,12 @@ mod tests {
                 .await
                 .unwrap();
             sent.send(()).unwrap();
-            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            // Cancelling with an unread response can close with RST on macOS.
+            match stream.read(&mut [0]).await {
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected the cancelled connection to close, got {other:?}"),
+            }
             (controller, proxy)
         });
         let first = download().shared();

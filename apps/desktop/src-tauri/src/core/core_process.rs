@@ -1327,6 +1327,15 @@ pub fn get_core_exe_path(app: &AppHandle) -> Result<PathBuf, String> {
     find_core_exe(&ensure_app_storage(app)?.core_dir)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn check_protected_core(app: &AppHandle) -> Result<(), &'static str> {
+    const REQUIRED: &str = "Protected TUN requires the Mihomo build shipped with Zephyr.";
+    let home = resolve_app_paths(app).map_err(|_paths| REQUIRED)?.core_dir;
+    let exe = find_core_exe(&home).map_err(|_missing| REQUIRED)?;
+    zephyr_kernel_install::recovery::OrdinaryLaunch::check_pinned(&home, &exe)
+        .map_err(|_pin| REQUIRED)
+}
+
 /// The installed core binary in `core_dir` (or its legacy name).
 fn find_core_exe(core_dir: &Path) -> Result<PathBuf, String> {
     // Current name first, then legacy names (`mihomo` / `mihomo.exe`) for

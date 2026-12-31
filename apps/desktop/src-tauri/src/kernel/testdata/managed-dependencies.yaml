@@ -1,6 +1,6 @@
 mixed-port: 17890
 external-controller: 127.0.0.1:19090
-secret: abcdefghijklmnopqrstuvwxyz012345
+secret: 'CONTROLLER_SECRET'
 proxies: []
 rule-providers:
   local: {type: file, behavior: domain, path: ./local.yaml, size-limit: 12}
