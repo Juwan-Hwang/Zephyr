@@ -15,9 +15,11 @@ import { invoke, listen, openUrl, getCurrentWindow } from '../api.js';
 import { COMMANDS } from '@zephyr/shared';
 import { translations } from '../i18n.js';
 import { appStore } from './state.js';
-import { escapeHtml, sanitizeHtml } from '../utils/sanitize.js';
-import { markdownToHtml } from '../utils/markdown.js';
-import { createFocusTrap } from '../utils/focus-trap.js';
+import { escapeHtml } from '../utils/sanitize.js';
+import {
+    RELEASES_URL, ICONS, notesHtml, statusHead, actionsHtml,
+    createDialogShell, mountDialog, unmountDialog, handleNotesLinkClick,
+} from './dialog-notes.js';
 import { normalizeVersion, isRemoteNewer } from '../utils/version-utils.js';
 import { settingsLogger } from '../utils/logger.js';
 import { showNotification } from './notifications.js';
@@ -26,7 +28,8 @@ import { sendOSNotification } from './os-notification.js';
 const DIALOG_ID = 'update-dialog';
 /** What UPDATE_CLIENT returns when the latest release is the running one. */
 const CLIENT_ALREADY_CURRENT = 'Already up to date';
-const RELEASES_URL = 'https://github.com/Juwan-Hwang/Zephyr/releases/latest';
+
+export { releaseNoteHref } from './dialog-notes.js';
 
 /**
  * @typedef {'idle'|'checking'|'latest'|'available'|'installing'|'done'|'check-failed'|'install-failed'} UpdatePhase
@@ -58,7 +61,7 @@ let state = freshState();
 let deps = {};
 /** @type {HTMLElement | null} */
 let dialog = null;
-/** @type {ReturnType<typeof createFocusTrap> | null} */
+/** @type {ReturnType<typeof mountDialog> | null} */
 let trap = null;
 
 /** @returns {Record<string, string>} */
@@ -347,22 +350,6 @@ async function notifyOutcome(current = () => true) {
     if (!inDialog()) showNotification(note.msg, note.type, note.title);
 }
 
-/**
- * The address a release-note link opens in the browser, or '' for none. A
- * relative link resolves against the releases page, as on GitHub; an in-page
- * fragment or a non-web scheme opens nothing.
- * @param {string} href
- */
-export function releaseNoteHref(href) {
-    if (!href || href.startsWith('#')) return '';
-    try {
-        const url = new URL(href, RELEASES_URL);
-        return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : '';
-    } catch {
-        return '';
-    }
-}
-
 const PENDING_NOTE_KEY = 'zephyr.updateNotePending';
 
 /**
@@ -537,29 +524,6 @@ async function runInstall() {
 
 // ── Rendering ──────────────────────────────────────────────────────────────
 
-const ICONS = {
-    spinner: '<svg class="animate-spin w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>',
-    check: '<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>',
-    arrow: '<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>',
-    alert: '<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>',
-};
-
-/**
- * @param {'accent'|'success'|'danger'|'muted'} tone
- * @param {string} icon
- * @param {string} title
- * @param {string} [sub]
- */
-function statusHead(tone, icon, title, sub = '') {
-    return `<div class="upd-head">
-        <div class="upd-badge" data-tone="${tone}">${icon}</div>
-        <div class="min-w-0">
-            <p class="upd-title">${escapeHtml(title)}</p>
-            ${sub ? `<p class="upd-sub">${escapeHtml(sub)}</p>` : ''}
-        </div>
-    </div>`;
-}
-
 /** Version rows: current → latest for each part. */
 function versionRows() {
     const row = (/** @type {string} */ label, /** @type {string} */ cur, /** @type {string|null} */ next) => `
@@ -596,11 +560,11 @@ function availableBody() {
     const partial = state.error
         ? `<p class="upd-error">${escapeHtml(t('updPartialCheck', 'Not every version could be checked:'))} ${escapeHtml(state.error)}</p>`
         : '';
-    const notes = state.clientLatest?.notes ? sanitizeHtml(markdownToHtml(state.clientLatest.notes)) : '';
+    const notes = notesHtml(state.clientLatest?.notes || '');
     return statusHead('accent', ICONS.arrow, t('updAvailable', 'Update available'), sub)
         + versionRows()
         + partial
-        + (notes ? `<div class="upd-notes-label">${escapeHtml(t('updReleaseNotes', 'What’s new'))}</div><div class="upd-notes custom-scrollbar">${notes}</div>` : '');
+        + (notes ? `<div class="upd-notes-label">${escapeHtml(t('updReleaseNotes', 'What’s new'))}</div><div class="upd-notes custom-scrollbar" tabindex="0">${notes}</div>` : '');
 }
 
 function installingBody() {
@@ -763,7 +727,7 @@ function render() {
     const status = dialog.querySelector('#upd-status');
     if (status && phaseChanged) status.textContent = body.querySelector('.upd-title')?.textContent || '';
     // eslint-disable-next-line no-unsanitized/property -- labels escaped via escapeHtml
-    foot.innerHTML = actions().map((a) => `<button type="button" id="${a.id}" class="${a.kind === 'primary' ? 'btn-primary' : 'btn-ghost'}">${escapeHtml(a.label)}</button>`).join(''); // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
+    foot.innerHTML = actionsHtml(actions()); // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
     if (hadFocus) {
         const primary = /** @type {HTMLElement | null} */ (foot.querySelector('.btn-primary') || foot.querySelector('button'));
         primary?.focus();
@@ -774,44 +738,19 @@ function closeDialog() {
     if (!dialog) return;
     trap?.deactivate();
     trap = null;
-    dialog.remove();
+    unmountDialog(dialog);
     dialog = null;
-    document.body.style.overflow = '';
     // Finished states start over next time; running work keeps its state.
     if (!isBusy()) state = freshState();
 }
 
 function buildDialog() {
-    const el = document.createElement('div');
-    el.id = DIALOG_ID;
-    // One step under the shared modal, so a confirmation (a deep link, say)
-    // that opens while this dialog is up shows on top of it.
-    el.style.zIndex = 'calc(var(--z-modal) - 1)';
-    el.className = 'fixed inset-0 flex items-center justify-center bg-[var(--zephyr-bg-overlay)] backdrop-blur-md';
-    // eslint-disable-next-line no-unsanitized/property -- static markup, title escaped
-    el.innerHTML = `
-        <div class="upd-card glass-card dialog-card" role="dialog" aria-modal="true" aria-labelledby="upd-dialog-title">
-            <div class="flex items-center justify-between">
-                <h3 id="upd-dialog-title" class="dialog-title">${escapeHtml(t('checkUpdate', 'Check for Updates'))}</h3>
-                <button type="button" id="upd-x" class="dialog-close" aria-label="${escapeHtml(t('close', 'Close'))}">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
-                </button>
-            </div>
-            <p id="upd-status" class="sr-only" aria-live="polite"></p>
-            <div id="upd-body" class="upd-body custom-scrollbar"></div>
-            <div id="upd-actions" class="upd-actions"></div>
-        </div>`; // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
+    const el = createDialogShell({ id: DIALOG_ID, prefix: 'upd', title: t('checkUpdate', 'Check for Updates'), closeLabel: t('close', 'Close') });
     el.addEventListener('click', (e) => {
         const target = /** @type {HTMLElement} */ (e.target);
         if (target === el) { closeDialog(); return; }
         // Release-note links open in the system browser, never inside the app.
-        const link = target.closest('.upd-notes a');
-        if (link) {
-            e.preventDefault();
-            const href = releaseNoteHref(link.getAttribute('href') || '');
-            if (href) openUrl(href).catch((err) => settingsLogger.warn('Failed to open release-note link', err));
-            return;
-        }
+        if (handleNotesLinkClick(e)) return;
         const id = target.closest('button')?.id;
         if (id === 'upd-x' || id === 'upd-close' || id === 'upd-later') closeDialog();
         else if (id === 'upd-lite') { state.clientVariant = 'lite'; void runInstall(); }
@@ -822,7 +761,6 @@ function buildDialog() {
             closeDialog();
         }
     });
-    el.querySelector('.upd-card')?.addEventListener('wheel', (e) => e.stopPropagation(), { passive: true });
     return el;
 }
 
@@ -837,16 +775,8 @@ export function openUpdateDialog(options = {}) {
     const wasOpen = !!dialog;
     if (!dialog) {
         dialog = buildDialog();
-        document.body.appendChild(dialog);
-        document.body.style.overflow = 'hidden';
-        trap = createFocusTrap(dialog, {
-            onEscape: () => closeDialog(),
-            // Escape belongs to a shared modal open on top.
-            passEscape: () => {
-                const shared = document.getElementById('modal-bg');
-                return !!shared && !shared.classList.contains('hidden');
-            },
-        });
+        // Escape belongs to a shared modal open on top.
+        trap = mountDialog(dialog, () => closeDialog());
         render();
         trap.activate();
     }
