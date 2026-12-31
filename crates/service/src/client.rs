@@ -64,6 +64,7 @@ impl Connection {
             | Response::Confirmed { .. }
             | Response::Started { .. }
             | Response::Stopped { .. }
+            | Response::Guard { .. }
             | Response::Status { .. }) => Err(unexpected(&other)),
         }
     }
@@ -87,6 +88,7 @@ impl Connection {
             | Response::Confirmed { .. }
             | Response::Started { .. }
             | Response::Stopped { .. }
+            | Response::Guard { .. }
             | Response::Status { .. }) => Ok(response),
         }
     }
@@ -139,6 +141,7 @@ const fn step_name(request: &Request) -> &'static str {
         Request::StartCore(_) => "start_core",
         Request::StopCore { .. } => "stop_core",
         Request::Status { .. } => "status",
+        Request::Guard { .. } => "guard",
     }
 }
 

@@ -3468,6 +3468,15 @@ async fn start_core_locked(
         }
         stopped.admit(&app)?;
     }
+    #[cfg(target_os = "linux")]
+    let linux_tun = crate::kernel::guard::opens_device(&config_to_write)?;
+    #[cfg(target_os = "linux")]
+    if linux_tun || crate::kernel::guard::pending() {
+        let host = app.clone();
+        tokio::task::spawn_blocking(move || crate::kernel::guard::ensure(&host, linux_tun))
+            .await
+            .map_err(|_worker| crate::kernel::guard::UNAVAILABLE)??;
+    }
     // In macOS TUN mode, the running mihomo is root-owned and cannot be killed by
     // ordinary child cleanup, and holds the port until restart_core_as_root runs.
     // Skipping unprivileged kill avoids a 7-second dead delay on TUN restart.
@@ -4238,6 +4247,19 @@ async fn start_core_locked(
         return Err(e);
     }
 
+    #[cfg(target_os = "linux")]
+    if linux_tun && crate::kernel::guard::pending() {
+        let owner = child.identity();
+        if !matches!(
+            tokio::task::spawn_blocking(move || crate::kernel::guard::attach(owner)).await,
+            Ok(Ok(()))
+        ) {
+            let _terminated =
+                tokio::task::spawn_blocking(move || terminate_child_process(child)).await;
+            return Err(crate::kernel::guard::UNAVAILABLE.to_owned());
+        }
+    }
+
     // Note: MSL was set to 1000ms in root shell during TUN start if applicable.
     // Non-TUN mode does not need low MSL, and changing it requires root anyway.
 
@@ -4367,7 +4389,10 @@ pub async fn start_core(
         window.label(),
         &window.url().map_err(|_url| "denied")?,
     );
-    let resume = explicit_start == Some(true) && main && !startup::is_ordinary(&app);
+    let resume = explicit_start == Some(true)
+        && main
+        && !startup::retry_protection(&app, stop)
+        && !startup::is_ordinary(&app);
     if resume && startup::retry_host(&window, &app, stop).await? {
         let slot = app.state::<CoreState>();
         let core = slot.0.lock().map_err(|_lock| CORE_START_SUPERSEDED)?;

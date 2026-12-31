@@ -77,6 +77,23 @@ const FIRST: NonZeroU64 = NonZeroU64::MIN;
 const SECOND: NonZeroU64 = NonZeroU64::MAX;
 
 #[test]
+fn guard_requires_a_live_owner_to_attach_and_never_assumes_support() {
+    let account = Arc::default();
+    for (action, code) in [
+        (GuardAction::Attach { index: 42 }, ErrorCode::InvalidRequest),
+        (GuardAction::Arm, ErrorCode::PolicyDenied),
+        (GuardAction::Verify, ErrorCode::PolicyDenied),
+        (GuardAction::Release, ErrorCode::PolicyDenied),
+    ] {
+        let mut client = open(&account);
+        assert_eq!(
+            send(&mut client, Request::Guard { action }, &Arc::default()),
+            Response::Error { code }
+        );
+    }
+}
+
+#[test]
 fn idle_reap_skips_busy_slots_and_releases_only_exited_children() -> Result<(), ErrorCode> {
     let account = Arc::default();
     let mut owner = open(&account);
@@ -101,6 +118,9 @@ fn hello_is_required_exactly_once_and_old_versions_close() {
     let account = Arc::<Account<Arc<Handle>>>::default();
     let handle = Arc::default();
     for request in [
+        Request::Guard {
+            action: GuardAction::Release,
+        },
         Request::PrepareCore(start(FIRST)),
         Request::ConfirmCore {
             start: start(FIRST),
@@ -113,7 +133,9 @@ fn hello_is_required_exactly_once_and_old_versions_close() {
         Request::StartCore(start(FIRST)),
         Request::Status {},
         Request::StopCore { instance: FIRST },
-        Request::Hello { protocol: 1 },
+        Request::Hello {
+            protocol: PROTOCOL_VERSION - 1,
+        },
     ] {
         let mut client = account.connect();
         let reply = send(&mut client, request.clone(), &handle);
@@ -455,6 +477,7 @@ fn confirm(
         | Response::Confirmed { .. }
         | Response::Started { .. }
         | Response::Stopped { .. }
+        | Response::Guard { .. }
         | Response::Status { .. } => Err(ErrorCode::Internal),
     }
 }

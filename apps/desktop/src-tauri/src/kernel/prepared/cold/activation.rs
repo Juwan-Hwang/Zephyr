@@ -249,7 +249,10 @@ mod tests {
             settings.tun_enabled = Some(false);
             assert!(project(&settings, "second.yaml", new, target, old, &edit).is_none());
             committed.protect_during_disconnect = Some(true);
-            assert!(host_revision(&committed, "second.yaml", new, target).is_none());
+            assert_eq!(
+                host_revision(&committed, "second.yaml", new, target),
+                Some(stamp)
+            );
         }
     }
 

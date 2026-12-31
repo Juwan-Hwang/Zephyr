@@ -191,7 +191,8 @@ pub(crate) const SELECTABLE: [KernelKind; 2] = [KernelKind::Mihomo, KernelKind::
 #[serde(rename_all = "snake_case")]
 enum DisconnectProtection {
     Unsupported,
-    AppRequests,
+    System,
+    Automatic,
     Disabled,
     RequiredUnavailable,
 }
@@ -311,16 +312,26 @@ impl KernelInfo {
         active_profile: Option<String>,
         state: &CoreState,
     ) -> Result<(), &'static str> {
+        let verified = if super::guard::armed() {
+            matches!(
+                tokio::task::spawn_blocking(super::guard::verify).await,
+                Ok(Ok(()))
+            )
+        } else {
+            false
+        };
         {
             use tauri::Manager as _;
             let settings = app.state::<crate::SettingsState>();
             let guard = settings.0.try_lock().map_err(|_busy| "busy")?;
-            self.disconnect_protection = Some(if guard.requires_system_guard() {
+            self.disconnect_protection = Some(if verified {
+                DisconnectProtection::System
+            } else if guard.requires_system_guard() || super::guard::pending() {
                 DisconnectProtection::RequiredUnavailable
-            } else if guard.check_tun_outbound() {
-                DisconnectProtection::AppRequests
             } else if guard.protect_during_disconnect == Some(false) {
                 DisconnectProtection::Disabled
+            } else if cfg!(any(windows, target_os = "macos", target_os = "linux")) {
+                DisconnectProtection::Automatic
             } else {
                 DisconnectProtection::Unsupported
             });

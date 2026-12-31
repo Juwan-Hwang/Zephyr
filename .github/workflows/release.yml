@@ -152,6 +152,12 @@ jobs:
           RUST_TARGET: ${{ matrix.target }}
         run: bash scripts/bundle-darwin-host.sh "$RUST_TARGET"
 
+      - name: Build Linux disconnect protection helper for both packages
+        if: startsWith(matrix.platform, 'ubuntu-')
+        run: |
+          cargo build --locked --release -p zephyr-service --bin zephyr-service
+          install -m 0755 target/release/zephyr-service apps/desktop/src-tauri/bundled/zephyr-service.bin
+
       - name: Create artifacts directory
         run: mkdir -p dist-artifacts
         shell: bash

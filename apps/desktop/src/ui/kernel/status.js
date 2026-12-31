@@ -3,6 +3,7 @@ import { t } from '../../i18n.js';
 import { validRun } from '../../kernel-client/session.js';
 import { appStore } from '../state.js';
 import { Bus, Events } from '../events.js';
+import { showNotification } from '../notifications.js';
 
 /** A native process can have no listeners. Never promote an observed process
  * or local handshake to evidence about remote destinations.
@@ -45,9 +46,26 @@ export function initKernelStatus() {
     dispose?.();
     const root = document.getElementById('kernel-status');
     if (!root) return;
+    const release = root.querySelector('#kernel-release-guard');
+    const onRelease = async () => {
+        if (!(release instanceof HTMLButtonElement) || release.disabled) return;
+        release.disabled = true;
+        try {
+            const client = await import('../../kernel-client.js');
+            if (await client.releaseDisconnectRequirement(appStore.get('currentLang'))) await client.refreshKernelSession();
+        } catch {
+            showNotification(t('kernelExtOperationError'), 'error');
+        } finally {
+            release.disabled = false;
+        }
+    };
+    release?.addEventListener('click', onRelease);
     const render = () => {
         const info = appStore.get('kernelInfo');
+        if (release instanceof HTMLButtonElement) release.hidden = !['system', 'required_unavailable'].includes(info?.disconnectProtection);
         const protection = info?.disconnectProtection === 'required_unavailable' ? t('kernelProtectionBlocked')
+            : info?.disconnectProtection === 'system' ? t('stateOn')
+            : info?.disconnectProtection === 'automatic' ? t('kernelProtectionAuto')
             : info?.disconnectProtection === 'app_requests' ? t('kernelProtectionRequests')
             : info?.disconnectProtection === 'disabled' ? t('stateOff')
             : info?.disconnectProtection === 'unsupported' ? t('kernelProtectionUnsupported') : t('kernelUnconfirmed');
@@ -60,5 +78,5 @@ export function initKernelStatus() {
     render();
     const offSession = appStore.watchEach('kernelInfo', render);
     const offLocale = Bus.on(Events.I18N_APPLIED, render);
-    dispose = () => { offSession(); offLocale(); };
+    dispose = () => { offSession(); offLocale(); release?.removeEventListener('click', onRelease); };
 }

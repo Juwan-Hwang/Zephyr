@@ -16,8 +16,32 @@ use std::num::NonZeroU64;
 use zephyr_kernel::KernelKind;
 
 /// Bumped whenever a request or response changes shape or meaning.
-// v10 binds controller-only rollback to both the original and startup bytes.
-pub const PROTOCOL_VERSION: u32 = 10;
+// v11 adds host-owned, connection-independent disconnect protection.
+pub const PROTOCOL_VERSION: u32 = 11;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum GuardAction {
+    Arm,
+    Verify,
+    Release,
+    /// Only a currently hosted process and a newly observed virtual adapter.
+    Attach {
+        index: u32,
+    },
+}
+
+/// Linux uses a private pkexec pipe, not a caller-selected executable or
+/// interface. Only the helper can resolve the process to a TUN descriptor.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LinuxGuard {
+    Arm {},
+    Attach { pid: u32, started_at: u64 },
+    Verify {},
+    Release {},
+}
 
 /// The first revision retires the failed target, the second publishes the
 /// fallback. Use the same reservation even if the target fails before publish.
@@ -47,7 +71,12 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     /// First request on every connection.
-    Hello { protocol: u32 },
+    Hello {
+        protocol: u32,
+    },
+    Guard {
+        action: GuardAction,
+    },
     /// Authorize and stage a snapshot without claiming or stopping a core.
     PrepareCore(StartCore),
     /// Revalidate before retirement. Only this explicitly paired standby
@@ -64,7 +93,9 @@ pub enum Request {
     /// Consume the exact preparation on this pipe, only in an empty slot.
     StartCore(StartCore),
     /// A delayed stop cannot match a replacement on this connection.
-    StopCore { instance: NonZeroU64 },
+    StopCore {
+        instance: NonZeroU64,
+    },
     /// Whether the caller's core runs.
     Status {},
 }
@@ -105,7 +136,14 @@ impl std::fmt::Debug for StartCore {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
     /// The service's protocol and build version.
-    Hello { protocol: u32, version: String },
+    Hello {
+        protocol: u32,
+        version: String,
+    },
+    Guard {
+        action: GuardAction,
+        armed: bool,
+    },
     /// Acknowledges the checked snapshot, not a running process.
     Prepared(StartCore),
     /// A ticket is an account-local correlation ID, never launch authority.
@@ -128,9 +166,13 @@ pub enum Response {
         was_running: bool,
     },
     /// Whether the caller's core runs.
-    Status { running: Option<Running> },
+    Status {
+        running: Option<Running>,
+    },
     /// The request failed.
-    Error { code: ErrorCode },
+    Error {
+        code: ErrorCode,
+    },
 }
 
 /// A status reply identifies one connection-owned launch.
@@ -432,7 +474,18 @@ mod tests {
             protocol: PROTOCOL_VERSION,
         })
         .unwrap_or_default();
-        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":10}\n");
+        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":11}\n");
+        assert_eq!(compatibility(10), Compatibility::NeedsReinstall);
+        assert!(decode_request(br#"{"type":"guard","action":"arm","rules":"pass"}"#).is_err());
+        for action in [
+            super::GuardAction::Arm,
+            super::GuardAction::Verify,
+            super::GuardAction::Release,
+            super::GuardAction::Attach { index: 3 },
+        ] {
+            let request = Request::Guard { action };
+            assert_eq!(round_trip_request(&request), request);
+        }
         let line = encode(&Response::Error {
             code: ErrorCode::ProtocolMismatch,
         })

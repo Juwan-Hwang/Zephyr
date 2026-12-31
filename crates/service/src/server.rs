@@ -6,6 +6,7 @@ mod pipe;
 mod runtime;
 mod snapshot;
 mod token;
+mod wfp;
 
 use std::process::ExitCode;
 

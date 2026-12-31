@@ -244,6 +244,8 @@ pub(crate) async fn apply_runtime_tun(
         require_inline_tun()?;
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         crate::kernel::supervisor::federation::require_standalone(host)?;
+        #[cfg(target_os = "linux")]
+        crate::kernel::guard::ensure(host, enable)?;
         let state = host.state::<super::CoreState>();
         let result = send_tun_patch(&state, writer, enable, || {
             crate::speed_test::speed_test_cancel(None);
@@ -253,11 +255,20 @@ pub(crate) async fn apply_runtime_tun(
         if result.is_ok() || result.as_ref().is_err_and(|error| error == TUN_UNKNOWN) {
             schedule_tun_refresh(host);
         }
+        #[cfg(target_os = "linux")]
+        if result == Ok(Some(true)) {
+            let owner = crate::backend_event::lock_best_effort(&state.0)
+                .process()
+                .and_then(crate::kernel::supervisor::ManagedChild::identity);
+            crate::kernel::guard::attach(owner)?;
+        } else if result == Ok(Some(false)) {
+            crate::kernel::guard::detach()?;
+        }
         result
     })
     .await
     .map_err(|error| match error.as_str() {
-        TUN_UNKNOWN | TUN_REFUSED | TUN_RETIRED => error,
+        TUN_UNKNOWN | TUN_REFUSED | TUN_RETIRED | crate::kernel::guard::UNAVAILABLE => error,
         commands::STALE_WRITE => TUN_RETIRED.to_owned(),
         _ => tun_config_lock_error(&error),
     })
@@ -2242,6 +2253,9 @@ pub fn set_tun_enabled_internal(app: &AppHandle, enable: bool) -> Result<(), Str
         std::fs::read_to_string(&config_file).map_err(|e| format!("Failed to read config: {e}"))?;
 
     let updated = update_tun_in_yaml(&content, enable)?;
+
+    #[cfg(target_os = "linux")]
+    crate::kernel::guard::ensure(app, enable)?;
 
     write_tun_config_unless_stopped(&config_file, &updated, stop_epoch)
         .map_err(|e| format!("Failed to write config: {e}"))?;

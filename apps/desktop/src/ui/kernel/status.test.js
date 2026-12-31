@@ -1,8 +1,10 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { setLanguage, translations, currentLang } from '../../i18n.js';
 import { locales } from '../../locale.js';
 import { appStore } from '../state.js';
 import { initKernelStatus, kernelStatus } from './status.js';
+
+vi.mock('../../kernel-client.js', () => ({ releaseDisconnectRequirement: vi.fn(), refreshKernelSession: vi.fn() }));
 
 const live = {
     families: [{ kind: 'mihomo', displayName: 'Mihomo' }, { kind: 'sing-box', displayName: 'sing-box' }],
@@ -55,6 +57,29 @@ it('distinguishes a blocked start from an unsupported feature and never infers s
     expect(document.body.textContent).toBe(translations.zh.kernelProtectionBlocked);
     appStore.set('kernelInfo', { ...live, disconnectProtection: 'protected' });
     expect(document.body.textContent).toBe(translations.zh.kernelUnconfirmed);
+    appStore.set('kernelInfo', { ...live, disconnectProtection: 'automatic' });
+    expect(document.body.textContent).toBe(translations.zh.kernelProtectionAuto);
+    appStore.set('kernelInfo', { ...live, disconnectProtection: 'system' });
+    expect(document.body.textContent).toBe(translations.zh.stateOn);
+});
+
+it('only refreshes protection after a single native confirmation', async () => {
+    const client = await import('../../kernel-client.js');
+    vi.mocked(client.releaseDisconnectRequirement).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    document.body.innerHTML = '<dl id="kernel-status"><dd><button id="kernel-release-guard"></button></dd></dl>';
+    const button = /** @type {HTMLButtonElement} */ (document.getElementById('kernel-release-guard'));
+    initKernelStatus();
+    appStore.set('kernelInfo', { ...live, disconnectProtection: 'automatic' });
+    expect(button.hidden).toBe(true);
+    appStore.set('kernelInfo', { ...live, disconnectProtection: 'system' });
+    expect(button.hidden).toBe(false);
+    button.click();
+    button.click();
+    await vi.waitFor(() => expect(button.disabled).toBe(false));
+    expect(client.releaseDisconnectRequirement).toHaveBeenCalledOnce();
+    expect(client.refreshKernelSession).not.toHaveBeenCalled();
+    button.click();
+    await vi.waitFor(() => expect(client.refreshKernelSession).toHaveBeenCalledOnce());
 });
 
 it('replaces metadata together on session updates and repaints translated labels without IPC', () => {

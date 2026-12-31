@@ -8,6 +8,8 @@ use zephyr_kernel::{
 pub(crate) struct CheckedConfig<'a> {
     source: ReloadSource<'a>,
     rendered: Option<String>,
+    #[cfg(target_os = "linux")]
+    pub(super) opens_device: bool,
 }
 
 impl CheckedConfig<'_> {
@@ -54,7 +56,20 @@ impl Preflight {
         canonical: Canonical<'_>,
     ) -> Result<(CheckedConfig<'a>, RenderReport), String> {
         let (rendered, report) = Self::render(canonical)?;
-        Ok((CheckedConfig { source, rendered }, report))
+        #[cfg(target_os = "linux")]
+        let opens_device = match rendered.as_deref().map_or(canonical, Canonical::Text) {
+            Canonical::Text(text) => super::guard::opens_device(text)?,
+            Canonical::Parsed(yaml) => super::reload::require_closed_device(yaml).is_err(),
+        };
+        Ok((
+            CheckedConfig {
+                source,
+                rendered,
+                #[cfg(target_os = "linux")]
+                opens_device,
+            },
+            report,
+        ))
     }
 
     fn render(canonical: Canonical<'_>) -> Result<(Option<String>, RenderReport), String> {
@@ -89,6 +104,22 @@ impl Preflight {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reload_cannot_bypass_disconnect_policy_with_inherited_or_ambiguous_tun() -> Result<(), String>
+    {
+        for (text, opens) in [
+            ("mode: rule", false),
+            ("tun: {enable: false}", false),
+            ("<<: {tun: {enable: true}}", true),
+            ("tun: {enable: 'true'}", true),
+        ] {
+            let (checked, _) = Preflight::run(ReloadSource::Inline(text), Canonical::Text(text))?;
+            assert_eq!(checked.opens_device, opens);
+        }
+        Ok(())
+    }
 
     #[test]
     fn identity_preserves_borrowed_bytes_and_path() -> Result<(), String> {

@@ -75,6 +75,7 @@ pub fn uninstall() -> Result<(), String> {
     match open_service(SERVICE_ALL_ACCESS) {
         Ok(service) => {
             stop_and_wait(&service)?;
+            super::wfp::release().map_err(zephyr_service::protocol::ErrorCode::as_str)?;
             // SAFETY: `service` was opened with SERVICE_ALL_ACCESS (DELETE).
             if unsafe { DeleteService(service.raw()) } == 0 {
                 return Err(format!("DeleteService failed: {}", last_error()));

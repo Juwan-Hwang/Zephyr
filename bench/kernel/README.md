@@ -163,9 +163,24 @@ python3 -B bench/kernel/baseline.py "$KERNEL_DIR" --rounds 30 > "$LOG_DIR/mihomo
 
 这是 Linux 策略路由和观测器的对照实验，不运行完整桌面或代理内核，不测试宿主解析服务，不证明生产环境具备独立断线保护。缺权限或设备时按未验证处理。
 
+## §16.7 Linux nftables 隔离执行器
+
+`crates/service/src/nft.rs` 中的 `isolated_netns` 会创建规则并移动测试进程。仅在无外网的可丢弃虚拟机内运行。用 `cargo test -p zephyr-service --bin zephyr-service --locked --no-run` 构建，将输出的测试二进制置于虚拟机 `/test`。虚拟机使用最小 init、可写 cgroup v2，测试进程初始位于根组；准备 iproute2、nftables、`dummy` 和 `nft_socket` 模块。以 root 执行：
+
+```sh
+unshare -mn sh -ec '
+  mount -t sysfs sysfs /sys
+  mount -t cgroup2 cgroup2 /sys/fs/cgroup
+  mkdir /sys/fs/cgroup/zephyr_tun
+  /test --ignored isolated_netns --nocapture
+'
+```
+
+要求实际执行一项测试并通过：双栈 UDP 在安装前可发送，默认阻断后明确拒绝，回环仍可收发。只放行指定 dummy 接口索引，同名重建不能继承例外。迁入专用组只放行新套接字，租约消失后重新阻断。重复解除后可恢复发送，其他表和异主同名表保留。夹具不验证 DHCP、ND、真实内核身份或实际代理出口。
+
 ## Windows 与 macOS 原生 TUN 验收
 
-R-254 和 §16.6–16.7 默认启用决定：按用户 2026-12-31 11:10 CST 决定视为通过，11:11 确认开放全部已有路径。本环境未在 Windows 或 macOS 真机实测，用户将自行复核，若真机不过会通知。下列实测和预算仍如实记录，不用决定代替样本。跨进程切换不需要实验开关，提权仍须确认。未设置断线策略时，托管 TUN 默认在 Zephyr 新下载和探测前复核运行代、双栈路由与 DNS；这不是独立防火墙，不能代替显式严格要求。
+R-254 和 §16.6–16.7 默认启用决定：按用户 2026-12-31 11:10 CST 决定视为通过，11:11 确认开放全部已有路径。本环境未在 Windows 或 macOS 真机实测，用户将自行复核，若真机不过会通知。下列实测和预算仍如实记录，不用决定代替样本。跨进程切换不需要实验开关，提权仍须确认。未设置断线策略时，托管 TUN 默认要求 v11 宿主建立并回读 WFP、PF 或 nftables 规则；另测显式 true 和 false。用独立进程观测，不能只看 Zephyr 下载和探测结果。请用本地控制台，确认解除后再卸载。
 
 每个平台用独立可还原的双栈测试机，运行同一提交的完整桌面、配套 Windows 服务或 macOS 宿主和清单固定的两核。不能用交叉编译、Linux 回环或注入的网络事件替代。无权限、缺设备、缺实测记录均记为未验证。以下是采样方法，不是验收结果。
 

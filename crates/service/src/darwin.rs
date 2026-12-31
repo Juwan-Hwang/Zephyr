@@ -22,6 +22,8 @@ mod lease;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub mod peer;
+#[cfg(any(target_os = "macos", test))]
+mod pf;
 mod snapshot;
 #[cfg(target_os = "macos")]
 pub use snapshot::Hosted;
@@ -178,6 +180,7 @@ impl Connection {
             | Response::Started { .. }
             | Response::Stopped { .. }
             | Response::Status { .. }
+            | Response::Guard { .. }
             | Response::Error { .. } => Err(ClientError::UntrustedServer),
         }
     }
@@ -235,6 +238,7 @@ impl Connection {
             | Response::Confirmed { .. }
             | Response::Started { .. }
             | Response::Stopped { .. }
+            | Response::Guard { .. }
             | Response::Status { .. }) => Ok(other),
         }
     }

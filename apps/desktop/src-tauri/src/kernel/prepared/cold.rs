@@ -123,7 +123,6 @@ fn pinned(settings: &Settings, kind: KernelKind) -> bool {
 fn device_policy(settings: &Settings) -> bool {
     cfg!(any(windows, target_os = "macos"))
         && settings.tun_enabled == Some(true)
-        && !settings.requires_system_guard()
         && settings.allow_lan != Some(true)
         && settings.dns_rewrite_enabled != Some(true)
         && settings.custom_args.is_empty()
@@ -941,9 +940,13 @@ mod tests {
                 cfg!(any(windows, target_os = "macos"))
             );
         }
-        let conflicts: [fn(&mut Settings); 6] = [
+        settings.protect_during_disconnect = Some(true);
+        assert_eq!(
+            launch(&settings, NATIVE).is_some(),
+            cfg!(any(windows, target_os = "macos"))
+        );
+        let conflicts: [fn(&mut Settings); 5] = [
             |s| s.allow_lan = Some(true),
-            |s| s.protect_during_disconnect = Some(true),
             |s| s.dns_rewrite_enabled = Some(true),
             |s| s.custom_args.push("--custom".into()),
             |s| {

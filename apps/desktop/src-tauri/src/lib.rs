@@ -542,11 +542,16 @@ fn disconnect_policy<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Optio
 
 impl Settings {
     fn requires_system_guard(&self) -> bool {
-        self.protect_during_disconnect == Some(true)
+        self.protect_during_disconnect.unwrap_or_else(|| {
+            cfg!(any(windows, target_os = "macos", target_os = "linux"))
+                && self.tun_enabled == Some(true)
+        })
     }
 
+    #[cfg(any(windows, target_os = "macos", test))]
     const fn check_tun_outbound(&self) -> bool {
-        cfg!(any(windows, target_os = "macos")) && self.protect_during_disconnect.is_none()
+        cfg!(any(windows, target_os = "macos"))
+            && !matches!(self.protect_during_disconnect, Some(false))
     }
 
     fn federation_enabled(&self) -> bool {
@@ -4072,7 +4077,13 @@ mod tests {
             assert_eq!(policy.requires_system_guard(), stored == Some(true));
             assert_eq!(
                 policy.check_tun_outbound(),
-                stored.is_none() && cfg!(any(windows, target_os = "macos"))
+                stored != Some(false) && cfg!(any(windows, target_os = "macos"))
+            );
+            let mut enabled = policy.clone();
+            enabled.tun_enabled = Some(true);
+            assert_eq!(
+                enabled.requires_system_guard(),
+                stored.unwrap_or(cfg!(any(windows, target_os = "macos", target_os = "linux")))
             );
             assert_eq!(serde_json::to_value(policy).unwrap(), doc);
         }

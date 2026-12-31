@@ -72,7 +72,10 @@ impl Snapshot {
 
     fn start(self, lease: File) -> Result<Hosted, ErrorCode> {
         let home = self.launch.cwd.ok_or(ErrorCode::Internal)?;
-        let child = Command::new(self.launch.program)
+        let mut launch = Command::new(self.launch.program);
+        #[cfg(target_os = "macos")]
+        let guard = super::pf::Launch::prepare(&mut launch)?;
+        let child = launch
             .args(self.launch.args)
             .current_dir(&home)
             .env_clear()
@@ -86,6 +89,8 @@ impl Snapshot {
             .spawn()
             .map_err(|_io| ErrorCode::LaunchFailed)?;
         Ok(Hosted {
+            #[cfg(target_os = "macos")]
+            guard,
             pid: child.id(),
             child: Mutex::new(child),
             _directory: self.directory,
@@ -94,6 +99,8 @@ impl Snapshot {
 }
 
 pub struct Hosted {
+    #[cfg(target_os = "macos")]
+    guard: Option<super::pf::Launch>,
     pid: u32,
     child: Mutex<Child>,
     _directory: TempDir,
@@ -114,6 +121,13 @@ impl super::peer::Desktop {
 }
 
 impl Process for Hosted {
+    #[cfg(target_os = "macos")]
+    fn guard(
+        action: crate::protocol::GuardAction,
+        active: Option<&Self>,
+    ) -> Result<bool, ErrorCode> {
+        super::pf::control(action, active.and_then(|core| core.guard.as_ref()))
+    }
     fn pid(&self) -> u32 {
         self.pid
     }

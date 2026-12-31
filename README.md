@@ -100,7 +100,9 @@ Zephyr 正受到开发者与用户的关注。
 - **原生配置**：“原样运行 sing-box 配置”保留文件原始字节。仅选择可信文件，尤其要检查网络访问和外部日志输出。原生运行不自动设置系统代理，不提供托管 TUN 或提权；部分控制不可用。
 - **按需辅助内核**：Windows、macOS 和 Linux 默认开启，可在内核设置中关闭。Mihomo 使用需要补齐节点的 TCP 配置时须已安装并核验 sing-box。只有选中或命中依赖节点才启动辅助进程，无会话和待处理请求且空闲 60 秒后回收。关闭会断开辅助连接；辅助核故障不回落直连。自动订阅可能追加一次 SFM 请求；只需首答时请选择仅主请求。
 
-系统代理仅影响遵循代理设置的应用。Windows 和 macOS 的托管 TUN 默认在 Zephyr 发起下载和探测前复核设备与路由，不保护其他应用或已发出的请求。没有独立系统防护时，显式要求严格保护会阻止启动和下载。测试范围与中断测量见[本地验证说明](bench/kernel/README.md)。
+系统代理仅影响遵循代理设置的应用。Windows、macOS 和 Linux 的托管 TUN 默认启用全机断线保护。`protect_during_disconnect` 为 `true` 时必须建立系统保护，`false` 则明确关闭。无法核实时拒绝启动和下载。保护会在内核或界面退出后继续阻断直连；请在内核状态中确认解除后再卸载。解除会保存 `false`。
+
+须配套 v11 宿主。Windows 使用 WFP；macOS 要求标准 PF 通配锚且无遗留状态；Linux 需要 nftables、cgroup v2、pkexec 和 root 安装的 `/usr/libexec/zephyr-service`（deb/rpm 随包，AppImage 需另装）。首次启用前请先安装内核并保留本地恢复入口。测试范围与中断测量见[本地验证说明](bench/kernel/README.md)。
 
 ### Prism Engine
 

@@ -910,6 +910,8 @@ impl BundledPlan {
                         return Err(Issue::Stale.into());
                     }
                     drop(current);
+                    crate::kernel::guard::ensure(app, self.activation.elevated)
+                        .map_err(|_guard| Issue::Unconfirmed)?;
                     self.ticket.admit().map_err(Issue::from)?;
                     Ok(reserved
                         .take()

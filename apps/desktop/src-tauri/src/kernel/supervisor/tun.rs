@@ -171,6 +171,7 @@ impl Defaults {
 pub(super) fn observe(plan: &TunPlan) -> Option<Device> {
     use std::net::UdpSocket;
     let device = platform::addresses(plan)?.device()?;
+    crate::kernel::guard::attach(device.index)?;
     let routes = platform::routes(device)?;
     let resolvers = platform::resolvers()?;
     let selected = routes.selected(plan, &resolvers, |target, port| {

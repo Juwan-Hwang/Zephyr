@@ -99,7 +99,9 @@ Open **Settings → Kernels** to compare the running kernel, profile override an
 - **Native profiles**: **Run native sing-box config** preserves the original bytes. Only open trusted files. Check network access and external log destinations. Native sessions do not request elevation, manage TUN or set the system proxy automatically. Some controls are unavailable.
 - **On-demand helper**: Enabled by default on Windows, macOS and Linux. Eligible Mihomo TCP profiles with dependent nodes require a verified sing-box installation. Only a selection or rule match starts the helper. It exits after 60 idle seconds without sessions or pending requests. Turning it off disconnects helper sessions. Failure never redirects them to DIRECT. Automatic subscription downloads can add a second SFM request; choose the primary request only to avoid it.
 
-The system proxy covers only applications that respect it. On Windows and macOS, managed TUN checks the device and routes before new Zephyr downloads and probes by default. This does not protect other applications or requests already in flight. Requiring strict protection without an independent system guard blocks startup and downloads. See the [local verification guide](bench/kernel/README.md) for coverage and handoff measurements.
+The system proxy covers only applications that respect it. Managed TUN enables system-wide disconnect protection by default on Windows, macOS and Linux. `protect_during_disconnect: true` requires protection; `false` opts out. Failed verification blocks startup and downloads. Direct traffic stays blocked after the core or GUI exits. Confirm release in kernel status before uninstalling. This saves `false`.
+
+Use the matching v11 host. Windows uses WFP. macOS requires the standard PF wildcard anchor and no pre-existing states. Linux needs nftables, cgroup v2, pkexec and a root-installed `/usr/libexec/zephyr-service` (included in deb/rpm, separate for AppImage). Install the kernel first and keep local console access. See the [local verification guide](bench/kernel/README.md) for coverage and handoff measurements.
 
 ### Prism Engine
 

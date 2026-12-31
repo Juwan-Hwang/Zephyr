@@ -7,6 +7,13 @@ use std::{
     os::{fd::AsRawFd as _, unix::net::UnixStream},
 };
 
+pub(super) fn device_index(name: &str) -> Option<u32> {
+    let interface = std::ffi::CString::new(name).ok()?;
+    // SAFETY: terminated interface name remains valid during lookup.
+    let index = unsafe { libc::if_nametoindex(interface.as_ptr()) };
+    (index != 0).then_some(index)
+}
+
 /// Kernel process start time in microseconds and effective user ID.
 #[must_use]
 pub fn identity(pid: u32) -> Option<(u64, u32)> {

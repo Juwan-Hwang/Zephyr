@@ -291,6 +291,8 @@ impl ManagedPlan {
                     .process()
                     .and_then(crate::kernel::supervisor::ManagedChild::identity);
                 drop(state);
+                crate::kernel::guard::ensure(app, binding.elevated)
+                    .map_err(|_guard| Issue::Unconfirmed)?;
                 ticket.admit().map_err(Issue::from)?;
                 reserved
                     .take()

@@ -32,9 +32,10 @@ pub const fn request_timeout(request: &Request) -> Duration {
             START_TIMEOUT
         }
         Request::StopCore { .. } => STOP_TIMEOUT,
-        Request::Hello { .. } | Request::ConfirmCore { .. } | Request::Status { .. } => {
-            REQUEST_TIMEOUT
-        }
+        Request::Hello { .. }
+        | Request::Guard { .. }
+        | Request::ConfirmCore { .. }
+        | Request::Status { .. } => REQUEST_TIMEOUT,
     }
 }
 

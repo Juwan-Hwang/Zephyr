@@ -10,6 +10,8 @@
 //! zephyr-service run UID PID START_US   macOS: authorize one desktop lifetime
 //! ```
 
+#[cfg(target_os = "linux")]
+mod nft;
 #[cfg(target_os = "windows")]
 mod server;
 
@@ -27,7 +29,15 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        if nft::serve().is_ok() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         eprintln!("zephyr-service runs on Windows and macOS only");
         std::process::ExitCode::FAILURE

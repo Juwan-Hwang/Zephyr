@@ -727,7 +727,10 @@
                                 </div>
                                 <div class="w-full">
                                     <dt class="text-2xs text-[var(--text-muted)]" data-i18n="kernelProtection">TUN disconnect protection</dt>
-                                    <dd class="text-sm text-[var(--text-primary)]" data-kernel-status="protection"></dd>
+                                    <dd class="flex flex-wrap items-center gap-3 text-sm text-[var(--text-primary)]">
+                                        <span data-kernel-status="protection"></span>
+                                        <button type="button" class="btn btn-secondary" id="kernel-release-guard" data-i18n="kernelProtectionRelease" hidden>Continue without protection</button>
+                                    </dd>
                                 </div>
                             </dl>
                             <div id="kernel-refresh" hidden aria-live="polite">

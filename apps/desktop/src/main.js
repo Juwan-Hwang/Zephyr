@@ -666,9 +666,14 @@ async function initApp() {
   let explicitStart = false;
   while (!(await startCoreAndConfigure(explicitStart))) {
     const request = lastCoreStartError === TUN_CHOICE ? acceptOrdinaryStart : releaseDisconnectRequirement;
-    await showCoreStartError(lastCoreStartError, () => request(appStore.get('currentLang')));
-    // Releasing a protection requirement only resumes reconciliation.
-    explicitStart = lastCoreStartError !== PROTECTION_UNAVAILABLE;
+    let released = false;
+    await showCoreStartError(lastCoreStartError, async () => {
+      const accepted = await request(appStore.get('currentLang'));
+      released = accepted && lastCoreStartError === PROTECTION_UNAVAILABLE;
+      return accepted;
+    });
+    // Retry may request authorization again. Release only resumes reconciliation.
+    explicitStart = !released;
   }
   hideCoreStartError();
 

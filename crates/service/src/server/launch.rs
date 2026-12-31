@@ -54,6 +54,7 @@ pub fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
 }
 
 pub struct Core {
+    guard: super::wfp::Launch,
     process: OwnedHandle,
     pid: u32,
     client: Arc<OwnedHandle>,
@@ -61,6 +62,12 @@ pub struct Core {
 }
 
 impl Process for Core {
+    fn guard(
+        action: zephyr_service::protocol::GuardAction,
+        active: Option<&Self>,
+    ) -> Result<bool, ErrorCode> {
+        super::wfp::control(action, active.map(|core| &core.guard))
+    }
     fn pid(&self) -> u32 {
         self.pid
     }
@@ -118,6 +125,7 @@ pub fn start(
         return Err("stopping".to_owned());
     }
     let spec = snapshot.launch();
+    let guard = super::wfp::Launch::prepare(&spec.program).map_err(ErrorCode::as_str)?;
     let application = wide(&spec.program);
     let mut line = std::ffi::OsString::from("\"");
     line.push(&spec.program);
@@ -216,6 +224,7 @@ pub fn start(
         return Err(format!("ResumeThread failed: {err}"));
     }
     Ok(Core {
+        guard,
         process,
         pid: info.dwProcessId,
         client,

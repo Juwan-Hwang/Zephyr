@@ -1,7 +1,7 @@
 //! One account slot per authorized SID. A connection can only stop the
 //! generation it started. The transport drops the session on EOF or I/O error.
 use crate::protocol::{
-    compatibility, Compatibility, ErrorCode, Request, Response, Running, StartCore,
+    compatibility, Compatibility, ErrorCode, GuardAction, Request, Response, Running, StartCore,
     PROTOCOL_VERSION, ROLLBACK_STEP,
 };
 use std::collections::BTreeMap;
@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 /// Implementations retain the original process handle until exit is confirmed.
 pub trait Process {
+    fn guard(_action: GuardAction, _active: Option<&Self>) -> Result<bool, ErrorCode> {
+        Err(ErrorCode::PolicyDenied)
+    }
     fn pid(&self) -> u32;
     fn running(&self) -> Result<bool, ErrorCode>;
     fn stop_and_wait(&self) -> Result<(), ErrorCode>;
@@ -408,6 +411,17 @@ impl<P: Process> Session<P> {
     {
         match request {
             Request::Hello { .. } => Err(ErrorCode::ProtocolMismatch),
+            Request::Guard { action } => {
+                let mut slot = self.account.lock()?;
+                slot.reap()?;
+                let active = slot.active.as_ref().map(|owned| &owned.process);
+                if matches!(action, GuardAction::Attach { .. }) && active.is_none() {
+                    return Err(ErrorCode::InvalidRequest);
+                }
+                let armed = P::guard(action, active)?;
+                drop(slot);
+                Ok(Response::Guard { action, armed })
+            }
             Request::PrepareCore(start) => self.prepare(start, None, prepare),
             Request::ConfirmCore { start, fallback } => {
                 let ready = self.prepared.as_mut().ok_or(ErrorCode::InvalidRequest)?;

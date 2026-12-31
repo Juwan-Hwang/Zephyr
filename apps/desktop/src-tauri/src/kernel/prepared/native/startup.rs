@@ -3,6 +3,7 @@
 use super::{
     crypto, install, user_stopped_since, AppHandle, Failure, Journal, Lifecycle, Resume, Store,
 };
+use crate::kernel::guard;
 use crate::{
     core_manager::core::core_process::user_stop_count, kernel::supervisor::retry::RetryRequest,
 };
@@ -41,6 +42,16 @@ impl Startup {
         *self.0.borrow() == Status::ProtectionUnavailable
     }
 
+    fn retry_protection(&self) -> bool {
+        self.0.send_if_modified(|status| {
+            if *status != Status::ProtectionUnavailable {
+                return false;
+            }
+            *status = Status::Checking;
+            true
+        })
+    }
+
     // Called under the settings lock, only after a host-owned confirmation.
     // A successful write still needs journal reconciliation, not Ordinary.
     fn release_requirement(
@@ -48,13 +59,16 @@ impl Startup {
         current: &mut crate::Settings,
         persist: impl FnOnce(&crate::Settings) -> Result<(), String>,
     ) -> Result<(), super::Issue> {
-        if !self.protection_blocked() || !current.requires_system_guard() {
+        if *self.0.borrow() == Status::Checking {
             return Err(super::Issue::Stale);
         }
+        let blocked = self.protection_blocked();
         let mut next = current.clone();
         next.protect_during_disconnect = Some(false);
         persist(&next).map_err(|_io| super::Issue::Unavailable)?;
-        self.0.send_replace(Status::Checking);
+        if blocked {
+            self.0.send_replace(Status::Checking);
+        }
         *current = next;
         Ok(())
     }
@@ -86,15 +100,21 @@ impl Default for Startup {
 }
 
 pub(crate) fn begin(app: &AppHandle, settings_authoritative: bool) {
-    // No independent platform guard has yet supplied verifiable evidence.
-    // Decide before journal recovery, which can itself start a process.
-    if require_network(app).is_err() {
-        app.state::<Startup>()
-            .0
-            .send_replace(Status::ProtectionUnavailable);
-        return;
-    }
+    guard::restore_intent(app);
     start_reconciliation(app, settings_authoritative, user_stop_count(), None);
+}
+
+pub(crate) fn retry_protection(app: &AppHandle, stop: u64) -> bool {
+    if user_stopped_since(stop) || !app.state::<Startup>().retry_protection() {
+        return false;
+    }
+    start_reconciliation(
+        app,
+        app.state::<crate::StartupPolicy>().authoritative,
+        stop,
+        None,
+    );
+    true
 }
 
 fn start_reconciliation(
@@ -107,6 +127,9 @@ fn start_reconciliation(
     let worker = app.clone();
     tauri::async_runtime::spawn(async move {
         let task = tokio::task::spawn_blocking(move || {
+            if guard::reconcile(&worker).is_err() {
+                return Ok(Status::ProtectionUnavailable);
+            }
             reconcile(
                 &worker,
                 stop_epoch,
@@ -168,7 +191,7 @@ pub(crate) async fn release_disconnect_requirement(
     let picker = Arc::clone(&app.state::<Previews>().picker)
         .try_lock_owned()
         .map_err(|_busy| Issue::Busy)?;
-    if !app.state::<Startup>().protection_blocked() {
+    if !app.state::<Startup>().protection_blocked() && !guard::pending() {
         return Err(Issue::Stale);
     }
     let stop = user_stop_count();
@@ -188,16 +211,33 @@ pub(crate) async fn release_disconnect_requirement(
     }
     super::super::require_main(&window)?;
     super::super::worker(move || {
-        let settings = app.state::<crate::SettingsState>();
-        let mut current = settings.0.lock().map_err(|_lock| Issue::Unavailable)?;
-        if user_stopped_since(stop) {
+        let _start = crate::core_manager::core::CORE_START_LOCK
+            .try_lock()
+            .map_err(|_busy| Issue::Busy)?;
+        let gate = app.state::<Startup>();
+        let blocked = gate.protection_blocked();
+        if *gate.0.borrow() == Status::Checking
+            || (!blocked && !guard::pending())
+            || user_stopped_since(stop)
+        {
             return Err(Issue::Stale);
         }
-        app.state::<Startup>()
-            .release_requirement(&mut current, |next| crate::persist_settings(&app, next))?;
+        // Commit consent first. A crash before host cleanup leaves the marker
+        // in place so reconciliation can finish the same release.
+        let settings = app.state::<crate::SettingsState>();
+        let mut current = settings.0.lock().map_err(|_lock| Issue::Unavailable)?;
+        gate.release_requirement(&mut current, |next| crate::persist_settings(&app, next))?;
         drop(current);
+        if guard::release(&app).is_err() {
+            if blocked {
+                gate.0.send_replace(Status::ProtectionUnavailable);
+            }
+            return Err(Issue::Unavailable);
+        }
         drop(picker);
-        start_reconciliation(&app, true, stop, None);
+        if blocked {
+            start_reconciliation(&app, true, stop, None);
+        }
         Ok(true)
     })
     .await
@@ -210,17 +250,19 @@ pub(crate) fn require_network(app: &AppHandle) -> Result<(), &'static str> {
         .lock()
         .map_err(|_lock| "KERNEL_SETTINGS_UNAVAILABLE")?
         .requires_system_guard();
-    if strict {
-        return Err(PROTECTION_UNAVAILABLE);
+    if strict || guard::pending() {
+        return guard::verify();
     }
     Ok(())
 }
 
 /// Recheck before initiating desktop traffic, not when admitting the local
-/// recovery work that can restore the tunnel. This is not a system firewall.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(clippy::unused_async))]
+/// recovery work that can restore the tunnel. Route evidence supplements the OS guard.
 pub(crate) async fn require_outbound(app: &AppHandle) -> Result<(), &'static str> {
-    require_network(app)?;
+    let host = app.clone();
+    tokio::task::spawn_blocking(move || require_network(&host))
+        .await
+        .map_err(|_worker| PROTECTION_UNAVAILABLE)??;
     #[cfg(any(windows, target_os = "macos"))]
     {
         use crate::{core_manager::core::tun_manager, kernel::supervisor::network};
@@ -1253,6 +1295,19 @@ mod tests {
         assert!(*gate.0.borrow() == Status::Stopped);
         gate.finish_reconciliation(Status::Repair, || true);
         assert!(!gate.can_enter());
+    }
+
+    #[tokio::test]
+    async fn protection_retry_is_single_flight_and_respects_stop() {
+        let gate = Startup::default();
+        assert!(!gate.retry_protection());
+        gate.0.send_replace(Status::ProtectionUnavailable);
+        assert!(gate.retry_protection());
+        assert!(!gate.can_enter());
+        assert!(!gate.retry_protection());
+        gate.finish_reconciliation(Status::Ordinary, || true);
+        assert!(!settled(gate.0.subscribe(), false).await);
+        assert!(!gate.retry_protection());
     }
 
     #[tokio::test]

@@ -32,7 +32,7 @@ fn ordinary_slot(core: &crate::core_manager::CoreData, endpoint: Option<(u16, &s
 /// Check the parsed candidate, not the preferences that preceded a script.
 /// An ambiguous scalar must not be interpreted as disabled by the host and
 /// then as enabled by the kernel's YAML decoder.
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 pub(crate) fn require_closed_device(yaml: &serde_yaml::Value) -> Result<(), String> {
     use crate::config_manager::merged_entry;
     if let Some(tun) = merged_entry(yaml, "tun", 0) {
@@ -87,6 +87,8 @@ impl<'a> ReloadExecutor<'a> {
         super::supervisor::federation::require_standalone(app)?;
         #[cfg(any(windows, target_os = "macos"))]
         require_ordinary_writer(app, Some((port, secret)))?;
+        #[cfg(target_os = "linux")]
+        super::guard::check_reload(app, config.opens_device)?;
         let mut executor = Self::request(port, secret, cause, config)?;
         executor.pool = PendingPool::prepare(
             app,
