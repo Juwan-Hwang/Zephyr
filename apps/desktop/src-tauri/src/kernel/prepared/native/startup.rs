@@ -216,6 +216,125 @@ pub(crate) fn require_network(app: &AppHandle) -> Result<(), &'static str> {
     Ok(())
 }
 
+const TUN_CHOICE: &str = "KERNEL_TUN_CHOICE_REQUIRED";
+
+// The previous macOS client persisted an affirmative request for a root
+// tunnel. It grants no privileges, but must not silently become TUN off.
+pub(crate) fn require_local_policy(settings: &crate::Settings) -> Result<(), &'static str> {
+    if cfg!(target_os = "macos") && settings.tun_enabled == Some(true) {
+        return Err(TUN_CHOICE);
+    }
+    Ok(())
+}
+
+fn accept_local_policy(
+    settings: &mut crate::Settings,
+    persist: impl FnOnce(&crate::Settings) -> Result<(), String>,
+) -> Result<(), String> {
+    if settings.tun_enabled != Some(true) || settings.protect_during_disconnect {
+        return Err(TUN_CHOICE.to_owned());
+    }
+    let mut next = settings.clone();
+    next.tun_enabled = Some(false);
+    persist(&next)?;
+    *settings = next;
+    Ok(())
+}
+
+fn local_warning(language: &str) -> &'static str {
+    match language {
+        "zh" => "关闭已保存的 TUN 设置并以普通模式启动吗？未使用代理的流量可能直连。取消将保留原设置并保持停机。",
+        "ja" => "保存した TUN 設定をオフにして通常起動しますか？プロキシを使わない通信は直接接続される場合があります。",
+        "ko" => "저장된 TUN 설정을 끄고 일반 모드로 시작할까요? 프록시를 사용하지 않는 트래픽은 직접 연결될 수 있습니다.",
+        "ru" => "Отключить сохранённую настройку TUN и запустить обычный режим? Трафик вне прокси может идти напрямую.",
+        "es" => "¿Desactivar la opción TUN guardada e iniciar en modo normal? El tráfico sin proxy podría salir directamente.",
+        "fa" => "تنظیم ذخیره‌شدهٔ TUN غیرفعال و برنامه در حالت عادی اجرا شود؟ ترافیک بدون پراکسی ممکن است مستقیم ارسال شود.",
+        "tk" => "Saklanan TUN sazlamasyny öçürip, adaty tertipde başlatmalymy? Proksisiz trafik göni gidip biler.",
+        "my" => "သိမ်းထားသော TUN ကို ပိတ်ပြီး ပုံမှန်အတိုင်း စတင်မလား။ ပရောက်စီမသုံးသည့် ဒေတာသည် တိုက်ရိုက်သွားနိုင်သည်။",
+        "ar" => "هل تريد تعطيل إعداد TUN المحفوظ والبدء بالوضع العادي؟ قد تمر حركة البيانات التي لا تستخدم الوكيل مباشرةً.",
+        "ur" => "محفوظ کردہ TUN بند کر کے عام موڈ میں شروع کریں؟ پراکسی کے بغیر ٹریفک براہ راست جا سکتی ہے۔",
+        "sw" => "Uzime mpangilio wa TUN uliohifadhiwa na kuanza kwa hali ya kawaida? Trafiki isiyotumia proksi inaweza kwenda moja kwa moja.",
+        "tr" => "Kayıtlı TUN ayarı kapatılıp normal modda başlatılsın mı? Vekil sunucu kullanmayan trafik doğrudan gidebilir.",
+        "vi" => "Tắt cài đặt TUN đã lưu và khởi động ở chế độ thường? Lưu lượng không dùng proxy có thể đi trực tiếp.",
+        _ => "Turn off the saved TUN setting and start in ordinary mode? Traffic outside the proxy may connect directly. Cancel to stay stopped and keep the setting.",
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn accept_ordinary_start(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    language: String,
+) -> Result<bool, String> {
+    use crate::core_manager::core::{subscription, CORE_START_LOCK};
+    use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
+    super::super::require_main(&window).map_err(|_window| TUN_CHOICE)?;
+    let _picker = std::sync::Arc::clone(&app.state::<super::Previews>().picker)
+        .try_lock_owned()
+        .map_err(|_busy| TUN_CHOICE)?;
+    let stop = user_stop_count();
+    let status = *app.state::<Startup>().0.borrow();
+    if !cfg!(target_os = "macos")
+        || !matches!(
+            status,
+            Status::Ordinary | Status::Stopped | Status::Extension
+        )
+    {
+        return Err(TUN_CHOICE.to_owned());
+    }
+    let slot = app.state::<super::CoreState>();
+    let idle = || {
+        let core = slot.0.lock().map_err(|_lock| TUN_CHOICE)?;
+        if core.process().is_some()
+            || core.started_at().is_some()
+            || core.run_ref().is_some()
+            || core.runtime_reload_unconfirmed()
+            || user_stopped_since(stop)
+        {
+            return Err(TUN_CHOICE);
+        }
+        Ok(core.instance_revision())
+    };
+    let instance = idle()?;
+    let selected = {
+        let state = app.state::<crate::SettingsState>();
+        let current = state.0.lock().map_err(|_lock| TUN_CHOICE)?;
+        if require_local_policy(&current).is_ok() || current.protect_during_disconnect {
+            return Err(TUN_CHOICE.to_owned());
+        }
+        current.last_config.clone()
+    };
+    let host = app.clone();
+    let confirmed = tokio::task::spawn_blocking(move || {
+        host.dialog()
+            .message(local_warning(&language))
+            .title("Zephyr")
+            .buttons(MessageDialogButtons::OkCancel)
+            .blocking_show()
+    })
+    .await
+    .map_err(|_worker| TUN_CHOICE)?;
+    if !confirmed {
+        return Ok(false);
+    }
+    super::super::require_main(&window).map_err(|_window| TUN_CHOICE)?;
+    let _start = CORE_START_LOCK.try_lock().map_err(|_busy| TUN_CHOICE)?;
+    let _mode = subscription::lock_mode_for_user().await?;
+    let _files = crate::prism::pipeline::RUN_CONFIG_LOCK
+        .try_lock()
+        .map_err(|_busy| TUN_CHOICE)?;
+    if idle()? != instance || *app.state::<Startup>().0.borrow() != status {
+        return Err(TUN_CHOICE.to_owned());
+    }
+    let state = app.state::<crate::SettingsState>();
+    let mut current = state.0.lock().map_err(|_lock| TUN_CHOICE)?;
+    if current.last_config != selected || user_stopped_since(stop) {
+        return Err(TUN_CHOICE.to_owned());
+    }
+    accept_local_policy(&mut current, |next| crate::persist_settings(&app, next))?;
+    Ok(true)
+}
+
 /// Only wait outside lifecycle ownership. A failed worker must not authorize
 /// ordinary startup by merely dropping the sender.
 pub(crate) async fn wait_for_scheduler(app: &AppHandle) -> bool {
@@ -982,6 +1101,32 @@ fn recover_preference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_start_requires_a_persisted_choice_and_never_releases_protection() {
+        let mut settings = crate::Settings {
+            tun_enabled: Some(true),
+            ..crate::Settings::default()
+        };
+        assert_eq!(
+            require_local_policy(&settings).is_err(),
+            cfg!(target_os = "macos")
+        );
+        assert!(accept_local_policy(&mut settings, |_| Err("disk".to_owned())).is_err());
+        assert_eq!(settings.tun_enabled, Some(true));
+        settings.protect_during_disconnect = true;
+        assert!(accept_local_policy(&mut settings, |_| panic!()).is_err());
+        assert_eq!(settings.tun_enabled, Some(true));
+        settings.protect_during_disconnect = false;
+        accept_local_policy(&mut settings, |next| {
+            assert_eq!(next.tun_enabled, Some(false));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(settings.tun_enabled, Some(false));
+        assert!(require_local_policy(&settings).is_ok());
+        assert!(accept_local_policy(&mut settings, |_| panic!()).is_err());
+    }
 
     #[test]
     fn disconnect_warning_accepts_only_known_locales() {

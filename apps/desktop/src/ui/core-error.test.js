@@ -36,13 +36,34 @@ describe('core startup banner', () => {
         expect(resumed).toHaveBeenCalledOnce();
     });
 
-    it('offers publication revalidation without changing protection or showing a raw code', async () => {
-        const release = vi.fn();
-        const retry = showCoreStartError('KERNEL_PUBLICATION_BLOCKED', release);
+    it('keeps the saved TUN choice until the host confirms ordinary mode', async () => {
+        const accept = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+        const resumed = vi.fn();
+        const done = showCoreStartError('KERNEL_TUN_CHOICE_REQUIRED', accept).then(resumed);
         const card = document.getElementById('core-error-state');
-        expect(card?.textContent).toContain('kernelPublicationBlocked');
-        expect(card?.textContent).not.toContain('KERNEL_PUBLICATION_BLOCKED');
+        expect(card?.textContent).toContain('kernelTunChoice');
+        const action = /** @type {HTMLButtonElement} */ (card?.querySelector('.is-secondary'));
+        expect(action.textContent).toBe('kernelTunOff');
+        action.click();
+        await vi.waitFor(() => expect(action.disabled).toBe(false));
+        expect(resumed).not.toHaveBeenCalled();
+        action.click();
+        await done;
+        expect(resumed).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+        ['KERNEL_PUBLICATION_BLOCKED', 'kernelPublicationBlocked'],
+        ['KERNEL_TUN_AUTH_REQUIRED', 'kernelTunRecovery'],
+        ['KERNEL_TUN_CHOICE_REQUIRED', 'kernelTunChoice'],
+    ])('retries %s without changing protection or showing a raw code', async (code, text) => {
+        const release = vi.fn();
+        const retry = showCoreStartError(code, release);
+        const card = document.getElementById('core-error-state');
+        expect(card?.textContent).toContain(text);
+        expect(card?.textContent).not.toContain(code);
         const button = /** @type {HTMLButtonElement} */ (card?.querySelector('.btn-accent'));
+        if (code === 'KERNEL_TUN_AUTH_REQUIRED') expect(button.textContent).toContain('kernelAuthorizeTun');
         button.click();
         await retry;
         expect(release).not.toHaveBeenCalled();

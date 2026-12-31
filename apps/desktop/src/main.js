@@ -41,7 +41,7 @@ import {
   attachStartedCore,
   setLatencyTestUrl,
 } from './api.js';
-import { connectTraffic, ownsResume, resumedSession, refreshKernelSession, reconcileKernelSession, releaseDisconnectRequirement } from './kernel-client.js';
+import { connectTraffic, ownsResume, resumedSession, refreshKernelSession, reconcileKernelSession, releaseDisconnectRequirement, acceptOrdinaryStart } from './kernel-client.js';
 import {
   translations,
   applyTranslations,
@@ -93,7 +93,7 @@ import { initProxyToggle, refreshSysProxyStatus } from './ui/sysproxy.js';
 import { initWindowControls } from './ui/window-controls.js';
 import { initDeepLink } from './ui/deep-link.js';
 import { sendOSNotification } from './ui/os-notification.js';
-import { showCoreStartError, hideCoreStartError, PROTECTION_UNAVAILABLE, PUBLICATION_BLOCKED } from './ui/core-error.js';
+import { showCoreStartError, hideCoreStartError, PROTECTION_UNAVAILABLE, TUN_CHOICE, startupDecision } from './ui/core-error.js';
 import { initNoSubscriptionState } from './ui/no-subscription.js';
 import { initGlobalShortcut, registerDefaultShortcuts, initShortcutSettings } from './ui/global-shortcut.js';
 import { bind } from './ui/bind.js';
@@ -410,7 +410,7 @@ async function startCoreAndConfigure(explicitStart = false) {
     try {
       coreResult = await invoke(COMMANDS.START_CORE, startArgs);
     } catch (startErr) {
-      if (startErr === PROTECTION_UNAVAILABLE || startErr === PUBLICATION_BLOCKED) throw startErr;
+      if (startupDecision(startErr)) throw startErr;
       // The ordinary scheduler declines to start over a recovered extension.
       // Only attach to the published run. Never apply the bundled overlays.
       const live = await refreshKernelSession();
@@ -458,7 +458,7 @@ async function startCoreAndConfigure(explicitStart = false) {
   } catch (err) {
     const message = err?.toString?.() || 'Core start failed';
     apiLogger.error('Failed to start core', err);
-    if (message === PROTECTION_UNAVAILABLE || message === PUBLICATION_BLOCKED) {
+    if (startupDecision(message)) {
       await invoke(COMMANDS.SHOW_MAIN_WINDOW).catch(() => {});
     } else {
       sendOSNotification('Zephyr', message).catch(() => {});
@@ -665,7 +665,8 @@ async function initApp() {
   // startup continues from here once a retry succeeds.
   let explicitStart = false;
   while (!(await startCoreAndConfigure(explicitStart))) {
-    await showCoreStartError(lastCoreStartError, () => releaseDisconnectRequirement(appStore.get('currentLang')));
+    const request = lastCoreStartError === TUN_CHOICE ? acceptOrdinaryStart : releaseDisconnectRequirement;
+    await showCoreStartError(lastCoreStartError, () => request(appStore.get('currentLang')));
     // Releasing a protection requirement only resumes reconciliation.
     explicitStart = lastCoreStartError !== PROTECTION_UNAVAILABLE;
   }

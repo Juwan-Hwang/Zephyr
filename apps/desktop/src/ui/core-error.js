@@ -21,6 +21,14 @@ const LOG_TAIL_BYTES = 16 * 1024;
 const CARD_ID = 'core-error-state';
 export const PROTECTION_UNAVAILABLE = 'KERNEL_PROTECTION_UNAVAILABLE';
 export const PUBLICATION_BLOCKED = 'KERNEL_PUBLICATION_BLOCKED';
+export const TUN_CHOICE = 'KERNEL_TUN_CHOICE_REQUIRED';
+const HOST_REQUIRED = 'KERNEL_TUN_AUTH_REQUIRED';
+
+/** @param {unknown} message */
+export function startupDecision(message) {
+    return message === PROTECTION_UNAVAILABLE || message === PUBLICATION_BLOCKED
+        || message === HOST_REQUIRED || message === TUN_CHOICE;
+}
 const DOWN_CLASS = 'core-down';
 
 /** The dimmed sections behind the card (matches the `.core-down` rules in styles.css). */
@@ -131,7 +139,11 @@ export function relocateCoreStartError() {
 export function showCoreStartError(message, requestRelease) {
     hideCoreStartError();
     const blocked = message === PROTECTION_UNAVAILABLE;
-    const publication = message === PUBLICATION_BLOCKED;
+    const choice = message === TUN_CHOICE;
+    const description = blocked ? 'kernelProtectionBlocked'
+        : choice ? 'kernelTunChoice'
+        : message === HOST_REQUIRED ? 'kernelTunRecovery'
+        : message === PUBLICATION_BLOCKED ? 'kernelPublicationBlocked' : 'coreStartFailedSub';
     // The banner opens the home page that is showing (minimal or console);
     // on any other page it floats so its Retry is still reachable.
     const card = document.createElement('div');
@@ -149,7 +161,7 @@ export function showCoreStartError(message, requestRelease) {
 
     const sub = document.createElement('p');
     sub.className = 'core-error-sub';
-    sub.textContent = t(blocked ? 'kernelProtectionBlocked' : publication ? 'kernelPublicationBlocked' : 'coreStartFailedSub');
+    sub.textContent = t(description);
 
     const detail = document.createElement('code');
     detail.className = 'core-error-detail';
@@ -159,7 +171,8 @@ export function showCoreStartError(message, requestRelease) {
     const retry = document.createElement('button');
     retry.type = 'button';
     retry.className = 'btn-accent core-error-retry';
-    retry.textContent = t('retry');
+    const action = t(message === HOST_REQUIRED ? 'kernelAuthorizeTun' : 'retry');
+    retry.textContent = action;
 
     const logsBtn = document.createElement('button');
     logsBtn.type = 'button';
@@ -171,10 +184,10 @@ export function showCoreStartError(message, requestRelease) {
     actions.className = 'core-error-actions';
     actions.append(retry);
     const release = document.createElement('button');
-    if (blocked && requestRelease) {
+    if ((blocked || choice) && requestRelease) {
         release.type = 'button';
         release.className = 'btn-ghost core-error-retry is-secondary';
-        release.textContent = t('kernelProtectionRelease');
+        release.textContent = t(choice ? 'kernelTunOff' : 'kernelProtectionRelease');
         actions.append(release);
     } else if (!blocked) {
         actions.append(logsBtn);
@@ -206,11 +219,11 @@ export function showCoreStartError(message, requestRelease) {
     const text = document.createElement('div');
     text.className = 'core-error-text';
     text.append(title, sub);
-    if (!blocked && !publication) text.append(detail);
+    if (!startupDecision(message)) text.append(detail);
     card.append(icon, text, actions, log);
     placeCard(card);
     // Retry → Loading… at one width from the start, not from the first press.
-    reserveLabelWidth(retry, [t('retry'), t('loading')]);
+    reserveLabelWidth(retry, [action, t('loading')]);
     const mainEl = document.getElementById('app-main-container');
     mainEl?.classList.add(DOWN_CLASS);
     // The dimming blocks the mouse only; inert keeps keyboard users out as well.
@@ -246,7 +259,7 @@ export function showCoreStartError(message, requestRelease) {
             release.disabled = true;
             retry.disabled = true;
             retry.setAttribute('aria-busy', 'true');
-            setReservedLabel(retry, t('loading'), [t('retry')]);
+            setReservedLabel(retry, t('loading'), [action]);
             resolve();
         };
         retry.addEventListener('click', resume, { once: true });
@@ -260,7 +273,7 @@ export function showCoreStartError(message, requestRelease) {
                     return;
                 }
             } catch {
-                sub.textContent = `${t('kernelProtectionBlocked')} ${t('kernelExtOperationError')}`;
+                sub.textContent = `${t(description)} ${t('kernelExtOperationError')}`;
             }
             release.removeAttribute('aria-busy');
             retry.disabled = release.disabled = false;

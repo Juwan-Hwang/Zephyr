@@ -532,7 +532,7 @@ fn default_copy_env_format() -> String {
 impl Settings {
     /// Extract global preferences for runtime config injection.
     ///
-    /// Windows device access is granted only by a prepared handoff. Neither
+    /// Hosted device access is granted only by a prepared handoff. Neither
     /// a profile nor a saved preference can authorize an ordinary launch.
     pub fn to_global_prefs(&self) -> crate::core_manager::core::core_process::GlobalPreferences {
         #[cfg(any(windows, target_os = "macos"))]
@@ -3593,6 +3593,7 @@ pub fn run() {
             set_ui_scale,
             kernel::commands::get_kernel_info,
             kernel::prepared::native::startup::release_disconnect_requirement,
+            kernel::prepared::native::startup::accept_ordinary_start,
             core_manager::core::kernel_preference::set_kernel_preference,
             kernel::commands::get_kernel_session,
             kernel::commands::balancer::kernel_balancer,

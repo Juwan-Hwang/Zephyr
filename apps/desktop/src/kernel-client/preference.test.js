@@ -58,9 +58,14 @@ it('requests a localized host decision without supplying the warning or consent'
     invoke.mockResolvedValueOnce('true').mockResolvedValueOnce(true);
     expect(await client.releaseDisconnectRequirement('ja')).toBe(false);
     expect(await client.releaseDisconnectRequirement('zh')).toBe(true);
+    invoke.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    expect(await client.acceptOrdinaryStart('ja')).toBe(false);
+    expect(await client.acceptOrdinaryStart('zh')).toBe(true);
     expect(invoke.mock.calls).toEqual([
         ['release_disconnect_requirement', { language: 'ja' }],
         ['release_disconnect_requirement', { language: 'zh' }],
+        ['accept_ordinary_start', { language: 'ja' }],
+        ['accept_ordinary_start', { language: 'zh' }],
     ]);
 });
 

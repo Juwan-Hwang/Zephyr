@@ -100,6 +100,11 @@ export async function releaseDisconnectRequirement(language) {
     return await invoke(COMMANDS.RELEASE_DISCONNECT_REQUIREMENT, { language }) === true;
 }
 
+/** @param {string} language */
+export async function acceptOrdinaryStart(language) {
+    return await invoke(COMMANDS.ACCEPT_ORDINARY_START, { language }) === true;
+}
+
 /** The caller retains the run that supplied its visible group list. Never
  * resubmit an old member index to a replacement process or retry a write
  * after an ambiguous response.

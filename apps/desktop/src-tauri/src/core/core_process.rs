@@ -2664,6 +2664,11 @@ fn replacement_allowed(core: &mut CoreData) -> Result<(), String> {
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn require_local_replacement(app: &AppHandle, state: &CoreState) -> Result<(), String> {
     startup::require_ordinary(app)?;
+    check_local_slot(state)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn check_local_slot(state: &CoreState) -> Result<(), String> {
     zephyr_kernel_install::check_native_privileges().map_err(|_| {
         "Start Zephyr without administrator rights and authorize TUN separately.".to_owned()
     })?;
@@ -3151,7 +3156,7 @@ async fn start_core_locked(
         });
     }
     #[cfg(any(windows, target_os = "macos"))]
-    require_local_replacement(&app, &state)?;
+    check_local_slot(&state)?;
     // The ordinary restart stops its own child below, once the replacement
     // executable and profile have been resolved. A privileged start keeps the
     // previous child running until the user has authorized the replacement.
@@ -3181,6 +3186,7 @@ async fn start_core_locked(
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        startup::require_local_policy(&settings)?;
         settings.to_global_prefs()
     };
 
@@ -3423,7 +3429,10 @@ async fn start_core_locked(
         .state::<crate::SettingsState>()
         .0
         .lock()
-        .is_ok_and(|settings| settings.to_global_prefs() == global_prefs);
+        .is_ok_and(|settings| {
+            startup::require_local_policy(&settings).is_ok()
+                && settings.to_global_prefs() == global_prefs
+        });
     installed
         .confirm(&paths.core_dir, &exe_path)
         .map_err(|_io| "Kernel changed during preflight. Retry the start.")?;

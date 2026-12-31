@@ -33,6 +33,10 @@ export function isRTL(lang) {
 
 export const translations = {
     en: {
+        kernelTunRecovery: "Restoring system traffic routing through TUN requires macOS authorization.",
+        kernelAuthorizeTun: "Authorize TUN",
+        kernelTunChoice: "TUN was enabled. Starting without it may let traffic bypass the proxy.",
+        kernelTunOff: "Start without TUN",
         // ── Unlock check ──
         unlockTitle: "Unlock Check",
         unlockSubtitle: "Which AI and streaming services this node can reach, in each service's own words",
@@ -1505,6 +1509,10 @@ export const translations = {
     },
 
     zh: {
+        kernelTunRecovery: "恢复通过 TUN 路由系统流量需要 macOS 授权。",
+        kernelAuthorizeTun: "授权恢复 TUN",
+        kernelTunChoice: "此前已开启 TUN。关闭后启动可能使流量绕过代理。",
+        kernelTunOff: "关闭 TUN 并启动",
         // ── Unlock check ──
         unlockTitle: "解锁检测",
         unlockSubtitle: "这个节点能用哪些 AI 与流媒体服务，以各服务自己的回应为准",
@@ -2977,6 +2985,10 @@ export const translations = {
     },
 
     ja: {
+        kernelTunRecovery: "システム通信を再び TUN 経由にするには macOS の承認が必要です。",
+        kernelAuthorizeTun: "TUN を承認",
+        kernelTunChoice: "TUN は有効でした。無効にして起動すると通信がプロキシを経由しない場合があります。",
+        kernelTunOff: "TUN なしで起動",
         unlockTitle: "ロック解除チェック",
         unlockSubtitle: "このノードで使える AI・ストリーミングサービスを、各サービス自身の応答で確認します",
         unlockBack: "戻る",
@@ -4403,6 +4415,10 @@ export const translations = {
     },
 
     ko: {
+        kernelTunRecovery: "시스템 트래픽을 다시 TUN으로 보내려면 macOS 승인이 필요합니다.",
+        kernelAuthorizeTun: "TUN 승인",
+        kernelTunChoice: "TUN이 켜져 있었습니다. 끄고 시작하면 트래픽이 프록시를 우회할 수 있습니다.",
+        kernelTunOff: "TUN 없이 시작",
         unlockTitle: "잠금 해제 검사",
         unlockSubtitle: "이 노드에서 어떤 AI·스트리밍 서비스를 쓸 수 있는지, 각 서비스의 응답 그대로 확인합니다",
         unlockBack: "뒤로",
@@ -5828,6 +5844,10 @@ export const translations = {
         dnsServersApplyFailed: "DNS 서버는 저장했지만 코어에 적용하지 못했습니다. DNS 누출 방지를 껐다가 다시 켜서 다시 시도하세요.",
     },
     ru: {
+        kernelTunRecovery: "Для перенаправления системного трафика через TUN нужно разрешение macOS.",
+        kernelAuthorizeTun: "Разрешить TUN",
+        kernelTunChoice: "TUN был включён. При запуске без него трафик может идти в обход прокси.",
+        kernelTunOff: "Запустить без TUN",
         unlockTitle: "Проверка доступа",
         unlockSubtitle: "Какие сервисы ИИ и стриминга доступны через этот узел — по ответу самих сервисов",
         unlockBack: "Назад",
@@ -7249,6 +7269,10 @@ export const translations = {
         dnsServersApplyFailed: "DNS-серверы сохранены, но ядро не переключилось на них. Выключите и снова включите защиту от утечки DNS.",
     },
     es: {
+        kernelTunRecovery: "Para volver a dirigir el tráfico del sistema por TUN se requiere autorización de macOS.",
+        kernelAuthorizeTun: "Autorizar TUN",
+        kernelTunChoice: "TUN estaba activado. Si inicias sin él, el tráfico podría omitir el proxy.",
+        kernelTunOff: "Iniciar sin TUN",
         unlockTitle: "Comprobación de desbloqueo",
         unlockSubtitle: "Qué servicios de IA y streaming funcionan con este nodo, según la respuesta de cada servicio",
         unlockBack: "Volver",
@@ -8670,6 +8694,10 @@ export const translations = {
         dnsServersApplyFailed: "Los servidores DNS se guardaron, pero el núcleo no pudo usarlos. Desactiva y vuelve a activar la protección contra fugas de DNS.",
     },
     fa: {
+        kernelTunRecovery: "برای هدایت دوبارهٔ ترافیک سیستم از TUN مجوز macOS لازم است.",
+        kernelAuthorizeTun: "اجازه به TUN",
+        kernelTunChoice: "TUN فعال بود. با شروع بدون آن ممکن است ترافیک پراکسی را دور بزند.",
+        kernelTunOff: "شروع بدون TUN",
         unlockTitle: "بررسی دسترسی",
         unlockSubtitle: "این نود به کدام سرویس‌های هوش مصنوعی و پخش آنلاین دسترسی دارد، بر پایهٔ پاسخ خود هر سرویس",
         unlockBack: "بازگشت",
@@ -10091,6 +10119,10 @@ export const translations = {
         dnsServersApplyFailed: "سرورهای DNS ذخیره شدند، اما هسته نتوانست به آن‌ها تغییر کند. محافظت از نشت DNS را خاموش و دوباره روشن کنید.",
     },
     tk: {
+        kernelTunRecovery: "Ulgam trafigini ýene TUN arkaly geçirmek üçin macOS rugsady gerek.",
+        kernelAuthorizeTun: "TUN-a rugsat ber",
+        kernelTunChoice: "TUN açykdy. Onsuz başlasaňyz, trafik proksiden geçmän biler.",
+        kernelTunOff: "TUN-syz başlat",
         unlockTitle: "Elýeterlilik barlagy",
         unlockSubtitle: "Bu düwün arkaly haýsy AI we akym hyzmatlaryna girip bolýandygy, her hyzmatyň öz jogabyna görä",
         unlockBack: "Yza",
@@ -11512,6 +11544,10 @@ export const translations = {
         dnsServersApplyFailed: "DNS serwerleri saklandy, emma ýadro olara geçip bilmedi. DNS syzmagyndan goragy öçürip, täzeden ýakyň.",
     },
     my: {
+        kernelTunRecovery: "စနစ်ဒေတာကို TUN မှ ထပ်မံပို့ရန် macOS ခွင့်ပြုချက် လိုသည်။",
+        kernelAuthorizeTun: "TUN ကို ခွင့်ပြုရန်",
+        kernelTunChoice: "TUN ဖွင့်ထားခဲ့သည်။ ပိတ်ပြီး စတင်လျှင် ဒေတာသည် ပရောက်စီကို ကျော်သွားနိုင်သည်။",
+        kernelTunOff: "TUN မပါဘဲ စတင်ရန်",
         unlockTitle: "ဝန်ဆောင်မှု ရရှိနိုင်မှု စစ်ဆေးခြင်း",
         unlockSubtitle: "ဤနုတ်မှတစ်ဆင့် မည်သည့် AI နှင့် စထရီမင်း ဝန်ဆောင်မှုများ သုံးနိုင်သည်ကို ဝန်ဆောင်မှုတစ်ခုချင်း၏ ကိုယ်ပိုင်တုံ့ပြန်ချက်အတိုင်း ပြသည်",
         unlockBack: "နောက်သို့",
@@ -12933,6 +12969,10 @@ export const translations = {
         dnsServersApplyFailed: "DNS ဆာဗာများကို သိမ်းပြီးပါပြီ၊ သို့သော် core က ၎င်းတို့ထံ မပြောင်းနိုင်ပါ။ DNS ယိုစိမ့်မှု ကာကွယ်ရေးကို ပိတ်ပြီး ပြန်ဖွင့်ပါ။",
     },
     ar: {
+        kernelTunRecovery: "تتطلب إعادة توجيه حركة بيانات النظام عبر TUN إذن macOS.",
+        kernelAuthorizeTun: "السماح بـ TUN",
+        kernelTunChoice: "كان TUN مفعّلًا. قد يتجاوز الاتصال الوكيل عند البدء بدونه.",
+        kernelTunOff: "البدء بدون TUN",
         unlockTitle: "فحص إتاحة الخدمات",
         unlockSubtitle: "ما خدمات الذكاء الاصطناعي والبث التي يمكن الوصول إليها عبر هذه العقدة، بحسب ردّ كل خدمة نفسها",
         unlockBack: "رجوع",
@@ -14354,6 +14394,10 @@ export const translations = {
         dnsServersApplyFailed: "حُفظت خوادم DNS، لكن تعذّر على النواة التبديل إليها. أوقف حماية تسرّب DNS ثم شغّلها مجددًا.",
     },
     ur: {
+        kernelTunRecovery: "سسٹم کی ٹریفک دوبارہ TUN سے گزارنے کے لیے macOS کی اجازت ضروری ہے۔",
+        kernelAuthorizeTun: "TUN کی اجازت دیں",
+        kernelTunChoice: "TUN فعال تھا۔ اس کے بغیر شروع کرنے پر ٹریفک پراکسی کو نظر انداز کر سکتی ہے۔",
+        kernelTunOff: "TUN کے بغیر شروع کریں",
         unlockTitle: "رسائی کی جانچ",
         unlockSubtitle: "اس نوڈ سے کون سی AI اور اسٹریمنگ سروسز قابلِ رسائی ہیں، ہر سروس کے اپنے جواب کی بنیاد پر",
         unlockBack: "واپس",
@@ -15776,6 +15820,10 @@ export const translations = {
     },
 
     sw: {
+        kernelTunRecovery: "Kuelekeza tena trafiki ya mfumo kupitia TUN kunahitaji idhini ya macOS.",
+        kernelAuthorizeTun: "Idhinisha TUN",
+        kernelTunChoice: "TUN ilikuwa imewashwa. Ukianza bila TUN, trafiki inaweza kupita nje ya proksi.",
+        kernelTunOff: "Anza bila TUN",
         unlockTitle: "Ukaguzi wa Upatikanaji",
         unlockSubtitle: "Huduma zipi za AI na utiririshaji zinapatikana kupitia nodi hii, kwa jibu la kila huduma yenyewe",
         unlockBack: "Rudi",
@@ -17247,6 +17295,10 @@ export const translations = {
     },
 
     tr: {
+        kernelTunRecovery: "Sistem trafiğini tekrar TUN üzerinden yönlendirmek için macOS izni gerekir.",
+        kernelAuthorizeTun: "TUN'a izin ver",
+        kernelTunChoice: "TUN açıktı. TUN olmadan başlatırsanız trafik vekil sunucuyu atlayabilir.",
+        kernelTunOff: "TUN olmadan başlat",
         unlockTitle: "Erişim Denetimi",
         unlockSubtitle: "Bu düğümün hangi yapay zekâ ve yayın hizmetlerine erişebildiği, her hizmetin kendi yanıtına göre",
         unlockBack: "Geri",
@@ -18718,6 +18770,10 @@ export const translations = {
     },
 
     vi: {
+        kernelTunRecovery: "Để định tuyến lại lưu lượng hệ thống qua TUN, cần có quyền của macOS.",
+        kernelAuthorizeTun: "Cho phép TUN",
+        kernelTunChoice: "TUN đã bật. Nếu khởi động không có TUN, lưu lượng có thể bỏ qua proxy.",
+        kernelTunOff: "Khởi động không có TUN",
         unlockTitle: "Kiểm tra mở khóa",
         unlockSubtitle: "Nút này dùng được những dịch vụ AI và phát trực tuyến nào, theo chính phản hồi của từng dịch vụ",
         unlockBack: "Quay lại",
