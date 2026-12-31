@@ -483,7 +483,7 @@ rules: ['NETWORK,UDP,REJECT','DOMAIN,test.invalid,extra','MATCH,team']
     ) -> Result<(), Box<dyn std::error::Error>> {
         use crate::canonical::graft::{Base, Issue};
         let original = "dns: {enable: true, use-hosts: false, use-system-hosts: false, proxy-server-nameserver: [192.0.2.53]}\nproxies: [{name: home, type: http, server: 192.0.2.10, port: 80}]\nproxy-groups: [{name: team, type: select, proxies: [home]}]\nrules: ['NETWORK,UDP,REJECT', 'MATCH,team']\n";
-        let second = r#"{"outbounds":[{"type":"naive","tag":"home","server":"192.0.2.20","server_port":443,"username":"demo","password":"private","tls":{"enabled":true,"server_name":"edge.invalid"}}]}"#;
+        let second = crate::test_fixtures::NAIVE_SUBSCRIPTION;
         let merge = |base: &str, extra: &str| {
             Base::parse(base.to_owned())?
                 .with_federation(Some(Mihomo::default()))

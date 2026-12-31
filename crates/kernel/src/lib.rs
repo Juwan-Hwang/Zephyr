@@ -40,6 +40,8 @@ pub mod selection;
 pub mod singbox;
 #[cfg(feature = "singbox")]
 pub mod subscription;
+#[cfg(test)]
+mod test_fixtures;
 pub mod version;
 pub mod xray;
 

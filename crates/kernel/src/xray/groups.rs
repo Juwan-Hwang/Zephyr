@@ -191,17 +191,7 @@ impl Projection {
         for (name, item) in nodes.chain(groups) {
             if name.trim().is_empty()
                 || name.chars().any(char::is_control)
-                || matches!(
-                    name.to_ascii_uppercase().as_str(),
-                    "DIRECT"
-                        | "REJECT"
-                        | "REJECT-DROP"
-                        | "REJECT-NO-DROP"
-                        | "REJECT-TINYGIF"
-                        | "PASS"
-                        | "COMPATIBLE"
-                        | "GLOBAL"
-                )
+                || submorph::input::BUILTIN_POLICIES.contains(&name.to_ascii_uppercase().as_str())
                 || names.insert(name, item).is_some()
             {
                 return Err(Issue::Name);

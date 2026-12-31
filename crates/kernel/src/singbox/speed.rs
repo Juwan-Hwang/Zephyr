@@ -146,7 +146,7 @@ mod tests {
     const PROOF: SpeedTest<'static> = SpeedTest {
         owner: "owned",
         username: "user",
-        password: "private",
+        password: crate::test_fixtures::SPEED_TEST_PASSWORD,
         port: 12345,
     };
     fn managed(source: &str) -> Result<Managed, HostIssue> {

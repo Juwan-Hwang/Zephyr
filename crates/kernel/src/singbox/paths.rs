@@ -1742,7 +1742,7 @@ mod tests {
         let proof = SpeedTest {
             owner: "host",
             username: "user",
-            password: "private",
+            password: crate::test_fixtures::SPEED_TEST_PASSWORD,
             port: 12345,
         };
         let sample = BUNDLED_SAMPLE.replace(r#""GLOBAL":{"#,

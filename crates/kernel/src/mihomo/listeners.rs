@@ -382,7 +382,7 @@ mod tests {
         let proof = crate::mihomo::SpeedTest {
             owner: "injected",
             username: "host",
-            password: "private",
+            password: crate::test_fixtures::SPEED_TEST_PASSWORD,
             port: 11081,
         };
         let source = format!("{BASE}proxy-groups: [{{name: ZEPHYR-SPEED-TEST, type: select, include-all: true, exclude-type: 'Direct|Compatible|Pass', proxies: [REJECT], hidden: true, x-zephyr-owner: injected}}]\nlisteners: [{{name: zephyr-speed-test, type: mixed, listen: 127.0.0.1, port: 11081, proxy: ZEPHYR-SPEED-TEST, udp: false, users: [{{username: host, password: private}}]}}]\n");

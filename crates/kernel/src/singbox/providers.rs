@@ -276,12 +276,7 @@ fn expand_group(
     if let Some(items) = fields.get("proxies") {
         for item in items.as_sequence().ok_or(INVALID)? {
             let tag = item.as_str().ok_or(INVALID)?;
-            if !declared.contains(tag)
-                && !matches!(
-                    tag,
-                    "DIRECT" | "GLOBAL" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
-                )
-            {
+            if !declared.contains(tag) && !submorph::input::BUILTIN_POLICIES.contains(&tag) {
                 return Err(INVALID);
             }
         }

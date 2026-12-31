@@ -34,8 +34,11 @@ class ManifestTests(unittest.TestCase):
         tag = entry['version']
         release = release_for(entry, tag)
         digests = {a["sha256"]: next(iter(a["files"].values())) for a in entry["assets"].values()}
-        with patch.object(pins, "binary_digest", side_effect=lambda a, _: digests[a["digest"][7:]]):
+        with patch.object(pins, "binary_digest", side_effect=lambda url, a, member: digests[a["digest"][7:]]):
             self.assertEqual(pins.updated_manifest(tag, release), content)
+        with patch.dict(release['assets'][0], browser_download_url='https://example.invalid/other'):
+            with self.assertRaisesRegex(ValueError, 'invalid release metadata'):
+                pins.updated_manifest(tag, release)
         release['assets'][0]['digest'] = None
         with self.assertRaises(ValueError):
             pins.updated_manifest(tag, release)
@@ -43,13 +46,12 @@ class ManifestTests(unittest.TestCase):
     def test_executable_pin_requires_verified_archive(self):
         payload = b"executable"
         data = gzip.compress(payload)
-        asset = dict(name="program.gz", size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest(),
-                     browser_download_url="unused")
+        asset = dict(size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
         with patch.object(pins, "download", side_effect=lambda _, dest: dest.write_bytes(data)):
-            self.assertEqual(pins.binary_digest(asset, None), hashlib.sha256(payload).hexdigest())
+            self.assertEqual(pins.binary_digest("unused", asset, None), hashlib.sha256(payload).hexdigest())
             asset["digest"] = "sha256:" + "0" * 64
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
-                pins.binary_digest(asset, None)
+                pins.binary_digest("unused", asset, None)
 
     @patch.object(pins, "binary_digest", return_value="1" * 64)
     def test_mihomo_refresh_preserves_extension_pins(self, _digest):

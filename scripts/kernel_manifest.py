@@ -23,12 +23,12 @@ MIHOMO_START = "# BEGIN GENERATED MIHOMO PINS\n"
 MIHOMO_END = "# END GENERATED MIHOMO PINS\n"
 
 
-def binary_digest(asset, member):
+def binary_digest(url, asset, member):
     # Compute the offline execution pin only after checking the entire archive.
     with tempfile.TemporaryDirectory() as folder:
-        archive = Path(folder) / asset["name"]
+        archive = Path(folder) / ("archive.zip" if member else "archive.gz")
         output = Path(folder) / "program"
-        download(asset["browser_download_url"], archive)
+        download(url, archive)
         unpack(archive, dict(sha256=asset["digest"][7:], size=asset["size"], member=member), output)
         with output.open("rb") as binary:
             return hashlib.file_digest(binary, "sha256").hexdigest()
@@ -47,16 +47,17 @@ def updated_manifest(tag, release):
             ext = "zip" if system == "windows" else "gz"
             template = f"{stem}-{{ver}}.{ext}"
             name = template.format(ver=tag)
+            url = release_url(REPO, tag, name)
             asset, = [a for a in release["assets"] if a["name"] == name]
             size = asset["size"]
             digest = asset.get("digest") or ""
             if (type(size) is not int or size <= 0 or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
-                    or asset["browser_download_url"] != release_url(REPO, tag, name)):
+                    or asset["browser_download_url"] != url):
                 raise ValueError(f"invalid release metadata for {name}")
             filename = f"{stem}.exe" if ext == "zip" else None
             member = f', member = "{filename}"' if filename else ""
             program = "zephyr-mihomo.exe" if filename else "zephyr-mihomo"
-            pin = binary_digest(asset, filename)
+            pin = binary_digest(url, asset, filename)
             lines.append(f'{system}-{arch} = {{ name = "{template}", sha256 = "{digest[7:]}", '
                          f'size = {size}{member}, files = {{ "{program}" = "{pin}" }} }}')
     lines.extend(["", "[mihomo.geodata]", 'source = "MetaCubeX/meta-rules-dat"',
@@ -85,7 +86,7 @@ def release_url(repo, tag, name):
 
 def download(url, path):
     subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
-                    "--retry", "3", "--output", str(path), url], check=True)
+                    "--retry", "3", "--output", str(path), "--", url], check=True)
 
 
 def verify(path, expected, size=None):

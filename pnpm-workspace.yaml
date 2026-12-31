@@ -22,20 +22,30 @@ overrides:
   # (CVE-2026-16728).  Transitive dep of @cyclonedx/cdxgen & cheerio.
   undici: 8.14.1
   # tar: uncontrolled recursion, UnpackSync hang and path-reservation DoS (8.0.2+).
-  tar: 8.1.10
+  tar: 8.2.2
+  # cdxgen -> cheerio and cheerio-select still request unpatched majors.
+  css-what: 8.1.0
+  domutils: 4.1.0
+  parse5: 8.1.1
+  # Patched transitive versions for SBOM generation.
+  body-parser: 2.4.0
+  semver: 7.8.6
   # fast-uri: scheme spoofing, host confusion, path equivalence and scheme
   # injection in URI normalization.  Transitive dep of ajv (via cdxgen).
   fast-uri: 4.2.4
   # minimatch: DoS via globparts amplification; no fix on the 10.x line.
   # Transitive dep of eslint, glob and cdxgen.
-  minimatch: 11.0.18
+  minimatch: 11.0.25
   # glob 13 is built against minimatch 10 and silently matches nothing with
-  # minimatch 11 (style-dictionary then writes empty token files); glob 14
-  # is the line built on minimatch 11.
-  glob@13: 15.0.14
+  # minimatch 11 (style-dictionary then writes empty token files). Pin the
+  # patched 15.x release for both cdxgen and @bundled-es-modules/glob.
+  glob: 15.0.14
   # One copy of each Lezer core package: CodeMirror matches syntax-tree props
   # and highlight tags by identity, so a second copy bundled for
   # lang-yaml/lang-javascript breaks their folding and highlighting.
   '@lezer/common': 1.5.7
   '@lezer/highlight': 1.2.5
   '@lezer/lr': 1.4.14
+
+patchedDependencies:
+  domutils@4.1.0: patches/domutils@4.1.0.patch

@@ -5247,8 +5247,15 @@ mod windows_kill_tests {
         let _ = child.wait();
     }
 
+    // occupied() snapshots every mihomo.exe, including the copies terminated by
+    // the Job tests. A PID disappearing before OpenProcess fails closed.
+    static JOB_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn matching_image_without_an_owned_handle_only_blocks_start() {
+        let _serial = JOB_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = tempfile::tempdir().unwrap();
         let core_dir = tmp.path().join("core");
         let mut owned = spawn_core_copy(&core_dir);
@@ -5270,10 +5277,6 @@ mod windows_kill_tests {
         end(other);
         end(nested);
     }
-
-    /// The tests below share the one Job of the test process, and
-    /// `terminate_all` ends every process in it: they run one at a time.
-    static JOB_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn the_cores_in_the_job_are_ended_and_the_job_takes_later_ones() {

@@ -88,7 +88,9 @@ fn options(build: &BuildFeatures) -> Result<ConvertOptions, TranslationIssue> {
 
 // Do not let submorph repair a name collision into an ambiguous mapping.
 fn check_names(source: &Yaml) -> Result<(), TranslationIssue> {
-    let mut names = BTreeSet::from(["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"]);
+    // GLOBAL may be an explicit selector, never a proxy.
+    let mut names: BTreeSet<_> = submorph::input::BUILTIN_POLICIES.iter().copied().collect();
+    names.remove("GLOBAL");
     for section in ["proxies", "proxy-groups"] {
         if let Some(list) = source.get(section) {
             for node in list.as_sequence().ok_or(TranslationIssue::InvalidSource)? {
@@ -489,6 +491,29 @@ fn diagnostic(item: &submorph::Diagnostic) -> KernelDiagnostic {
             )
         })
         .unwrap_or("config");
+    // submorph reports an unsupported rule target as an error even for this
+    // known, target-specific omission. Never relax the independent delivery
+    // audits for a lost route, selector member or dialer.
+    let pass_rule = match (location, kind, item.field.as_deref()) {
+        ("rule", DiagKind::Unsupported, None) => item
+            .message
+            .starts_with("target PASS-RULE exists only in mihomo "),
+        ("group", DiagKind::FieldDropped, Some("proxies")) => item
+            .message
+            .starts_with("member removed: PASS-RULE exists only in mihomo "),
+        ("proxy", DiagKind::FieldDropped, Some("dialer-proxy")) => item
+            .message
+            .starts_with("removed: PASS-RULE exists only in mihomo "),
+        _ => false,
+    };
+    if pass_rule {
+        return KernelDiagnostic {
+            severity: Severity::Warning,
+            kind: DiagKind::FieldDropped,
+            location: location.to_owned(),
+            message: "translator.PassRuleMihomoOnly".to_owned(),
+        };
+    }
     KernelDiagnostic {
         severity,
         kind,
@@ -723,6 +748,41 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn pass_rule_is_a_target_specific_omission() -> Result<(), TranslationIssue> {
+        let source = "proxies: [{name: A, type: http, server: 192.0.2.1, port: 80, dialer-proxy: PASS-RULE}]\nproxy-groups: [{name: G, type: select, proxies: [A, PASS-RULE]}]\nrules: ['DOMAIN,example.invalid,PASS-RULE','MATCH,G']";
+        let run = |text: &str| {
+            translate(
+                text,
+                &build("1.14.10")?,
+                Providers::default(),
+                NativeTrust::Unconfirmed,
+            )
+        };
+        let result = run(source)?;
+        assert!(!result.output.to_string().contains("PASS-RULE"));
+        assert_eq!(result.output.pointer("/route/final"), Some(&json!("G")));
+        for location in ["group", "proxy", "rule"] {
+            assert!(result
+                .report
+                .diagnostics
+                .iter()
+                .any(|item| item.location == location
+                    && item.severity == Severity::Warning
+                    && item.message == "translator.PassRuleMihomoOnly"));
+        }
+        assert!(!result
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error));
+        assert_eq!(
+            run(&source.replace("PASS-RULE]", "missing]")).err(),
+            Some(TranslationIssue::Provider)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn findings_never_copy_raw_rules_or_arbitrary_field_names() {
         let mut d = submorph::Diagnostics::default();
         d.warn(
@@ -731,9 +791,19 @@ pub(super) mod tests {
             Some("secret"),
             "secret",
         );
+        d.error(
+            submorph::Kind::Unsupported,
+            "rule #4 (secret,PASS-RULE)",
+            None,
+            "target secret does not exist",
+        );
         for item in &d.items {
             let safe = diagnostic(item);
             assert_eq!(safe.location, "rule");
+            if item.kind == submorph::Kind::Unsupported {
+                assert_eq!(safe.severity, Severity::Error);
+                assert_eq!(safe.kind, DiagKind::Unsupported);
+            }
             assert!(!format!("{safe:?}").contains("secret"));
         }
     }
