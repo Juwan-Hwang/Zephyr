@@ -207,6 +207,8 @@ jobs:
       - name: Build Windows app binary (no bundle)
         if: matrix.platform == 'windows-latest'
         env:
+          # Marks the binary as built by this workflow (src-tauri/src/notices.rs); forks build it unmarked.
+          ZEPHYR_OFFICIAL_BUILD: ${{ github.repository == 'Juwan-Hwang/Zephyr' && '1' || '' }}
           BUILD_ARGS: ${{ matrix.args }}
         run: |
           BUILD_ARGS_ARRAY=()
@@ -300,6 +302,8 @@ jobs:
       # build and bundle in one go as before.
       - name: Build Tauri app (Full)
         env:
+          # Marks the binary as built by this workflow (src-tauri/src/notices.rs); forks build it unmarked.
+          ZEPHYR_OFFICIAL_BUILD: ${{ github.repository == 'Juwan-Hwang/Zephyr' && '1' || '' }}
           PLATFORM: ${{ matrix.platform }}
           BUILD_ARGS: ${{ matrix.args }}
         run: |
@@ -392,6 +396,8 @@ jobs:
       # re-bundles the same signed binaries instead of compiling again.
       - name: Build Tauri app (Lite)
         env:
+          # Marks the binary as built by this workflow (src-tauri/src/notices.rs); forks build it unmarked.
+          ZEPHYR_OFFICIAL_BUILD: ${{ github.repository == 'Juwan-Hwang/Zephyr' && '1' || '' }}
           PLATFORM: ${{ matrix.platform }}
           BUILD_ARGS: ${{ matrix.args }}
         run: |

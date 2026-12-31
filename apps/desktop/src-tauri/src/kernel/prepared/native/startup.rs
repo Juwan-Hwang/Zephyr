@@ -403,6 +403,7 @@ pub(crate) async fn restore_disconnect_protection(
             {
                 return Err(Issue::Stale);
             }
+            drop(core);
             Ok(None)
         };
         let published = current()?;

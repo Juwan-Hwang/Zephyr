@@ -65,6 +65,7 @@ import * as prism from './ui/prism.js';
 // --- UI module imports ---
 import { showNotification } from './ui/notifications.js';
 import { initSettings, initUwpExemption } from './ui/settings.js';
+import { startNotices } from './ui/notices.js';
 import { initTunServiceSetting } from './ui/settings/tun-service.js';
 import { autoApplyIfNeeded } from './ui/network-optim.js';
 import { initNavigation, switchPage, navigateTo } from './ui/navigation.js';
@@ -828,6 +829,8 @@ async function initApp() {
 
   // 8b. Auto-check for updates on startup if enabled
   scheduleAutoUpdateCheck();
+  // Official notices run on their own timer (ui/notices.js).
+  registerCleanup(startNotices());
 
   // 9. Traffic WebSocket
   _trafficWsHandle = connectTraffic((/** @type {any} */ data) => {

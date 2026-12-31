@@ -102,12 +102,16 @@ fn identity(dir: &Path, uid: u32, birth: u64) -> io::Result<()> {
         .and_then(|(_, tail)| tail.split_ascii_whitespace().nth(19))
         .and_then(|s| s.parse::<u64>().ok());
     let status = fs::read_to_string(dir.join("status"))?;
-    let owner = status
+    let same_user = status
         .lines()
         .find_map(|s| s.strip_prefix("Uid:"))
-        .and_then(|s| s.split_ascii_whitespace().next()?.parse::<u32>().ok());
+        .is_some_and(|ids| {
+            ids.split_ascii_whitespace()
+                .map(str::parse::<u32>)
+                .eq(std::iter::repeat_n(Ok(uid), 4))
+        });
     if tick != Some(birth)
-        || owner != Some(uid)
+        || !same_user
         || fs::metadata(dir.join("ns/net"))?.ino() != fs::metadata("/proc/self/ns/net")?.ino()
     {
         return Err(denied());
@@ -338,13 +342,13 @@ pub(super) fn serve() -> io::Result<()> {
         if expected.is_none() && matches!(action, LinuxGuard::Arm {} | LinuxGuard::Release {}) {
             lock.try_lock().map_err(io::Error::other)?;
         }
-        expected = match action {
+        expected = match &action {
             LinuxGuard::Inspect {
                 pid,
                 started_at,
-                ref query,
+                query,
             } => {
-                let proof = inspect(uid, desktop, pid, started_at, query)
+                let proof = inspect(uid, desktop, *pid, *started_at, query)
                     .unwrap_or(LinuxProof::Unconfirmed {});
                 io::stdout().write_all(&protocol::encode(&proof)?)?;
                 io::stdout().flush()?;
@@ -356,7 +360,7 @@ pub(super) fn serve() -> io::Result<()> {
             }
             LinuxGuard::Attach { pid, started_at } if expected.is_some() => {
                 lease.attached = true;
-                Some(attach(uid, pid, started_at)?)
+                Some(attach(uid, *pid, *started_at)?)
             }
             LinuxGuard::Verify {} if expected.is_some() && readback()? == expected => expected,
             LinuxGuard::Release {} => {
