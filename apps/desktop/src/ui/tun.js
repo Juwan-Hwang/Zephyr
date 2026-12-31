@@ -4,7 +4,7 @@
  * Extracted from ui.js for modularity.
  */
 
-import { invoke, attachStartedCore, getCurrentWindow, whileCoreReplaced, coreReplacements, coreReplacementInProgress, bundledWriteRun, ownsWriteRun, refreshKernelSession } from '../api.js';
+import { invoke, getCurrentWindow, coreReplacements, coreReplacementInProgress, bundledWriteRun, ownsWriteRun, refreshKernelSession } from '../api.js';
 import { restartCore, getConfig, switchBundledTun } from '../kernel-client.js';
 import { tunLogger } from '../utils/logger.js';
 import { showNotification, showConfirmModal } from './notifications.js';
@@ -12,17 +12,8 @@ import { translations, currentLang } from '../i18n.js';
 import { appStore } from './state.js';
 import { COMMANDS } from '@zephyr/shared';
 import { postRestartRecovery, restartedProfile } from './lifecycle.js';
-import { currentProfile } from './active-profile.js';
 import { renderTunStatus } from './tun-status.js';
 import { Bus, Events } from './events.js';
-
-/**
- * The backend's answer when the user stopped the core before a root restart
- * ran (`core_process::CORE_STOPPED_BEFORE_START`).
- */
-const CORE_STOPPED_BEFORE_START = 'core was stopped by the user before the start ran';
-/** The backend's answer when the user stopped the core during the root restart (`CORE_STOPPED_MEANWHILE`). */
-const CORE_STOPPED_MEANWHILE = 'core was stopped by the user meanwhile';
 
 // Records the TUN preference only, for callers that
 // have already applied TUN to the running core themselves — `patch_settings`
@@ -139,30 +130,14 @@ async function revealMainWindow() {
 }
 
 /**
- * Restart the core on the profile it is running, as the other restarts do:
- * when that file fails to load and the core falls back to another profile
- * (or the minimal config), keep and report the fallback, and run recovery
- * for the profile that actually loaded rather than the requested one.
- * @param {{run: import('../kernel-client/session.js').RunRef, stops: number}} [retry] Authorized Linux restart.
+ * @param {{run: import('../kernel-client/session.js').RunRef, stops: number}} retry Authorized Linux restart.
  * @returns {Promise<any>} what restartCore returned
  */
 async function restartOnCurrentProfile(retry) {
-    let requested;
-    let coreResult;
-    if (retry) {
-        // The backend rechecks this receipt under the start lock and uses
-        // only the confirmed profile. Never persist a fallback on this path.
-        await refreshKernelSession({ notify: true });
-        if (!ownsWriteRun(retry.run) || !Number.isSafeInteger(retry.stops) || retry.stops < 0) throw new Error('TUN_RECORD_RETIRED');
-        coreResult = await restartCore('', [], retry);
-        requested = coreResult.active_config ?? '';
-    } else {
-        const settings = await invoke(COMMANDS.GET_SETTINGS);
-        requested = currentProfile(settings, 'config.yaml');
-        coreResult = await restartCore(requested, settings.custom_args || []);
-        const { keepFallbackProfile } = await import('./settings/subscriptions.js');
-        await keepFallbackProfile(coreResult, requested);
-    }
+    await refreshKernelSession({ notify: true });
+    if (!ownsWriteRun(retry.run) || !Number.isSafeInteger(retry.stops) || retry.stops < 0) throw new Error('TUN_RECORD_RETIRED');
+    const coreResult = await restartCore('', [], retry);
+    const requested = coreResult.active_config ?? '';
     const recovery = await postRestartRecovery(restartedProfile(coreResult, requested));
     // The restart itself worked; say what did not come back, as the other
     // restarts do.
@@ -178,17 +153,6 @@ export function initTunToggle() {
     const statusText = document.getElementById('tun-status-text');
     const spinner = document.getElementById('tun-spinner');
     if (!toggle) return;
-
-    /**
-     * Attempt to recover from a TUN root-start failure by restarting the core.
-     */
-    async function recoverFromRootStartFailure() {
-        try {
-            await restartOnCurrentProfile();
-        } catch (recoverErr) {
-            tunLogger.error('recovery failed', recoverErr);
-        }
-    }
 
     toggle.onchange = async () => {
         if (appStore.get('isNetworkUpdating')) {
@@ -246,7 +210,7 @@ export function initTunToggle() {
             || (tunWriteGeneration === coreReplacements() && !coreReplacementInProgress());
 
         const initialRun = bundledWriteRun();
-        const switchWindows = async () => {
+        const switchHosted = async () => {
             const controller = new AbortController();
             const cancel = () => controller.abort();
             window.addEventListener('pagehide', cancel, { once: true });
@@ -279,7 +243,7 @@ export function initTunToggle() {
                 if (state === 'cancelled') showNotification(t.tunAuthCanceled, 'info');
                 else if (state === 'rebuild_profile') showNotification(t.kernelReapplyProfile, 'warning');
                 else if (submitted && !blocked) showNotification(t.kernelRecoveryWarning, 'warning');
-                else showNotification(t.tunWindowsServiceFailed, 'error');
+                else showNotification(isMac ? t.tunToggleFailed : t.tunWindowsServiceFailed, 'error');
             } finally {
                 window.removeEventListener('pagehide', cancel);
             }
@@ -315,8 +279,7 @@ export function initTunToggle() {
             //
             // A preference-write failure at this point must not roll the UI
             // back either: the core has already made the change, so reverting
-            // the toggle would make it disagree with the running core. Same
-            // handling as the macOS branch.
+            // the toggle would make it disagree with the running core.
             try {
                 await invoke(RECORD_TUN_ENABLED, { enable, alreadyApplied: true, expectedInstance: instance, run });
             } catch (recordErr) {
@@ -333,133 +296,11 @@ export function initTunToggle() {
         };
 
         try {
-            if (isWindows) {
-                await switchWindows();
+            if (isWindows || isMac) {
+                await switchHosted();
                 return;
             }
-            // On macOS, handle TUN mode with root privileges
-            if (isMac) {
-                if (enable) {
-                    if (!initialRun) throw new Error('TUN_RECORD_RETIRED');
-                    let replacement;
-                    try {
-                        // The root core replaces the running one: switches
-                        // made for the core before it are not sent to it.
-                        const result = await whileCoreReplaced(async () => {
-                            const receipt = await invoke(COMMANDS.RESTART_AS_ROOT, { run: initialRun });
-                            return attachStartedCore(receipt);
-                        });
-                        replacement = result.run;
-                        Bus.emit(Events.CORE_RESTARTED, { activeConfig: result.active_config, trafficUpdated: true });
-                    } catch (authErr) {
-                        if (String(authErr).includes('TUN_RECORD_RETIRED')) throw authErr;
-                        // A stop of the user's during the restart is no failure.
-                        if (authErr !== CORE_STOPPED_BEFORE_START && authErr !== CORE_STOPPED_MEANWHILE) {
-                            tunLogger.error('authErr', authErr);
-                        }
-                        if (authErr === 'canceled') {
-                            showNotification(t.tunAuthCanceled || 'Authorization canceled', 'error');
-                        } else if (authErr === CORE_STOPPED_BEFORE_START || authErr === CORE_STOPPED_MEANWHILE) {
-                            // The user stopped the core while this restart
-                            // waited: nothing was started, nothing failed.
-                        } else if (typeof authErr === 'string' && authErr.startsWith('root_start_failed')) {
-                            // The backend prefixes the marker and appends the
-                            // detail, so this must be a prefix match: the script
-                            // has already killed the user's core, and this branch
-                            // is what runs the recovery for it.
-                            showNotification(t.tunStartFailed || 'TUN failed to start, recovering...', 'error');
-                            await recoverFromRootStartFailure();
-                        } else {
-                            showNotification(t.tunAuthFailed || 'Authorization failed', 'error');
-                        }
-                        if (wasUnknown) showUnknown();
-                        else {
-                            toggle.checked = false;
-                            renderTunStatus(statusText, false);
-                        }
-                        return;
-                    }
-                    // Recording the preference is a separate step from the
-                    // privileged restart, and must not be reported as an
-                    // authorization failure: if the write fails after the root TUN
-                    // core is already running, the core *is* in TUN mode while
-                    // `settings.json` still says otherwise. Unchecking the toggle
-                    // would then make the UI disagree with the running core, and
-                    // the stale flag would send the next start down the non-TUN
-                    // path — which re-prompts for administrator rights to kill the
-                    // core this very toggle just started.
-                    tunWriteGeneration = coreReplacements();
-                    try {
-                        if (!replacement || !ownsWriteRun(replacement)) throw new Error('TUN_RECORD_RETIRED');
-                        tunWriteInstance = replacement.instance;
-                        await invoke(RECORD_TUN_ENABLED, {
-                            enable: true, alreadyApplied: true, expectedInstance: tunWriteInstance, run: replacement,
-                        });
-                    } catch (recordErr) {
-                        tunRuntimeUnconfirmed = String(recordErr).includes('TUN_UPDATE_UNCONFIRMED');
-                        if (tunRuntimeUnconfirmed) throw recordErr;
-                        if (/TUN_RECORD_RETIRED|TUN_RECORD_UNCONFIRMED/.test(String(recordErr))) throw recordErr;
-                        tunLogger.error('failed to record tun_enabled after root restart', recordErr);
-                        committedWithLaterFailure = true;
-                        showNotification(
-                            t.tunPrefSaveFailed,
-                            'warning'
-                        );
-                    }
-                } else {
-                    // Whether the backend already committed the new state. Once
-                    // `DISABLE_CMD` has returned, TUN is off in `settings.json`
-                    // and the root core is gone — a later failure cannot undo
-                    // that, and reporting the toggle as enabled again would
-                    // misdescribe state the user cannot act on while sending the
-                    // next start down the TUN path. Only a failure of the
-                    // disable itself restores the enabled UI.
-                    let disableCommitted = false;
-                    try {
-                        // No preference write here. `disable_tun_cmd` records it
-                        // itself once the verified kill has succeeded.
-                        //
-                        // Order was the real problem: writing first meant a
-                        // cancelled administrator dialog left `settings.json`
-                        // and `run_config.yaml` claiming TUN was off while the
-                        // root core kept running and holding the ports, and the
-                        // next start then took the non-TUN path and re-prompted.
-                        // `false` means TUN is off but `settings.json` could
-                        // not be updated: still a committed disable, so warn
-                        // without restoring the enabled toggle.
-                        const preferenceSaved = await invoke(COMMANDS.DISABLE_CMD);
-                        disableCommitted = true;
-                        if (preferenceSaved === false) {
-                            committedWithLaterFailure = true;
-                            showNotification(t.tunPrefSaveFailedOff, 'warning');
-                        }
-                        await new Promise(r => setTimeout(r, 1500));
-
-                        await new Promise(r => setTimeout(r, 1000));
-                        await restartOnCurrentProfile();
-                    } catch (restartErr) {
-                        tunLogger.error('failed to disable TUN', restartErr);
-                        if (disableCommitted) {
-                            // TUN is already off and the root core is gone. Keep
-                            // that state, report the restart failure, and skip
-                            // the success notice below — falling through to the
-                            // outer catch here would put the toggle back to
-                            // enabled and contradict the backend.
-                            committedWithLaterFailure = true;
-                            showNotification(t.tunRestartAfterDisableFailed, 'warning');
-                        } else {
-                            // The disable itself failed — most often a cancelled
-                            // administrator dialog, with the root TUN core still
-                            // running. Only here is the enabled state still the
-                            // truth, so the outer catch restores the toggle.
-                            throw restartErr;
-                        }
-                    }
-                }
-            } else {
-                await applyLiveTun(initialRun);
-            }
-
+            await applyLiveTun(initialRun);
             if (!currentTunWrite()) {
                 if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
                 return;
@@ -653,7 +494,7 @@ export function initTunToggle() {
             } else {
                 // Both messages are about turning TUN on (and the advice
                 // in them about rights); a failed disable gets its own.
-                if (enable) showNotification(isMac ? t.tunFailedMac : t.tunFailed, 'error');
+                if (enable) showNotification(t.tunFailed, 'error');
                 else showNotification(t.tunToggleFailed || 'TUN toggle failed', 'error');
             }
 

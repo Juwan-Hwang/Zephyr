@@ -34,13 +34,10 @@ vi.mock('./lifecycle.js', () => ({
     restartedProfile: vi.fn((/** @type {any} */ r, /** @type {string} */ req) =>
         r && 'active_config' in r ? r.active_config ?? '' : req),
 }));
-vi.mock('./settings/subscriptions.js', () => ({ keepFallbackProfile: vi.fn().mockResolvedValue(true) }));
 
 import { invoke, invokeWithStartTicket, currentKernelSession, refreshKernelSession, bundledWriteRun, ownsWriteRun, getConfig, restartCore, attachStartedCore, coreReplacements, coreReplacementInProgress, closeAllConnections } from '../api.js';
 import { Bus, Events } from './events.js';
 import { noteRunningProfile } from './active-profile.js';
-import { postRestartRecovery } from './lifecycle.js';
-import { keepFallbackProfile } from './settings/subscriptions.js';
 import { showNotification, showConfirmModal } from './notifications.js';
 import { appStore } from './state.js';
 import { translations } from '../i18n.js';
@@ -535,7 +532,9 @@ describe('console TUN switch follows the home toggle', () => {
     });
 });
 
-describe('Windows: bundled TUN service handoff', () => {
+describe.each(['Win32', 'MacIntel'])('%s: bundled TUN service handoff', platform => {
+    const windows = platform === 'Win32';
+    const failure = windows ? t.tunWindowsServiceFailed : t.tunToggleFailed;
     const initial = { session: 'local', instance: 1, apply: 1 };
     const next = { ...initial, instance: 3 };
     const launch = vi.mocked(invokeWithStartTicket);
@@ -543,7 +542,7 @@ describe('Windows: bundled TUN service handoff', () => {
     let off;
 
     beforeEach(() => {
-        setPlatform('Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Win32');
+        setPlatform(windows ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' : 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', platform);
         launch.mockReset();
         vi.mocked(currentKernelSession).mockReturnValue({ activeConfig: 'live.yaml', info: { run: initial }, facts: {} });
         off = Bus.on(Events.CORE_RESTARTED, restarted);
@@ -596,7 +595,19 @@ describe('Windows: bundled TUN service handoff', () => {
         expect(home.checked || mirror.checked || home.indeterminate || mirror.indeterminate).toBe(false);
         if (state === 'cancelled') expect(mNotify).toHaveBeenCalledWith(t.tunAuthCanceled, 'info');
         else if (state === 'rebuild_profile') expect(mNotify).toHaveBeenCalledWith(t.kernelReapplyProfile, 'warning');
-        else expect(mNotify).toHaveBeenCalledWith(t.tunWindowsServiceFailed, 'error');
+        else expect(mNotify).toHaveBeenCalledWith(failure, 'error');
+    });
+
+    it('preserves prior uncertainty when authorization is cancelled', async () => {
+        launch.mockRejectedValueOnce({ status: 'blocked', reason: { state: 'cancelled' } });
+        const { home, mirror } = mount();
+        home.dataset.tunUnknown = '1';
+        home.indeterminate = true;
+        click(home);
+        await settle();
+        expect(home.indeterminate && mirror.indeterminate).toBe(true);
+        expect(restarted).not.toHaveBeenCalled();
+        expect(restartCore).not.toHaveBeenCalled();
     });
 
     it.each([true, false])('cancels only this ticket across pagehide (ticket first: %s)', async first => {
@@ -654,107 +665,6 @@ describe('Windows: bundled TUN service handoff', () => {
         await settle();
         expect(launch).not.toHaveBeenCalled();
         expect(home.checked).toBe(false);
-        expect(mNotify).toHaveBeenCalledWith(t.tunWindowsServiceFailed, 'error');
-    });
-});
-
-describe('recovery restart after a failed root TUN start', () => {
-    it('keeps the native instance when macOS preference recording becomes unconfirmed', async () => {
-        setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
-        mInvoke.mockImplementation(async (command) => {
-            if (command === 'get_core_instance_revision') return 7;
-            if (command === 'restart_core_as_root_cmd') return { run: { session: 'local', instance: 7, apply: 1 } };
-            if (command === 'record_tun_enabled') throw new Error('TUN_UPDATE_UNCONFIRMED');
-            return null;
-        });
-        const { home, mirror } = mount();
-        click(home);
-        await settle();
-        expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 7, run: { session: 'local', instance: 7, apply: 1 } });
-        expect(home.dataset.tunUnconfirmedInstance).toBe('7');
-        expect(home.indeterminate).toBe(true);
-        expect(mirror.indeterminate).toBe(true);
-    });
-    it.each([false, true])('retains prior uncertainty after a cancelled macOS prompt (unknown=%s)', async (unknown) => {
-        setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
-        mInvoke.mockImplementation(async (command) => {
-            if (command === 'restart_core_as_root_cmd') throw new Error('cancelled');
-            return null;
-        });
-        const { home, mirror } = mount();
-        if (unknown) { home.dataset.tunUnknown = '1'; home.indeterminate = true; }
-        click(home);
-        await settle();
-        expect(home.indeterminate).toBe(unknown);
-        expect(mirror.indeterminate).toBe(unknown);
-        expect(document.getElementById('tun-status-text').dataset.i18n).toBe(unknown ? 'unknown' : 'stateOff');
-    });
-    it('does not persist a privileged receipt retired before recording the preference', async () => {
-        setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
-        mInvoke.mockImplementation(async cmd => cmd === 'restart_core_as_root_cmd'
-            ? { run: { session: 'local', instance: 2, apply: 1 } } : null);
-        vi.mocked(ownsWriteRun).mockReturnValueOnce(false);
-        const { home } = mount();
-        click(home);
-        await settle();
-        expect(mInvoke).toHaveBeenCalledWith('restart_core_as_root_cmd', { run: { session: 'local', instance: 1, apply: 1 } });
-        expect(mInvoke).not.toHaveBeenCalledWith('record_tun_enabled', expect.anything());
-        expect(home.indeterminate).toBe(true);
-    });
-
-    it('announces a successful privileged replacement after authorized readback', async () => {
-        setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
-        mInvoke.mockImplementation(async (cmd) => cmd === 'get_core_instance_revision' ? 1 : cmd === 'restart_core_as_root_cmd' ? { run: { session: 'one', instance: 2, apply: 1 } } : null);
-        const replaced = vi.fn(() => vi.mocked(attachStartedCore).mock.calls.at(-1)?.[0]);
-        const unsubscribe = Bus.on(Events.CORE_RESTARTED, replaced);
-        try {
-            const { home } = mount();
-            click(home);
-            await settle();
-            expect(replaced).toHaveBeenCalledOnce();
-            expect(replaced).toHaveReturnedWith({ run: { session: 'one', instance: 2, apply: 1 } });
-            expect(replaced).toHaveBeenCalledWith({ activeConfig: 'live.yaml', trafficUpdated: true });
-        } finally { unsubscribe(); }
-    });
-    it('keeps the fallback profile and recovers the one the core loaded', async () => {
-        setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
-        const mRestart = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (restartCore));
-        const coreResult = { active_config: 'b.yaml' };
-        mRestart.mockResolvedValueOnce(coreResult);
-        mInvoke.mockImplementation(async (/** @type {string} */ cmd) => {
-        if (cmd === 'get_core_instance_revision') return 1;
-            // Tauri rejects with the command's error string.
-            // eslint-disable-next-line no-throw-literal
-            if (cmd === 'restart_core_as_root_cmd') throw 'root_start_failed: exit 1';
-            if (cmd === 'get_settings') return { last_config: 'a.yaml', custom_args: ['-x'] };
-            return null;
-        });
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mRestart).toHaveBeenCalledWith('a.yaml', ['-x']);
-        expect(keepFallbackProfile).toHaveBeenCalledWith(coreResult, 'a.yaml');
-        expect(postRestartRecovery).toHaveBeenCalledWith('b.yaml');
-    });
-
-    it('warns when recovery after the restart left something unrestored', async () => {
-        setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
-        const mRecovery = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (postRestartRecovery));
-        mRecovery.mockResolvedValueOnce({ failed: 1 });
-        mInvoke.mockImplementation(async (/** @type {string} */ cmd) => {
-        if (cmd === 'get_core_instance_revision') return 1;
-            // eslint-disable-next-line no-throw-literal
-            if (cmd === 'restart_core_as_root_cmd') throw 'root_start_failed: exit 1';
-            if (cmd === 'get_settings') return { last_config: 'a.yaml' };
-            return null;
-        });
-        const { home } = mount();
-
-        click(home);
-        await settle();
-
-        expect(mNotify).toHaveBeenCalledWith(t.restartRecoveryWarn, 'warning');
+        expect(mNotify).toHaveBeenCalledWith(failure, 'error');
     });
 });
