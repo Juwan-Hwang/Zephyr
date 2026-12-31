@@ -43,6 +43,10 @@ pub(crate) enum Change {
     ClearOverride {
         profile: String,
     },
+    ClearMatching {
+        profile: String,
+        kind: KernelKind,
+    },
     EditInactive {
         profile: String,
         before: Option<KernelKind>,
@@ -98,6 +102,7 @@ impl Change {
     fn choice(&self, paths: &AppPaths) -> Result<Option<Choice>, &'static str> {
         match self {
             Self::SetDefault { .. } => Ok(None),
+            Self::ClearMatching { .. } => Err(STALE),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Self::SetFederation { .. } => Err(STALE),
             Self::SetOverride { profile, .. }
@@ -114,6 +119,7 @@ impl Change {
             return Err(UNSUPPORTED);
         }
         Ok(match self {
+            Self::ClearMatching { .. } => return Err(STALE),
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             Self::SetFederation { .. } => return Err(STALE),
             Self::SetDefault { kind } => Intent::SetDefault(KernelSelection {
@@ -165,8 +171,10 @@ impl Change {
 /// Reading a preference never decrypts a subscription URL. Corrupt metadata
 /// cannot be treated as consent to follow a different default.
 pub(crate) fn family(paths: &AppPaths, name: &str) -> Result<Option<KernelKind>, &'static str> {
-    let Some((raw, _backup)) = read_metadata_raw(paths).map_err(|_invalid| STORAGE)? else {
-        return Ok(None);
+    let raw = match read_metadata_raw(paths).map_err(|_invalid| STORAGE)? {
+        None => return Ok(None),
+        Some((_, true)) => return Err(STORAGE),
+        Some((raw, false)) => raw,
     };
     let metadata: ProfilesMetadata = serde_json::from_value(raw).map_err(|_invalid| STORAGE)?;
     Ok(metadata_for_config(&metadata, &paths.profiles_dir, name).and_then(|record| record.kernel))
@@ -301,6 +309,40 @@ fn apply(
     Ok(Outcome::Saved)
 }
 
+// Separate save intent: a preview must never turn into a write if the
+// default changed while the user was choosing a destination.
+fn clear_matching(
+    paths: &AppPaths,
+    active: &Active,
+    running: KernelKind,
+    settings: &crate::Settings,
+    profile: &str,
+    kind: KernelKind,
+) -> Result<Outcome, &'static str> {
+    let name = match active {
+        Active::Profile(name) => name,
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        Active::Extension(name) => name,
+        _ => return Err(STALE),
+    };
+    if name != profile
+        || settings.last_config.as_deref() != Some(profile)
+        || running != kind
+        || settings.kernel.kind != kind
+    {
+        return Err(STALE);
+    }
+    let choice = Choice::load(paths, profile)?;
+    if choice.name != profile
+        || choice.family != Some(kind)
+        || settings.kernel.for_profile(choice.family) != settings.kernel
+    {
+        return Err(STALE);
+    }
+    save_override(paths, profile, None)?;
+    Ok(Outcome::Saved)
+}
+
 fn save_override(
     paths: &AppPaths,
     profile: &str,
@@ -404,7 +446,7 @@ pub(crate) async fn set_kernel_preference(
             .map_err(|_busy| BUSY)?;
         let _transform = crate::lock_profile_transform_within(Duration::ZERO).ok_or(BUSY)?;
         let state = app.state::<CoreState>();
-        let active = {
+        let (active, running) = {
             let core = state.0.try_lock().map_err(|_lock| BUSY)?;
             if super::core_process::user_stopped_since(stop)
                 || crate::prism::pipeline::core_start_in_progress()
@@ -430,11 +472,19 @@ pub(crate) async fn set_kernel_preference(
                 drop(guard);
                 return result;
             }
-            active
+            (active, core.kernel())
         };
         let _metadata = lock_metadata();
         let settings = app.state::<crate::SettingsState>();
-        let default = settings.0.try_lock().map_err(|_lock| BUSY)?.kernel;
+        let guard = settings.0.try_lock().map_err(|_lock| BUSY)?;
+        if let Change::ClearMatching { profile, kind } = &change {
+            if super::core_process::user_stopped_since(stop) {
+                return Err(STALE);
+            }
+            return clear_matching(&paths, &active, running, &guard, profile, *kind);
+        }
+        let default = guard.kernel;
+        drop(guard);
         apply(&paths, &active, default, &change, |target| {
             crate::commit_settings(&app, |settings| settings.kernel = target)
                 .map_err(|_storage| STORAGE)
@@ -892,6 +942,60 @@ mod tests {
             enabled: true,
         };
         assert!(change.intent(None).is_err());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    fn profile_kernel_inheritance_requires_matching_live_and_stored_choices() {
+        let (_dir, paths) = fixture();
+        let profile = "live.yaml";
+        for (kind, active) in [
+            (Mihomo, Active::Profile(profile.into())),
+            (SingBox, Active::Extension(profile.into())),
+        ] {
+            save_override(&paths, profile, Some(kind)).unwrap();
+            let mut settings = crate::Settings {
+                last_config: Some(profile.into()),
+                ..crate::Settings::default()
+            };
+            let other = if kind == Mihomo { SingBox } else { Mihomo };
+            let clear = |live: &Active, running, settings: &crate::Settings| {
+                clear_matching(&paths, live, running, settings, profile, kind)
+            };
+            settings.kernel.kind = other;
+            assert_eq!(clear(&active, kind, &settings), Err(STALE));
+            settings.kernel.kind = kind;
+            assert_eq!(clear(&active, other, &settings), Err(STALE));
+            assert_eq!(clear(&Active::Stopped, kind, &settings), Err(STALE));
+            assert_eq!(
+                clear(&Active::Profile("other.yml".into()), kind, &settings),
+                Err(STALE)
+            );
+            assert_eq!(family(&paths, profile), Ok(Some(kind)));
+            assert_eq!(clear(&active, kind, &settings), Ok(Outcome::Saved));
+            assert_eq!(family(&paths, profile), Ok(None));
+            assert_eq!(clear(&active, kind, &settings), Err(STALE));
+        }
+    }
+
+    #[test]
+    fn profile_kernel_backup_is_not_launch_authority() {
+        let (_dir, paths) = fixture();
+        let primary = paths.profiles_dir.join("metadata.json");
+        let backup = paths.profiles_dir.join("metadata.json.bak");
+        let name = "live.yaml";
+        assert_eq!(family(&paths, name), Ok(None));
+        std::fs::write(
+            &backup,
+            r#"{"configs":{"live.yaml":{"kernel":"sing-box"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(family(&paths, name), Err(STORAGE));
+        std::fs::write(&primary, "broken").unwrap();
+        assert!(matches!(read_metadata_raw(&paths), Ok(Some((_, true)))));
+        assert_eq!(family(&paths, name), Err(STORAGE));
+        std::fs::write(&primary, r#"{"configs":{"live.yaml":{"kernel":"mihomo"}}}"#).unwrap();
+        assert_eq!(family(&paths, name), Ok(Some(Mihomo)));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use windows_sys::{
     },
 };
 use zephyr_service::{
+    layout::is_sid_string,
     protocol::{ErrorCode, GuardAction},
     win::wide,
 };
@@ -34,14 +35,57 @@ const LAYERS: [GUID; 4] = [
 static LOCK: Mutex<()> = Mutex::new(());
 const OWNER: &[u8] = b"zephyr:disconnect:v11";
 type Filters = Vec<Option<u64>>;
-static EXPECTED: Mutex<Filters> = Mutex::new(Vec::new());
+struct Installation {
+    filters: Filters,
+    program: Option<PathBuf>,
+}
+static EXPECTED: Mutex<Installation> = Mutex::new(Installation {
+    filters: Vec::new(),
+    program: None,
+});
+
+// WFP persists across service restarts. The SID belongs in the same
+// transaction as the block, not in process memory or a client setting.
+enum Caller<'a> {
+    Account(&'a str),
+    Uninstall,
+}
+
+impl Caller<'_> {
+    fn marker(&self) -> Result<Vec<u8>> {
+        let Self::Account(sid) = self else {
+            return Err(ErrorCode::PolicyDenied);
+        };
+        if !is_sid_string(sid) {
+            return Err(ErrorCode::NotAuthorized);
+        }
+        Ok([OWNER, b":", sid.as_bytes()].concat())
+    }
+
+    fn authorize(&self, marker: &[u8]) -> Result<()> {
+        // Only the elevated uninstall path may remove an older unbound block.
+        if marker == OWNER && matches!(self, Self::Uninstall) {
+            return Ok(());
+        }
+        let sid = marker
+            .strip_prefix(OWNER)
+            .and_then(|tail| tail.strip_prefix(b":"))
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .filter(|value| is_sid_string(value))
+            .ok_or(ErrorCode::PolicyDenied)?;
+        if matches!(self, Self::Account(caller) if *caller != sid) {
+            return Err(ErrorCode::Occupied);
+        }
+        Ok(())
+    }
+}
 
 fn check(code: u32) -> Result<()> {
     (code == 0).then_some(()).ok_or(ErrorCode::Internal)
 }
 
-struct Engine(HANDLE);
-impl Drop for Engine {
+struct Engine<'a>(HANDLE, Caller<'a>);
+impl Drop for Engine<'_> {
     fn drop(&mut self) {
         // SAFETY: unique live engine, closing aborts any incomplete transaction.
         unsafe { w::FwpmEngineClose0(self.0) };
@@ -83,8 +127,8 @@ fn interface_field(layer: GUID) -> GUID {
     }
 }
 
-impl Engine {
-    fn open() -> Result<Self> {
+impl<'a> Engine<'a> {
+    fn open(caller: Caller<'a>) -> Result<Self> {
         let mut engine = ptr::null_mut();
         // SAFETY: local engine, current service credentials, writable handle.
         check(unsafe {
@@ -96,7 +140,7 @@ impl Engine {
                 &mut engine,
             )
         })?;
-        Ok(Self(engine))
+        Ok(Self(engine, caller))
     }
 
     fn owns_sublayer(&self) -> Result<bool> {
@@ -113,13 +157,14 @@ impl Engine {
         let data = &sub.providerData;
         if sub.flags != w::FWPM_SUBLAYER_FLAG_PERSISTENT
             || sub.weight != u16::MAX
-            || data.size as usize != OWNER.len()
+            || !(OWNER.len()..=256).contains(&(data.size as usize))
             || data.data.is_null()
-            // SAFETY: the OS supplied exactly OWNER.len() readable bytes.
-            || unsafe { std::slice::from_raw_parts(data.data, OWNER.len()) } != OWNER
         {
             return Err(ErrorCode::PolicyDenied);
         }
+        // SAFETY: the OS owns the non-null blob of the checked size until drop.
+        let marker = unsafe { std::slice::from_raw_parts(data.data, data.size as usize) };
+        self.1.authorize(marker)?;
         Ok(true)
     }
 
@@ -190,8 +235,14 @@ impl Engine {
     }
 
     fn verify(&self) -> Result<bool> {
+        if !self.owns_sublayer()? {
+            return Err(ErrorCode::PolicyDenied);
+        }
+        let observed = self.readback()?;
         let expected = EXPECTED.lock().map_err(|_lock| ErrorCode::Internal)?;
-        if !self.owns_sublayer()? || !matches_installation(&expected, &self.readback()?) {
+        let verified = matches_installation(&expected.filters, &observed);
+        drop(expected);
+        if !verified {
             return Err(ErrorCode::PolicyDenied);
         }
         Ok(true)
@@ -286,7 +337,7 @@ impl Engine {
         let exists = self.owns_sublayer()?;
         if armed && !exists {
             let mut name = wide("Zephyr disconnect protection");
-            let mut owner = OWNER.to_vec();
+            let mut owner = self.1.marker()?;
             let mut sub = w::FWPM_SUBLAYER0 {
                 subLayerKey: SUB,
                 flags: w::FWPM_SUBLAYER_FLAG_PERSISTENT,
@@ -321,7 +372,10 @@ impl Engine {
         }
         // SAFETY: commit this engine's active transaction exactly once.
         check(unsafe { w::FwpmTransactionCommit0(self.0) })?;
-        *EXPECTED.lock().map_err(|_lock| ErrorCode::Internal)? = expected;
+        *EXPECTED.lock().map_err(|_lock| ErrorCode::Internal)? = Installation {
+            filters: expected,
+            program: program.map(Path::to_owned),
+        };
         if armed {
             self.verify()
         } else if self.owns_sublayer()? || self.readback()?.iter().any(Option::is_some) {
@@ -364,20 +418,23 @@ fn adapters() -> Result<BTreeMap<u32, u64>> {
 }
 
 pub(super) struct Launch {
+    sid: String,
     path: PathBuf,
     before: BTreeMap<u32, u64>,
     attached: Mutex<Option<u64>>,
 }
 
 impl Launch {
-    pub(super) fn prepare(path: &Path) -> Result<Self> {
+    pub(super) fn prepare(path: &Path, sid: String) -> Result<Self> {
         let _lock = LOCK.lock().map_err(|_lock| ErrorCode::Internal)?;
-        let engine = Engine::open()?;
+        let engine = Engine::open(Caller::Account(&sid))?;
         let before = adapters()?;
         if engine.armed()? {
             engine.replace(true, Some(path), None)?;
         }
+        drop(engine);
         Ok(Self {
+            sid,
             path: path.to_owned(),
             before,
             attached: Mutex::new(None),
@@ -388,7 +445,13 @@ impl Launch {
 impl Drop for Launch {
     fn drop(&mut self) {
         if let Ok(_lock) = LOCK.lock() {
-            if let Ok(engine) = Engine::open() {
+            if !EXPECTED
+                .lock()
+                .is_ok_and(|current| current.program.as_ref() == Some(&self.path))
+            {
+                return;
+            }
+            if let Ok(engine) = Engine::open(Caller::Account(&self.sid)) {
                 if matches!(engine.armed(), Ok(true)) {
                     let _closed = engine.replace(true, None, None);
                 }
@@ -398,18 +461,23 @@ impl Drop for Launch {
 }
 
 pub(super) fn release() -> Result<bool> {
-    control(GuardAction::Release, None)
+    let _lock = LOCK.lock().map_err(|_lock| ErrorCode::Internal)?;
+    Engine::open(Caller::Uninstall)?.replace(false, None, None)
 }
 
-pub(super) fn control(action: GuardAction, active: Option<&Launch>) -> Result<bool> {
+pub(super) fn control(action: GuardAction, active: Option<&Launch>, sid: &str) -> Result<bool> {
     let _lock = LOCK.lock().map_err(|_lock| ErrorCode::Internal)?;
-    let engine = Engine::open()?;
+    if active.is_some_and(|run| run.sid != sid) {
+        return Err(ErrorCode::NotAuthorized);
+    }
+    let engine = Engine::open(Caller::Account(sid))?;
     match action {
         GuardAction::Release => {
+            let armed = engine.replace(false, None, None)?;
             if let Some(run) = active {
                 *run.attached.lock().map_err(|_lock| ErrorCode::Internal)? = None;
             }
-            engine.replace(false, None, None)
+            Ok(armed)
         }
         GuardAction::Verify => engine.verify(),
         GuardAction::Arm => match active {
@@ -440,6 +508,25 @@ pub(super) fn control(action: GuardAction, active: Option<&Launch>) -> Result<bo
             engine.verify()
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_recorded_account_or_uninstaller_can_change_the_block() -> Result<()> {
+    let owner = Caller::Account("S-1-5-21-1-2-3-1001");
+    let other = Caller::Account("S-1-5-21-1-2-3-10010");
+    let marker = owner.marker()?;
+    assert_eq!(owner.authorize(&marker), Ok(()));
+    assert_eq!(other.authorize(&marker), Err(ErrorCode::Occupied));
+    assert_eq!(owner.authorize(OWNER), Err(ErrorCode::PolicyDenied));
+    assert_eq!(Caller::Uninstall.authorize(OWNER), Ok(()));
+    assert_eq!(Caller::Uninstall.authorize(&marker), Ok(()));
+    assert_eq!(
+        Caller::Uninstall.authorize(b"other"),
+        Err(ErrorCode::PolicyDenied)
+    );
+    assert_eq!(Caller::Account("").marker(), Err(ErrorCode::NotAuthorized));
+    Ok(())
 }
 
 #[cfg(test)]

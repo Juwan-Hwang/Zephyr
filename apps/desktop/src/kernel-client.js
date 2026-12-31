@@ -9,7 +9,7 @@ import { confirmedStopped, validRun, covers } from './kernel-client/session.js';
 import {
     invoke, invokeWithStartTicket, refreshKernelSession, currentKernelSession,
     readingKernelSession, coreReplacementInProgress, canFollowRun, replaceControllerSession,
-    ownsWriteRun, whileCoreReplaced, attachStartedCore,
+    ownsWriteRun, whileCoreReplaced, attachStartedCore, getConfig,
 } from './api.js';
 
 export const transport = 'direct-clash';
@@ -151,11 +151,12 @@ export async function kernelBalancer(run, request) {
 /** @typedef {{action: 'set_default', kind: Family} | {action: 'set_override', profile: string, kind: Family} | {action: 'clear_override', profile: string}} PreferenceEdit */
 /** @typedef {PreferenceEdit | {action: 'activate', profile: string} | {action: 'edit_inactive', profile: string, before: Family|null, after: Family|null}} Preference */
 /** @typedef {{action: 'set_federation', previous: boolean, enabled: boolean}} FederationEdit */
+/** @typedef {{action: 'clear_matching', profile: string, kind: Family}} ClearMatching */
 let editingPreference = false;
 
 /** Capture the visible generation before sending an intent. A pending handoff
  * has no durable effect and must never be rendered as a saved preference.
- * @param {Preference | FederationEdit} change
+ * @param {Preference | FederationEdit | ClearMatching} change
  * @param {{signal?: AbortSignal}} [preview]
  */
 async function editPreference(change, preview) {
@@ -170,6 +171,10 @@ async function editPreference(change, preview) {
     if (change.action === 'set_federation' && info.nodeFederation !== change.previous) {
         throw new Error('KERNEL_PREFERENCE_STALE');
     }
+    if (change.action === 'clear_matching' && (!validRun(info.run) || info.native || session?.activeConfig !== change.profile
+        || info.kind !== change.kind || info.default?.kind !== change.kind || info.profileOverride !== change.kind)) {
+        throw new Error('KERNEL_PREFERENCE_STALE');
+    }
     editingPreference = true;
     try {
         const result = await invoke(COMMANDS.SET_KERNEL_PREFERENCE, { change, run: info.run });
@@ -177,7 +182,7 @@ async function editPreference(change, preview) {
             throw new Error('KERNEL_PREFERENCE_STALE');
         }
         if (result?.status === 'requires_handoff') {
-            if (change.action === 'set_federation' || change.action === 'edit_inactive') throw new Error('KERNEL_PREFERENCE_UNKNOWN');
+            if (change.action === 'set_federation' || change.action === 'edit_inactive' || change.action === 'clear_matching') throw new Error('KERNEL_PREFERENCE_UNKNOWN');
             if (!preview) return result;
             if (!validRun(info.run)) throw new Error('KERNEL_PREFERENCE_STALE');
             const ready = await managedPreflight({ action: 'preference', change, run: info.run }, preview.signal);
@@ -194,6 +199,8 @@ async function editPreference(change, preview) {
         const run = updated?.info.run;
         if (!updated || currentKernelSession() !== updated || coreReplacementInProgress()
             || (change.action === 'set_federation' && updated.info.nodeFederation !== change.enabled)
+            || (change.action === 'clear_matching' && (updated.activeConfig !== change.profile || updated.info.kind !== change.kind
+                || updated.info.default?.kind !== change.kind || updated.info.profileOverrideKnown !== true || updated.info.profileOverride !== null))
             || (info.run ? !validRun(run) || !covers(run, info.run) || !covers(info.run, run) : !confirmedStopped(updated.info))) {
             throw new Error('KERNEL_PREFERENCE_STALE');
         }
@@ -216,6 +223,11 @@ export function preflightKernelPreference(change, signal) {
 /** @param {Family} kind */
 export function setDefaultKernel(kind) {
     return editPreference({ action: 'set_default', kind });
+}
+
+/** @param {string} profile @param {Family} kind */
+export function clearMatchingOverride(profile, kind) {
+    return editPreference({ action: 'clear_matching', profile, kind });
 }
 
 /** @param {boolean} enabled */
@@ -367,6 +379,32 @@ export async function hostedResetTarget() {
     if (!Number.isSafeInteger(expectedInstance) || expectedInstance < 0 || session !== currentKernelSession()
         || coreReplacementInProgress()) throw new Error('TUN_RECORD_RETIRED');
     return { run: null, expectedInstance };
+}
+
+/** @param {HostedReset} expected */
+export async function recheckResetTarget(expected) {
+    const current = await hostedResetTarget().catch(() => null);
+    if (!current || current.expectedInstance !== expected.expectedInstance) return false;
+    return expected.run ? ownsWriteRun(expected.run) : current.run === null;
+}
+
+// Linux still disables TUN by rewriting the config and restarting. Only
+// share the final, locked device check with the hosted platforms.
+export async function clearInlineTunIfOff() {
+    const target = await hostedResetTarget();
+    if (!target) throw new Error('TUN_RECORD_RETIRED');
+    if (target.run) {
+        const config = /** @type {any} */ (await getConfig());
+        if (!ownsWriteRun(target.run) || typeof config?.tun?.enable !== 'boolean') {
+            throw new Error('TUN_UPDATE_UNCONFIRMED');
+        }
+        if (config.tun.enable) return false;
+    }
+    await invoke(COMMANDS.RESET_HOSTED_TUN, target);
+    if (coreReplacementInProgress() || (target.run ? !ownsWriteRun(target.run) : !confirmedStopped(currentKernelSession()?.info))) {
+        throw new Error('TUN_RECORD_RETIRED');
+    }
+    return true;
 }
 
 /** @param {HostedReset} target @param {AbortSignal} signal */

@@ -499,10 +499,18 @@ pub(crate) fn migrate_settings(mut settings: Settings, settings_file: &Path) -> 
     }
 
     if settings.schema_version < 2 {
+        let before = settings.custom_args.len();
+        let descriptor = zephyr_kernel::mihomo::DESCRIPTOR;
+        descriptor.remove_legacy_blocked_args(&mut settings.custom_args);
+        let removed = before - settings.custom_args.len();
+        if removed > 0 {
+            eprintln!("[Settings] Migration v1→v2: removed {removed} reserved core argument(s)");
+        }
         settings.kernel = zephyr_kernel::KernelSelection::default();
         settings
             .kernel_args
             .entry(zephyr_kernel::KernelKind::Mihomo)
+            .and_modify(|args| descriptor.remove_legacy_blocked_args(args))
             .or_insert_with(|| settings.custom_args.clone());
         settings.schema_version = 2;
     }
@@ -2026,6 +2034,18 @@ fn patch_settings_blocking(
             }
         }
     }
+    // A failed Linux startup can restore an unset preference only while
+    // stopped. A live reset must go through the checked controller read.
+    #[cfg(target_os = "linux")]
+    let tun_start_guard = if patch.get("tun_enabled").is_some() {
+        Some(
+            core_manager::core::CORE_START_LOCK
+                .try_lock()
+                .map_err(|_busy| "TUN reset during core replacement")?,
+        )
+    } else {
+        None
+    };
     // Serialize DNS intent with overlays and TUN resets with device handoffs.
     // Take the runtime writer lock before acquiring settings.
     let runtime_config_guard = if [
@@ -2033,7 +2053,6 @@ fn patch_settings_blocking(
         "dns_nameservers",
         "dns_fallbacks",
         "webrtc_leak_protection",
-        #[cfg(any(windows, target_os = "macos"))]
         "tun_enabled",
     ]
     .iter()
@@ -2048,6 +2067,16 @@ fn patch_settings_blocking(
     #[cfg(any(windows, target_os = "macos"))]
     if patch.get("tun_enabled").is_some() {
         return Err("TUN reset requires a checked device state".to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    if tun_start_guard.is_some()
+        && !app
+            .state::<CoreState>()
+            .0
+            .lock()
+            .is_ok_and(|core| core_manager::core::tun_manager::stopped_for_tun_reset(&core))
+    {
+        return Err("TUN reset requires a stopped core".to_owned());
     }
     let state = app.state::<SettingsState>();
     // Poison is recoverable for the same reason as in `save_settings`.
@@ -2230,7 +2259,7 @@ fn patch_settings_blocking(
         //
         // A non-null value is refused before any field is applied, so that a
         // rejected patch cannot leave half of it in memory. `null` is the
-        // explicit Restore Defaults reset and is applied here.
+        // stopped-startup rollback on Linux. Live resets use reset_hosted_tun.
         if let Some(v) = map.get("tun_enabled") {
             if !v.is_null() {
                 return Err(
@@ -2345,19 +2374,18 @@ fn patch_settings_blocking(
     persist_settings(app, &snapshot)?;
     *lock_guard = snapshot.clone();
     drop(lock_guard);
-    drop(runtime_config_guard);
-    if global_prefs_changed {
-        crate::prism::host::clear_combined_rebuild_confirmed();
-    }
-
-    // An explicit `tun_enabled: null` reset is durably stored now: the
-    // live TUN override an override script recorded described the
-    // preference being reset, so it is dropped with it.
+    // Retire the old override before a replacement can publish a new one.
     if patch
         .get("tun_enabled")
         .is_some_and(serde_json::Value::is_null)
     {
         core_manager::core::tun_manager::clear_live_tun_override();
+    }
+    drop(runtime_config_guard);
+    #[cfg(target_os = "linux")]
+    drop(tun_start_guard);
+    if global_prefs_changed {
+        crate::prism::host::clear_combined_rebuild_confirmed();
     }
 
     // Side effects run only after the new value is durably stored, and outside
@@ -4220,7 +4248,17 @@ mod tests {
         let path = directory.path().join("settings.json");
         let settings = Settings {
             schema_version: 1,
-            custom_args: vec!["--log-level".to_owned(), "debug".to_owned()],
+            custom_args: [
+                "-ext-ui",
+                " ",
+                "-m",
+                "--SECRET=x",
+                "--log-level",
+                "debug",
+                "-d",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
             ..Settings::default()
         };
         let migrated = migrate_settings(settings, &path);

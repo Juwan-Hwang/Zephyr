@@ -101,7 +101,9 @@ Open **Settings → Kernels** to compare the running kernel, profile override an
 
 The system proxy covers only applications that respect it. Managed TUN enables system-wide disconnect protection by default on Windows, macOS and Linux. `protect_during_disconnect: true` requires protection; `false` opts out. Failed verification blocks startup and downloads. Direct traffic stays blocked after the core or GUI exits. Confirm release in kernel status before uninstalling. This saves `false`.
 
-Windows and macOS use host protocol v11. Linux disconnect protection uses v12. Windows uses WFP. macOS requires the standard PF wildcard anchor and no pre-existing states. Linux needs nftables, cgroup v2, pkexec and a root-installed `/usr/libexec/zephyr-service` (included in deb/rpm, separate for AppImage). Install the kernel first and keep local console access. See the [local verification guide](bench/kernel/README.md) for coverage and handoff measurements.
+Windows and macOS use host protocol v11. Linux disconnect protection uses v12. On Windows, system-wide WFP protection belongs to the account that enabled it. The service trusts processes running under that account. The desktop confirmation dialog cannot prevent another program running as that user from releasing protection. Release it from that account before using managed TUN from another account. macOS requires the standard PF wildcard anchor and no pre-existing states. Linux needs nftables, cgroup v2, pkexec and a root-installed `/usr/libexec/zephyr-service` (included in deb/rpm, separate for AppImage). Install the kernel first and keep local console access. See the [local verification guide](bench/kernel/README.md) for coverage and handoff measurements.
+
+After a Linux Full upgrade, a local Mihomo build that differs from the pinned version can block startup with TUN enabled. Select Retry to confirm offline restoration of the bundled build and authorize its network capabilities. This may downgrade Mihomo. The original stays in `core/before-protected-tun-*/` and you do not need to release disconnect protection.
 
 ### Prism Engine
 

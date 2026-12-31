@@ -3,11 +3,10 @@
 
 ; Stop every core the Zephyr TUN service runs (src/service_mode.rs, crates/service)
 ; before files are replaced or removed, whichever way the installer was
-; started (the app's updater or a download). The service lets the accounts
-; that installed it send this control code without elevation (its security
-; descriptor grants them user-defined controls); for anyone else, or without
-; the service, sc.exe just fails and the result is ignored. The code matches
-; CONTROL_STOP_CORES in the service.
+; started (the app's updater or a download). This is best effort for older
+; services and elevated installers. Current services reserve cross-account
+; stops for administrators; closing the app releases its own pipe and core.
+; The code matches CONTROL_STOP_CORES in the service.
 !macro ZEPHYR_STOP_SERVICE_CORES
   nsExec::Exec '"$SYSDIR\sc.exe" control ZephyrService 128'
   Pop $R1

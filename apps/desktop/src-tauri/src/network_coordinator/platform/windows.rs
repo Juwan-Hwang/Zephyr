@@ -179,6 +179,7 @@ fn run_windows_watcher_loop_with_ready(
         return;
     };
 
+    let mut power = power::Watch::start();
     let mut backoff_secs: u64 = 2;
     while !shutdown.load(Ordering::Acquire) && !event_tx.is_closed() {
         let ctx_ptr = Box::into_raw(Box::new(CallbackContext {
@@ -227,6 +228,7 @@ fn run_windows_watcher_loop_with_ready(
             {
                 return;
             }
+            power.poll();
             backoff_secs = (backoff_secs * 2).min(30);
             continue;
         }
@@ -254,6 +256,7 @@ fn run_windows_watcher_loop_with_ready(
                 );
                 break;
             }
+            power.poll();
         }
 
         // SAFETY: `notify_handle` was returned by `NotifyUnicastIpAddressChange` above.
@@ -292,9 +295,7 @@ pub fn start_windows_listener(
     if let Err(e) = std::thread::Builder::new()
         .name("zephyr-win-net-watcher".to_owned())
         .spawn(move || {
-            let power = power::Registration::start();
             run_windows_watcher_loop(&event_tx, &shutdown, &shutdown_signal);
-            drop(power);
             if network::sleeping() {
                 network::power(false);
             }

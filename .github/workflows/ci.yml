@@ -52,6 +52,7 @@ jobs:
           python3 scripts/kernel_manifest.py fetch-host-extension "$ZEPHYR_RELEASE_DIR"
           python3 scripts/kernel_manifest.py fetch-host-xray "$ZEPHYR_RELEASE_DIR"
           python3 scripts/kernel_manifest.py fetch-host-mihomo "$ZEPHYR_RELEASE_DIR"
+          gzip -dc "$ZEPHYR_RELEASE_DIR"/mihomo-linux-*.gz > "$ZEPHYR_RELEASE_DIR/mihomo"
           cargo build --locked -p zephyr-kernel-install --features singbox -j 2 --example render_fixture
           export ZEPHYR_RENDER_FIXTURE="$PWD/target/debug/examples/render_fixture"
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="bash $PWD/bench/kernel/isolated.sh --install" \
@@ -64,15 +65,15 @@ jobs:
             recovery::bundled::image::tests::official_isolated_check \
             recovery::bundled::image::tests::official_bundled_replay \
             recovery::bundled::image::tests::official_resume_bundled_publication \
+            recovery::bundled::restore::tests::official_offline_restore_keeps_the_original_and_honors_stop \
             probe::check::tests::official_helper_check_binds_source_and_role \
             probe::check::tests::official_native_attachment_keeps_bytes_and_lease \
             probe::check::tests::official_managed_check_binds_build_profile_and_final_dependency \
             | tee "$RUNNER_TEMP/kernel-check.log"
-          grep -F 'test result: ok. 10 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/kernel-check.log"
+          grep -F 'test result: ok. 11 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/kernel-check.log"
           mkdir -m 700 "$ZEPHYR_SINGBOX_DIR"
           tar -xzf "$ZEPHYR_RELEASE_DIR"/sing-box-*-linux-*.tar.gz -C "$ZEPHYR_SINGBOX_DIR" \
             --strip-components=1 --wildcards --no-wildcards-match-slash '*/sing-box' '*/libcronet.so'
-          gzip -dc "$ZEPHYR_RELEASE_DIR"/mihomo-linux-*.gz > "$ZEPHYR_RELEASE_DIR/mihomo"
           ZEPHYR_BUNDLED_EXE="$ZEPHYR_RELEASE_DIR/mihomo" ZEPHYR_EXTENSION_EXE="$ZEPHYR_SINGBOX_DIR/sing-box" \
             cargo test --locked -p zephyr-service -j 2 --lib -- --ignored --exact --color never \
             build::tests::host_verifies_the_complete_official_build_and_rejects_a_changed_companion \
@@ -427,6 +428,7 @@ jobs:
             $out = "$env:RUNNER_TEMP\msi-$arch"
             New-Item -ItemType Directory -Force $out | Out-Null
             Set-Content "$out\placeholder.txt" "placeholder"
+            Set-Content "$out\service.txt" "service $arch"
             Push-Location $out
             try {
               & "$wix\candle.exe" -nologo -arch $arch -ext "$wix\WixUtilExtension.dll" $product $fragment
@@ -474,4 +476,5 @@ jobs:
               }
             }
             Write-Host "${arch}: fragment links and its actions are in order"
+            & ./scripts/verify-msi-service.ps1 -Package "$out\check.msi" -ExpectedHash (Get-FileHash "$out\service.txt").Hash
           }

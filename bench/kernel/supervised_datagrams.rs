@@ -48,6 +48,48 @@ async fn associate(mixed: u16) -> Result<TcpStream> {
     Ok(stream)
 }
 
+// The process monitor can briefly hold PrimaryPeer's nonblocking lock.
+// Keep the original read budget and never retry a malformed response.
+async fn read_rules<T, F: std::future::Future<Output = Option<T>>>(
+    mut read: impl FnMut(Instant) -> F,
+) -> Result<T> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for delay in [0, 5, 10, 20] {
+        if delay != 0 {
+            sleep(Duration::from_millis(delay)).await;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Some(value) = read(deadline).await {
+            return Ok(value);
+        }
+    }
+    Err("primary rules unavailable during the audit".into())
+}
+
+#[tokio::test]
+async fn rule_observation_retries_only_unavailable_reads_with_one_deadline() -> Result {
+    let mut deadlines = Vec::new();
+    let value = read_rules(|deadline| {
+        deadlines.push(deadline);
+        std::future::ready((deadlines.len() == 2).then_some(7))
+    })
+    .await?;
+    assert_eq!(value, 7);
+    deadlines.dedup();
+    assert_eq!(deadlines.len(), 1);
+    let mut attempts = 0;
+    let result = read_rules(|_| {
+        attempts += 1;
+        std::future::ready(None::<u64>)
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(attempts, 4);
+    Ok(())
+}
+
 impl Audit {
     pub(super) async fn new(peer: PrimaryPeer, targets: &Targets) -> Result<Self> {
         let mut sinks = Vec::new();
@@ -86,17 +128,19 @@ impl Audit {
     }
 
     async fn rejections(&self, targets: &Targets) -> Result<u64> {
-        let bytes = ready::read_primary(
-            &self.peer,
-            targets.control,
-            &targets.secret,
-            &ClashRequest::rules(),
-            64 * 1024,
-            Instant::now() + Duration::from_secs(2),
-            || self.peer.current(),
-        )
-        .await
-        .ok_or("missing primary rules")?;
+        let request = ClashRequest::rules();
+        let bytes = read_rules(|deadline| {
+            ready::read_primary(
+                &self.peer,
+                targets.control,
+                &targets.secret,
+                &request,
+                64 * 1024,
+                deadline,
+                || self.peer.current(),
+            )
+        })
+        .await?;
         let view: serde_json::Value = serde_json::from_slice(&bytes)?;
         let rule = &view["rules"][0];
         assert_eq!(rule["type"], "Network");

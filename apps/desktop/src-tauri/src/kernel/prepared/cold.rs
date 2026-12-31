@@ -229,14 +229,38 @@ pub(super) fn activation_stamp(
     )
 }
 
+// A published extension can outlive removal of a redundant override. Only
+// accept the old explicit stamp if inheritance independently authorizes the
+// very same host now. New plans and preference writes still use host_revision.
+pub(super) fn committed_revision(
+    settings: &Settings,
+    profile: &str,
+    choice: Option<KernelKind>,
+    target: KernelKind,
+    expected: Option<Revision>,
+) -> Option<Revision> {
+    let current = host_revision(settings, profile, choice, target)?;
+    if target != KernelKind::Mihomo
+        && choice.is_none()
+        && expected.is_some_and(|old| old != current)
+    {
+        let explicit = host_revision(settings, profile, Some(target), target)?;
+        if expected == Some(explicit) {
+            return Some(explicit);
+        }
+    }
+    Some(current)
+}
+
 pub(super) fn running_revision(
     settings: &Settings,
     profile: &str,
     choice: Option<KernelKind>,
     target: KernelKind,
     selection: Option<Revision>,
+    expected: Option<Revision>,
 ) -> Option<Revision> {
-    host_revision(settings, profile, choice, target)
+    committed_revision(settings, profile, choice, target, expected)
         .or_else(|| selection.and_then(|_| switch_to(settings, profile, choice, target)))
 }
 
@@ -268,6 +292,7 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
             choice,
             request.target,
             request.selection_revision,
+            request.host_revision,
         )
     };
     let stamp = match &request.input.selections {
@@ -533,11 +558,18 @@ fn policy(
                 if preparing {
                     preference::permitted(&guard, &profile, choice, commit, expected, target)
                 } else {
-                    host_revision(&guard, &profile, choice, target) == Some(commit.after)
+                    committed_revision(&guard, &profile, choice, target, Some(commit.after))
+                        == Some(commit.after)
                 }
             } else {
-                running_revision(&guard, &profile, choice, target, saved.selection_revision)
-                    == Some(expected)
+                running_revision(
+                    &guard,
+                    &profile,
+                    choice,
+                    target,
+                    saved.selection_revision,
+                    Some(expected),
+                ) == Some(expected)
             };
             drop(guard);
             if !authorized {
@@ -877,6 +909,32 @@ mod tests {
             Err(Issue::Unconfirmed)
         );
         assert_eq!(intended_mode(None, "mode: []"), Err(Issue::Unconfirmed));
+    }
+
+    #[test]
+    fn profile_kernel_only_a_committed_matching_host_survives_inheritance() {
+        let profile = "work.yaml";
+        let mut settings = Settings {
+            last_config: Some(profile.to_owned()),
+            ..Settings::default()
+        };
+        let pinned = fingerprint(&settings, profile, Some(NATIVE)).unwrap();
+        let resume = |s: &Settings| running_revision(s, profile, None, NATIVE, None, Some(pinned));
+        assert_eq!(resume(&settings), None);
+        settings.kernel.kind = NATIVE;
+        let inherited = fingerprint(&settings, profile, None).unwrap();
+        assert_ne!(pinned, inherited);
+        assert_eq!(resume(&settings), Some(pinned));
+        assert_eq!(
+            committed_revision(&settings, profile, None, NATIVE, None),
+            Some(inherited)
+        );
+        assert_ne!(
+            committed_revision(&settings, profile, Some(NATIVE), NATIVE, Some(inherited)),
+            Some(inherited)
+        );
+        settings.webrtc_leak_protection = !settings.webrtc_leak_protection;
+        assert_ne!(resume(&settings), Some(pinned));
     }
 
     #[test]

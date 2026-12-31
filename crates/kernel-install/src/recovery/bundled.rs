@@ -4,6 +4,8 @@
 #[cfg(target_os = "linux")]
 mod anonymous;
 mod check;
+#[cfg(target_os = "linux")]
+mod restore;
 #[cfg(all(target_os = "linux", feature = "singbox"))]
 pub use check::ProbeLaunch;
 pub use check::{BundledCheck, BundledDelivery};

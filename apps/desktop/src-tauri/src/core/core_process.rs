@@ -661,8 +661,10 @@ fn migrate_legacy_assets(app: &AppHandle, paths: &AppPaths) -> Result<(), String
                     None => continue,
                 };
 
-                // Skip run_config.yaml
-                if file_name.eq_ignore_ascii_case("run_config.yaml") {
+                // The service stays in its platform installation, never in core/.
+                if file_name.eq_ignore_ascii_case("run_config.yaml")
+                    || file_name.eq_ignore_ascii_case("zephyr-service.bin")
+                {
                     continue;
                 }
 
@@ -725,7 +727,9 @@ fn migrate_legacy_assets(app: &AppHandle, paths: &AppPaths) -> Result<(), String
             // runtime file: a case variant such as `RUN_CONFIG.YAML`
             // is an ordinary user profile and must be migrated like
             // any other.
-            if file_name == "run_config.yaml" {
+            if file_name == "run_config.yaml"
+                || file_name.eq_ignore_ascii_case("zephyr-service.bin")
+            {
                 continue;
             }
 
@@ -1325,6 +1329,50 @@ fn select_runtime_config(
 
 pub fn get_core_exe_path(app: &AppHandle) -> Result<PathBuf, String> {
     find_core_exe(&ensure_app_storage(app)?.core_dir)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn restore_protected_core(
+    app: &AppHandle,
+    current: impl Fn() -> bool,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
+    use zephyr_kernel_install::recovery::OrdinaryLaunch;
+
+    let home = resolve_app_paths(app).map_err(Error::other)?.core_dir;
+    let exe = find_core_exe(&home).map_err(Error::other)?;
+    let bundled = get_bundled_dir(app).ok_or(ErrorKind::NotFound)?;
+    let installed = OrdinaryLaunch::capture(&home, &exe)?;
+    let _start = CORE_START_LOCK
+        .try_lock()
+        .map_err(|_busy| ErrorKind::WouldBlock)?;
+    let idle = || {
+        current()
+            && app.state::<CoreState>().0.try_lock().is_ok_and(|core| {
+                core.process().is_none() && core.run_ref().is_none() && core.started_at().is_none()
+            })
+    };
+    if !idle() || crate::kernel::supervisor::linux::occupied(&exe, &home, None)? {
+        return Err(ErrorKind::WouldBlock.into());
+    }
+    installed.restore_pinned(&home, &exe, &bundled, |candidate| {
+        let accepted = app.dialog().message(
+            "Protected TUN needs the Mihomo build bundled with Zephyr. Restore it offline and authorize its network capabilities? This may downgrade Mihomo. The current executable will be kept in core/before-protected-tun-*/."
+        ).title("Zephyr").buttons(MessageDialogButtons::OkCancel).blocking_show();
+        if !accepted || !idle() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        OrdinaryLaunch::check_pinned(candidate.parent().ok_or(ErrorKind::InvalidInput)?, candidate)?;
+        let status = Command::new("/usr/bin/pkexec")
+            .args(["/usr/sbin/setcap", "cap_net_admin,cap_net_bind_service+ep"])
+            .arg(candidate)
+            .status()?;
+        if !status.success() || !crate::kernel::guard::needs_inspector(candidate) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }, idle)
 }
 
 #[cfg(target_os = "linux")]
@@ -2078,6 +2126,7 @@ async fn spawn_with_cache_retry(
     app_data_dir: &Path,
     attempted_log: &mut Option<PathBuf>,
     pool: Option<&zephyr_kernel_install::BundledPool>,
+    #[cfg(target_os = "linux")] allow_file_caps: bool,
 ) -> Result<(ManagedChild, Option<PathBuf>, output::Capture), String> {
     let kernel = Kernel::default();
     let spec = kernel
@@ -2091,6 +2140,10 @@ async fn spawn_with_cache_retry(
     // Picking the log file stats and creates files: do it, and open the file
     // for the command's output, on the blocking pool.
     let attach_log = |mut cmd: Command, log_suffix: &'static str| {
+        #[cfg(target_os = "linux")]
+        if !allow_file_caps {
+            crate::kernel::supervisor::linux::unprivileged(&mut cmd);
+        }
         let data_dir = app_data_dir.to_path_buf();
         async move {
             tokio::task::spawn_blocking(move || {
@@ -3485,6 +3538,9 @@ async fn start_core_locked(
     #[cfg(target_os = "linux")]
     let linux_tun = crate::kernel::guard::opens_device(&config_to_write)?;
     #[cfg(target_os = "linux")]
+    // The explicit permission retry opens TUN only after the new owner is verified.
+    let allow_file_caps = linux_tun || authorized.is_some();
+    #[cfg(target_os = "linux")]
     {
         let host = app.clone();
         let executable = exe_path.clone();
@@ -3493,7 +3549,7 @@ async fn start_core_locked(
             if linux_tun || guard::pending() {
                 guard::ensure_with(&host, linux_tun, false)?;
             }
-            if guard::needs_inspector(&executable) {
+            if allow_file_caps && guard::needs_inspector(&executable) {
                 guard::inspector_ready(false)?;
             }
             Ok::<_, &'static str>(())
@@ -4250,6 +4306,8 @@ async fn start_core_locked(
         &paths.app_data_dir,
         &mut attempted_log,
         pool.as_ref(),
+        #[cfg(target_os = "linux")]
+        allow_file_caps,
     )
     .await;
     let (child, log_path, capture) = match spawn_result {
