@@ -1283,6 +1283,25 @@
 
                             <div class="h-px bg-[var(--zephyr-bg-muted)]"></div>
 
+                            <!-- Receive official notices -->
+                            <div class="flex items-center justify-between">
+                                <div class="flex items-center gap-4">
+                                    <div class="text-[var(--text-secondary)]">
+                                        <svg aria-hidden="true" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+                                    </div>
+                                    <div>
+                                        <p id="setting-notices-enabled-title" class="text-sm font-semibold text-[var(--text-primary)]" data-i18n="receiveNotices">Receive official notices</p>
+                                        <p id="setting-notices-enabled-desc" class="text-2xs text-[var(--text-muted)]" data-i18n="receiveNoticesDesc">Occasionally fetch notices from the Zephyr project on GitHub, such as security reminders</p>
+                                    </div>
+                                </div>
+                                <label class="ios-switch">
+                                    <input type="checkbox" id="setting-notices-enabled" checked disabled aria-labelledby="setting-notices-enabled-title" aria-describedby="setting-notices-enabled-desc">
+                                    <span class="switch-slider"></span>
+                                </label>
+                            </div>
+
+                            <div class="h-px bg-[var(--zephyr-bg-muted)]"></div>
+
                             <!-- Config Folder (低权重链接行) -->
                             <div class="flex items-center justify-between">
                                 <div class="flex items-center gap-4">
