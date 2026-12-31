@@ -4,6 +4,71 @@ use super::supervisor::pool::PendingPool;
 use super::{control::ClashApi, preflight::CheckedConfig};
 use zephyr_kernel::{ClashRequest, Kernel, Platform, ReloadCause, ReloadPlan};
 
+/// All three PUT transports converge here before publishing their revision.
+/// Prism may call synchronously on a runtime thread, so isolate blocking HTTP.
+#[cfg(target_os = "linux")]
+pub(crate) fn confirm_device(
+    state: &crate::core_manager::CoreState,
+    port: u16,
+    secret: &str,
+    instance: Option<std::time::Instant>,
+    revision: Option<u64>,
+) -> bool {
+    if revision.is_none() || !super::guard::pending() {
+        return true;
+    }
+    let current = |core: &crate::core_manager::CoreData| {
+        instance.is_some()
+            && core.started_at() == instance
+            && core.last_port() == Some(port)
+            && core.last_secret() == secret
+            && core.accepts_revision(revision)
+            && !core.runtime_reload_unconfirmed()
+    };
+    let snapshot = || {
+        let core = state.0.lock().ok()?;
+        current(&core).then_some((core.run_ref()?, core.process()?.identity()?))
+    };
+    let bound = rebind_device(
+        snapshot,
+        || {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| crate::prism::pipeline::confirmed_tun_enabled(port, secret))
+                    .join()
+                    .ok()
+                    .flatten()
+            })
+        },
+        |enabled, (_, owner)| super::guard::sync_device(enabled, Some(owner)).is_ok(),
+    );
+    if !bound {
+        if let Ok(mut core) = state.0.lock() {
+            if current(&core) {
+                core.mark_runtime_reload_unconfirmed();
+            }
+        }
+    }
+    bound
+}
+
+#[cfg(target_os = "linux")]
+fn rebind_device<T: Copy + Eq>(
+    snapshot: impl Fn() -> Option<T>,
+    read: impl FnOnce() -> Option<bool>,
+    bind: impl FnOnce(bool, T) -> bool,
+) -> bool {
+    let Some(owner) = snapshot() else {
+        return false;
+    };
+    let actual = read();
+    // An unreadable device must not inherit the last interface exception.
+    snapshot() == Some(owner)
+        && bind(actual.unwrap_or(false), owner)
+        && actual.is_some()
+        && snapshot() == Some(owner)
+}
+
 #[cfg(any(windows, target_os = "macos", test))]
 fn ordinary_slot(core: &crate::core_manager::CoreData, endpoint: Option<(u16, &str)>) -> bool {
     if core.extension_session().is_some()
@@ -261,6 +326,44 @@ impl<'a> ReloadExecutor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn protected_reload_rebinds_even_when_enable_is_unchanged() {
+        use std::cell::Cell;
+        let generation = Cell::new(1);
+        let snapshot = || Some(generation.get());
+        let index = Cell::new(None);
+        for (enabled, fresh) in [(true, 5), (true, 9), (false, 0), (true, 12)] {
+            assert!(rebind_device(
+                snapshot,
+                || Some(enabled),
+                |active, owner| {
+                    assert_eq!(owner, 1);
+                    index.set(active.then_some(fresh));
+                    true
+                }
+            ));
+            assert_eq!(index.get(), enabled.then_some(fresh));
+        }
+        assert!(!rebind_device(snapshot, || Some(true), |_, _| false));
+        assert!(!rebind_device(
+            snapshot,
+            || None,
+            |active, _| {
+                assert!(!active);
+                true
+            }
+        ));
+        assert!(!rebind_device(
+            snapshot,
+            || {
+                generation.set(2);
+                Some(true)
+            },
+            |_, _| panic!("retired device")
+        ));
+    }
 
     #[test]
     fn ordinary_reload_cannot_open_a_device_through_overrides() -> Result<(), serde_yaml::Error> {

@@ -1257,16 +1257,18 @@ pub(crate) async fn update_config(
         candidate.set_projection(checked.into_projection());
         let app_for_confirmation = app.clone();
         let confirmation_secret = secret.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = crate::speed_test::confirm_listener(
+        let accepted = tokio::task::spawn_blocking(move || {
+            crate::speed_test::confirm_listener(
                 &app_for_confirmation,
                 candidate,
                 actual_port,
                 &confirmation_secret,
                 core_instance,
-            );
+            )
         })
-        .await;
+        .await
+        .unwrap_or(false);
+        reload_unconfirmed = !accepted;
     }
     let unknown = sent.as_ref().is_err_and(reload_may_still_land);
     if unknown {
@@ -1285,7 +1287,7 @@ pub(crate) async fn update_config(
     if reloaded || unknown {
         crate::speed_test::notify_reloaded(&app);
     }
-    if reloaded {
+    if reloaded && !reload_unconfirmed {
         crate::prism::spawn_runtime_dns_restore(&app);
     }
     // The core has answered the reload (or the request ended): a start may
@@ -1299,7 +1301,10 @@ pub(crate) async fn update_config(
     match sent {
         Ok(res) => {
             let status = res.status();
-            if status.is_success() {
+            if reload_unconfirmed {
+                hot_reload_message =
+                    "Reload confirmation failed; restart the core before retrying".to_owned();
+            } else if status.is_success() {
                 hot_reload_success = true;
                 // The listener the core reports after the reload: the run
                 // config can change after the transition guard is released

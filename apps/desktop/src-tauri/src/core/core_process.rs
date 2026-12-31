@@ -4251,7 +4251,8 @@ async fn start_core_locked(
     if linux_tun && crate::kernel::guard::pending() {
         let owner = child.identity();
         if !matches!(
-            tokio::task::spawn_blocking(move || crate::kernel::guard::attach(owner)).await,
+            tokio::task::spawn_blocking(move || crate::kernel::guard::sync_device(true, owner))
+                .await,
             Ok(Ok(()))
         ) {
             let _terminated =

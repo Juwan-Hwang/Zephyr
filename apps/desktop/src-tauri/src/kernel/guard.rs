@@ -160,17 +160,22 @@ mod platform {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use platform::attach;
-
-#[cfg(target_os = "linux")]
-pub(crate) fn detach() -> Result<(), &'static str> {
+pub(crate) fn sync_device(
+    enabled: bool,
+    owner: Option<super::supervisor::OwnedPid>,
+) -> Result<(), &'static str> {
     let _lock = SERIAL.lock().map_err(|_lock| UNAVAILABLE)?;
-    if armed() {
-        // Retain the drop policy even though the core may keep running.
-        platform::request(GuardAction::Arm).map_err(|_host| UNAVAILABLE)?;
-        verify()?;
+    if !armed() {
+        return Err(UNAVAILABLE);
     }
-    Ok(())
+    // Never reuse a cached interface index. Even a same-name TUN may have
+    // been replaced by the PUT. Arm removes the exception but keeps the block.
+    if enabled {
+        platform::attach(owner)?;
+    } else {
+        platform::request(GuardAction::Arm).map_err(|_host| UNAVAILABLE)?;
+    }
+    verify()
 }
 
 #[cfg(target_os = "linux")]
@@ -286,9 +291,6 @@ mod platform {
     pub(crate) fn attach(
         owner: Option<crate::kernel::supervisor::OwnedPid>,
     ) -> Result<(), &'static str> {
-        if !super::pending() {
-            return Ok(());
-        }
         let process = owner.ok_or(UNAVAILABLE)?;
         exchange(LinuxGuard::Attach {
             pid: process.pid,

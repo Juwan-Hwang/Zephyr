@@ -177,7 +177,23 @@ pub(crate) async fn reset_hosted_tun(
 fn acknowledged_tun(
     state: &super::CoreState,
     expected: crate::kernel::state::RunRef,
-    read: impl FnOnce() -> Option<bool>,
+    read: impl FnMut() -> Option<bool>,
+) -> Result<Option<bool>, String> {
+    #[cfg(target_os = "linux")]
+    let bind = crate::kernel::guard::pending().then_some(crate::kernel::guard::sync_device);
+    #[cfg(not(target_os = "linux"))]
+    let bind =
+        None::<fn(bool, Option<crate::kernel::supervisor::OwnedPid>) -> Result<(), &'static str>>;
+    confirm_tun_patch(state, expected, read, bind)
+}
+
+fn confirm_tun_patch(
+    state: &super::CoreState,
+    expected: crate::kernel::state::RunRef,
+    mut read: impl FnMut() -> Option<bool>,
+    bind: Option<
+        impl FnOnce(bool, Option<crate::kernel::supervisor::OwnedPid>) -> Result<(), &'static str>,
+    >,
 ) -> Result<Option<bool>, String> {
     let publish = |value| {
         let mut core = crate::backend_event::lock_best_effort(&state.0);
@@ -191,7 +207,28 @@ fn acknowledged_tun(
         Ok::<_, &str>(())
     };
     publish(None)?;
-    let actual = read();
+    let mut actual = read();
+    if let Some(bind) = bind {
+        // A controller observation alone cannot confirm protected traffic.
+        // Complete the retry here even if the originating WebView has gone.
+        actual = actual.or_else(read);
+        let owner = {
+            let core = crate::backend_event::lock_best_effort(&state.0);
+            if core.run_ref() != Some(expected) {
+                return Err(TUN_RETIRED.to_owned());
+            }
+            core.process()
+                .and_then(crate::kernel::supervisor::ManagedChild::identity)
+        };
+        if bind(actual.unwrap_or(false), owner).is_err() || actual.is_none() {
+            let mut core = crate::backend_event::lock_best_effort(&state.0);
+            if core.run_ref() != Some(expected) {
+                return Err(TUN_RETIRED.to_owned());
+            }
+            core.mark_runtime_reload_unconfirmed();
+            return Err(TUN_UNKNOWN.to_owned());
+        }
+    }
     if actual.is_some() {
         publish(actual)?;
     }
@@ -213,7 +250,11 @@ fn send_tun_patch(
         .ok_or(TUN_RETIRED)?;
     match writer.send(&request, Duration::from_secs(5)) {
         Ok((status, _body)) if status.is_success() => {
-            acknowledged_tun(state, expected, || read_runtime_tun(writer))
+            let result = acknowledged_tun(state, expected, || read_runtime_tun(writer));
+            if result.as_ref().is_err_and(|error| error == TUN_UNKNOWN) {
+                on_unconfirmed();
+            }
+            result
         }
         Ok((_status, _body)) => Err(TUN_REFUSED.to_owned()),
         Err(DispatchError::Unsent) => Err(TUN_RETIRED.to_owned()),
@@ -254,15 +295,6 @@ pub(crate) async fn apply_runtime_tun(
         });
         if result.is_ok() || result.as_ref().is_err_and(|error| error == TUN_UNKNOWN) {
             schedule_tun_refresh(host);
-        }
-        #[cfg(target_os = "linux")]
-        if result == Ok(Some(true)) {
-            let owner = crate::backend_event::lock_best_effort(&state.0)
-                .process()
-                .and_then(crate::kernel::supervisor::ManagedChild::identity);
-            crate::kernel::guard::attach(owner)?;
-        } else if result == Ok(Some(false)) {
-            crate::kernel::guard::detach()?;
         }
         result
     })
@@ -1241,6 +1273,38 @@ mod tests {
     }
 
     #[test]
+    fn protected_patch_retries_readback_and_never_publishes_an_unbound_device() {
+        let mut core = super::super::CoreData::new();
+        core.set_confirmed_runtime_config(Some("tun: {enable: false}".to_owned()));
+        let run = core.run_ref().unwrap();
+        let state = super::super::CoreState(std::sync::Mutex::new(core));
+        let mut reads = [None, Some(true)].into_iter();
+        let result = confirm_tun_patch(
+            &state,
+            run,
+            || reads.next().unwrap(),
+            Some(|enabled: bool, _| {
+                assert!(enabled);
+                assert_eq!(
+                    state
+                        .0
+                        .lock()
+                        .unwrap()
+                        .runtime_facts()
+                        .tun_enabled
+                        .confirmed(),
+                    None
+                );
+                Ok(())
+            }),
+        );
+        assert_eq!(result, Ok(Some(true)));
+        let result = confirm_tun_patch(&state, run, || Some(true), Some(|_, _| Err("attach")));
+        assert_eq!(result.unwrap_err(), TUN_UNKNOWN);
+        assert!(state.0.lock().unwrap().runtime_reload_unconfirmed());
+    }
+
+    #[test]
     fn acknowledged_tun_hides_prior_facts_until_native_readback() {
         use crate::tray::TrayTun;
         use zephyr_kernel::control::{Fact, RuntimeFacts};
@@ -1266,14 +1330,19 @@ mod tests {
             assert_eq!(facts(), value.map_or(Fact::Unknown, Fact::Kernel));
             assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
         }
-        let retired = acknowledged_tun(&state, run, || {
-            state
-                .0
-                .lock()
-                .unwrap()
-                .set_confirmed_runtime_config(Some("rules: []".to_owned()));
-            Some(true)
-        });
+        let retired = confirm_tun_patch(
+            &state,
+            run,
+            || {
+                state
+                    .0
+                    .lock()
+                    .unwrap()
+                    .set_confirmed_runtime_config(Some("rules: []".to_owned()));
+                Some(true)
+            },
+            Some(|_, _| panic!("retired owner")),
+        );
         assert_eq!(retired.unwrap_err(), TUN_RETIRED);
         assert_eq!(tray(), TrayTun::Running);
         assert!(state
@@ -2329,26 +2398,26 @@ pub(crate) async fn record_tun_enabled(
         }
         return commands::write_bundled(app, window, expected, UNKNOWN, move |host, writer| {
             require_inline_tun()?;
-            let actual = read_runtime_tun(writer).ok_or(UNKNOWN)?;
+            let state = host.state::<super::CoreState>();
+            let run = {
+                let core = crate::backend_event::lock_best_effort(&state.0);
+                require_current_tun_record(&core, expected_instance, enable)?;
+                core.run_ref().ok_or(TUN_RETIRED)?
+            };
+            let observed = acknowledged_tun(&state, run, || read_runtime_tun(writer));
+            schedule_tun_refresh(host);
+            let actual = observed?.ok_or(UNKNOWN)?;
             let _cleanup = super::core_process::RUN_CONFIG_CLEANUP_LOCK
                 .lock()
                 .map_err(|_lock| UNKNOWN)?;
             if !writer.current() {
                 return Err(TUN_RETIRED.to_owned());
             }
-            let state = host.state::<super::CoreState>();
-            let mut core = crate::backend_event::lock_best_effort(&state.0);
+            let core = crate::backend_event::lock_best_effort(&state.0);
             require_current_tun_record(&core, expected_instance, enable)?;
-            if core.last_port().is_none() {
+            if core.last_port().is_none() || core.run_ref() != Some(run) {
                 return Err(TUN_RETIRED.to_owned());
             }
-            // The kernel already confirmed this value. A later disk error
-            // must not make the original YAML authoritative for wake checks.
-            core.applied
-                .as_mut()
-                .ok_or(TUN_RETIRED)?
-                .record_tun_patch(Some(actual));
-            schedule_tun_refresh(host);
             if actual != enable {
                 return Err(UNKNOWN.to_owned());
             }

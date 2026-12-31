@@ -966,6 +966,10 @@ pub fn confirm_listener(
         }
         core.speed_test_listener().cloned()
     };
+    #[cfg(target_os = "linux")]
+    if !crate::kernel::reload::confirm_device(&state, port, secret, instance, candidate.revision) {
+        return false;
+    }
     let group_owned = candidate.group_owned;
     let confirmed = candidate.listener.and_then(|listener| {
         for attempt in 0..3 {

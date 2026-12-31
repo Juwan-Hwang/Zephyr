@@ -376,7 +376,14 @@ mod tests {
         install(Some(id))?;
         send(true);
         ip("link del wan")?;
-        assert_ne!(link()?, id);
+        let replacement = link()?;
+        assert_ne!(replacement, id);
+        send(false);
+        install(Some(replacement))?;
+        send(true);
+        install(None)?;
+        send(false);
+        install(Some(id))?;
         send(false);
         let pid = std::process::id().to_string();
         fs::write(Path::new(GROUP).join("cgroup.procs"), &pid)?;
