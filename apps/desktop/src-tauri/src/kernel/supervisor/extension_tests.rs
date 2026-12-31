@@ -1244,10 +1244,24 @@ fn check_managed_foreground(
     Ok(sample)
 }
 
+fn restore_evidence(
+    core: &crate::core_manager::CoreData,
+    run: RunRef,
+) -> Result<Option<bool>, crate::kernel::prepared::Issue> {
+    let expected = serde_json::from_value(serde_json::to_value(run).unwrap()).unwrap();
+    crate::kernel::prepared::native::startup::restore_tun(core, &expected)
+}
+
 fn check_native_handoff(
     state: &std::sync::Mutex<crate::core_manager::CoreData>,
     previous: &super::foreground::Capture,
 ) -> super::observe::ExtensionWake {
+    let native = state.lock().unwrap();
+    assert_eq!(
+        restore_evidence(&native, native.run_ref().unwrap()),
+        Err(crate::kernel::prepared::Issue::Unconfirmed)
+    );
+    drop(native);
     let wake =
         super::observe::ExtensionWake::capture(&state.lock().unwrap(), super::network::revision())
             .unwrap();
@@ -1274,6 +1288,15 @@ fn check_managed_publication(
     use crate::core_manager::core::session::Mode;
     let mut active = state.lock().unwrap();
     assert_eq!(active.run_ref(), Some(first_run));
+    assert_eq!(restore_evidence(&active, first_run), Ok(Some(false)));
+    let different = RunRef {
+        apply: first_run.apply + 1,
+        ..first_run
+    };
+    assert_eq!(
+        restore_evidence(&active, different),
+        Err(crate::kernel::prepared::Issue::Stale)
+    );
     assert!(active.native_session().is_none());
     let policy =
         crate::kernel::providers::Policy::session_fixture(&active, "fixture".into()).unwrap();

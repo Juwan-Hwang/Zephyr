@@ -287,9 +287,12 @@ pub(crate) async fn release_disconnect_requirement(
 
 fn save_automatic(
     current: &mut crate::Settings,
+    running_without_device: bool,
     persist: impl FnOnce(&crate::Settings) -> Result<(), String>,
 ) -> Result<(), &'static str> {
-    if current.protect_during_disconnect != Some(false) {
+    if current.protect_during_disconnect != Some(false)
+        || (running_without_device && current.tun_enabled == Some(true))
+    {
         return Err(guard::UNAVAILABLE);
     }
     let mut next = current.clone();
@@ -297,6 +300,54 @@ fn save_automatic(
     persist(&next).map_err(|_io| guard::UNAVAILABLE)?;
     *current = next;
     Ok(())
+}
+
+// Only for restoring the automatic policy. An ordinary audited delivery is
+// evidence about this launch, not a system-wide observation of TUN state.
+pub(in crate::kernel) fn restore_tun(
+    core: &crate::core_manager::CoreData,
+    expected: &crate::kernel::commands::ExpectedRun,
+) -> Result<Option<bool>, super::Issue> {
+    use super::Issue;
+    use crate::kernel::commands::SessionHint;
+    if !matches!(SessionHint::sample(core), Some(SessionHint::Active { run }) if expected.matches(run))
+    {
+        return Err(Issue::Stale);
+    }
+    let published = core.runtime_facts().tun_enabled;
+    let Some(session) = core.extension_session() else {
+        return Ok(published.confirmed());
+    };
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    if let crate::core_manager::core::session::Mode::Managed {
+        binding, audited, ..
+    } = &session.mode
+    {
+        use zephyr_kernel::control::Fact;
+        if core.kernel() != zephyr_kernel::KernelKind::SingBox
+            || *binding.build != audited.build().identity
+            || session.owner.run.durable().ok() != Some(session.snapshot.run)
+            || !core
+                .process()
+                .is_some_and(|child| child.managed_current(session.owner, audited))
+        {
+            return Err(Issue::Stale);
+        }
+        if !binding.elevated
+            && published == Fact::Expected(false)
+            && audited.private_tun().is_none()
+            && audited.loopback_bindings().is_some()
+        {
+            return Ok(Some(false));
+        }
+        if binding.elevated
+            && published == Fact::Observed(true)
+            && crate::kernel::providers::hosted_tun(audited).is_some()
+        {
+            return Ok(Some(true));
+        }
+    }
+    Err(Issue::Unconfirmed)
 }
 
 #[tauri::command]
@@ -337,23 +388,25 @@ pub(crate) async fn restore_disconnect_protection(
                     .try_lock()
                     .is_ok_and(|s| s.protect_during_disconnect == Some(false))
             {
-                return false;
+                return Err(Issue::Stale);
             }
-            let Ok(core) = state.0.try_lock() else {
-                return false;
-            };
+            let core = state.0.try_lock().map_err(|_busy| Issue::Busy)?;
             if core.instance_revision() != expected_instance {
-                return false;
+                return Err(Issue::Stale);
             }
-            match (&run, SessionHint::sample(&core)) {
-                (None, Some(SessionHint::Stopped)) => {
-                    core.last_port().is_none() && core.extension_session().is_none()
-                }
-                (Some(expected), Some(SessionHint::Active { run: live })) => expected.matches(live),
-                _ => false,
+            if let Some(expected) = &run {
+                return restore_tun(&core, expected);
             }
+            if SessionHint::sample(&core) != Some(SessionHint::Stopped)
+                || core.last_port().is_some()
+                || core.extension_session().is_some()
+            {
+                return Err(Issue::Stale);
+            }
+            Ok(None)
         };
-        if !current() || (run.is_none() && !stopped_reset_allowed(&app)) {
+        let published = current()?;
+        if run.is_none() && !stopped_reset_allowed(&app) {
             return Err(Issue::Stale);
         }
         let mut device = None;
@@ -364,7 +417,6 @@ pub(crate) async fn restore_disconnect_protection(
             let child = core.process().ok_or(Issue::Stale)?;
             let peer = child.primary_peer(core.run_ref().ok_or(Issue::Stale)?);
             let owner = child.identity().ok_or(Issue::Stale)?;
-            let published = core.runtime_facts().tun_enabled.confirmed();
             #[cfg(target_os = "linux")]
             let controller = core
                 .extension_session()
@@ -384,7 +436,7 @@ pub(crate) async fn restore_disconnect_protection(
             };
             #[cfg(not(target_os = "linux"))]
             let observed = published;
-            if observed.ok_or(Issue::Unavailable)? {
+            if observed.ok_or(Issue::Unconfirmed)? {
                 if !peer.current() {
                     return Err(Issue::Stale);
                 }
@@ -410,21 +462,26 @@ pub(crate) async fn restore_disconnect_protection(
                 cfg!(target_os = "linux")
             }
         };
-        guard::restore_automatic(&app, device, current, confirm, || {
-            let mut policy = settings.0.try_lock().map_err(|_busy| guard::UNAVAILABLE)?;
-            if run.is_some() && device.is_none() && policy.tun_enabled == Some(true) {
-                return Err(guard::UNAVAILABLE);
-            }
-            save_automatic(&mut policy, |next| crate::persist_settings(&app, next))?;
-            let blocked = run.is_none() && policy.requires_system_guard();
-            drop(policy);
-            if blocked {
-                app.state::<Startup>()
-                    .0
-                    .send_replace(Status::ProtectionUnavailable);
-            }
-            Ok(())
-        })
+        guard::restore_automatic(
+            &app,
+            device,
+            || current() == Ok(published),
+            confirm,
+            || {
+                let mut policy = settings.0.try_lock().map_err(|_busy| guard::UNAVAILABLE)?;
+                save_automatic(&mut policy, run.is_some() && device.is_none(), |next| {
+                    crate::persist_settings(&app, next)
+                })?;
+                let blocked = run.is_none() && policy.requires_system_guard();
+                drop(policy);
+                if blocked {
+                    app.state::<Startup>()
+                        .0
+                        .send_replace(Status::ProtectionUnavailable);
+                }
+                Ok(())
+            },
+        )
         .map_err(|_error| Issue::Unavailable)
     })
     .await
@@ -1467,6 +1524,51 @@ mod tests {
     }
 
     #[test]
+    fn automatic_restore_without_device_never_authorizes_a_host() {
+        let mut settings = crate::Settings {
+            tun_enabled: Some(false),
+            protect_during_disconnect: Some(false),
+            ..Default::default()
+        };
+        guard::restore_checked(
+            false,
+            || true,
+            || panic!("unexpected host authorization"),
+            || save_automatic(&mut settings, true, |_| Ok(())),
+        )
+        .unwrap();
+        assert_eq!(settings.protect_during_disconnect, None);
+        assert!(!settings.requires_system_guard());
+        assert!(
+            guard::restore_checked(false, || false, || panic!("stale"), || panic!("write"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn automatic_restore_requires_verified_device_and_same_generation() {
+        let current = std::cell::Cell::new(true);
+        assert!(guard::restore_checked(
+            true,
+            || current.get(),
+            || Err(guard::UNAVAILABLE),
+            || panic!("unverified")
+        )
+        .is_err());
+        assert!(guard::restore_checked(
+            true,
+            || current.get(),
+            || {
+                current.set(false);
+                Ok(())
+            },
+            || panic!("replaced")
+        )
+        .is_err());
+        assert!(!current.get());
+    }
+
+    #[test]
     fn automatic_protection_survives_reopen_and_failed_writes_do_not_publish() {
         let gate = Startup::default();
         gate.0.send_replace(Status::Stopped);
@@ -1480,11 +1582,12 @@ mod tests {
         };
         settings = reopen(&settings);
         assert!(!settings.requires_system_guard());
-        assert!(save_automatic(&mut settings, |_| Err("io".to_owned())).is_err());
+        assert!(save_automatic(&mut settings, true, |_| panic!("TUN requested")).is_err());
+        assert!(save_automatic(&mut settings, false, |_| Err("io".to_owned())).is_err());
         assert_eq!(settings.protect_during_disconnect, Some(false));
-        save_automatic(&mut settings, |_| Ok(())).unwrap();
+        save_automatic(&mut settings, false, |_| Ok(())).unwrap();
         assert!(reopen(&settings).requires_system_guard());
-        assert!(save_automatic(&mut settings, |_| panic!("stale")).is_err());
+        assert!(save_automatic(&mut settings, false, |_| panic!("stale")).is_err());
     }
 
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]

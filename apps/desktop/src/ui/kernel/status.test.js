@@ -63,6 +63,23 @@ it('distinguishes a blocked start from an unsupported feature and never infers s
     expect(document.body.textContent).toBe(translations.zh.stateOn);
 });
 
+it('requires a confirmed stop for sessions without device evidence', () => {
+    document.body.innerHTML = '<dl id="kernel-status"><dd data-kernel-status="protection"></dd><dd><button id="kernel-release-guard"></button></dd></dl>';
+    const button = document.querySelector('button');
+    const disabled = { ...live, disconnectProtection: 'disabled' };
+    setLanguage('en');
+    initKernelStatus();
+    for (const extra of [{ native: true }, { runtimeUnconfirmed: true }, { caps: { control: 'LocalRpc' } }]) {
+        appStore.set('kernelInfo', { ...disabled, ...extra });
+        expect(button.hidden).toBe(true);
+        expect(document.body.textContent).toContain(translations.en.kernelProtectionStopFirst);
+    }
+    appStore.set('kernelInfo', { ...disabled, run: null, evidence: { level: 'stopped' } });
+    expect(button.hidden).toBe(false);
+    expect(button.textContent).toBe(translations.en.kernelProtectionRestore);
+    expect(document.body.textContent).not.toContain(translations.en.kernelProtectionStopFirst);
+});
+
 it('only refreshes protection after a single native confirmation', async () => {
     const client = await import('../../kernel-client.js');
     vi.mocked(client.releaseDisconnectRequirement).mockResolvedValueOnce(false).mockResolvedValueOnce(true);

@@ -130,29 +130,50 @@ pub(crate) fn restore_automatic(
     commit: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let _lock = SERIAL.lock().map_err(|_lock| UNAVAILABLE)?;
-    if pending() || marker(app)?.try_exists().map_err(|_io| UNAVAILABLE)? || !current() {
+    if pending() || marker(app)?.try_exists().map_err(|_io| UNAVAILABLE)? {
         return Err(UNAVAILABLE);
     }
-    if device.is_none() {
-        return commit();
-    }
-    checked_host(true, &current, platform::ready)?;
-    STATE.store(PENDING, Ordering::Release);
-    let result = install_block(app).and_then(|()| {
+    let mut started = false;
+    let protect = || {
+        checked_host(true, &current, platform::ready)?;
+        started = true;
+        STATE.store(PENDING, Ordering::Release);
+        install_block(app)?;
         #[cfg(target_os = "linux")]
         platform::attach(device)?;
         // On hosted platforms the pinned tunnel observation also attaches it.
-        if !confirm() || platform::request(GuardAction::Verify).is_err() || !current() {
+        if !confirm() || platform::request(GuardAction::Verify).is_err() {
             return Err(UNAVAILABLE);
         }
-        commit()
-    });
-    if result.is_ok() {
-        STATE.store(ACTIVE, Ordering::Release);
-    } else {
-        release_locked(app, false)?;
+        Ok(())
+    };
+    let result = restore_checked(device.is_some(), &current, protect, commit);
+    if started {
+        if result.is_ok() {
+            STATE.store(ACTIVE, Ordering::Release);
+        } else {
+            release_locked(app, false)?;
+        }
     }
     result
+}
+
+pub(super) fn restore_checked(
+    has_device: bool,
+    current: impl Fn() -> bool,
+    protect: impl FnOnce() -> Result<(), &'static str>,
+    commit: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if !current() {
+        return Err(UNAVAILABLE);
+    }
+    if has_device {
+        protect()?;
+        if !current() {
+            return Err(UNAVAILABLE);
+        }
+    }
+    commit()
 }
 
 pub(crate) fn verify() -> Result<(), &'static str> {

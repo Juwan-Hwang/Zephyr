@@ -1,6 +1,6 @@
 // @ts-check
 import { t } from '../../i18n.js';
-import { validRun } from '../../kernel-client/session.js';
+import { confirmedStopped, validRun } from '../../kernel-client/session.js';
 import { appStore } from '../state.js';
 import { Bus, Events } from '../events.js';
 import { showNotification } from '../notifications.js';
@@ -64,8 +64,8 @@ export function initKernelStatus() {
             }
             if (!await client.releaseDisconnectRequirement(appStore.get('currentLang'))) return;
             await client.refreshKernelSession();
-        } catch {
-            showNotification(t('kernelExtOperationError'), 'error');
+        } catch (error) {
+            showNotification(t(restore && error === 'unconfirmed' ? 'kernelProtectionStopFirst' : 'kernelExtOperationError'), 'error');
         } finally {
             release.disabled = false;
         }
@@ -73,9 +73,12 @@ export function initKernelStatus() {
     release?.addEventListener('click', onRelease);
     const render = () => {
         const info = appStore.get('kernelInfo');
+        const restoring = info?.disconnectProtection === 'disabled';
+        const stopFirst = restoring && !confirmedStopped(info) && (!validRun(info.run)
+            || info.runtimeUnconfirmed || info.native || info.caps?.control === 'LocalRpc');
         if (release instanceof HTMLButtonElement) {
-            const key = info?.disconnectProtection === 'disabled' ? 'kernelProtectionRestore' : 'kernelProtectionRelease';
-            release.hidden = !['system', 'required_unavailable', 'disabled'].includes(info?.disconnectProtection);
+            const key = restoring ? 'kernelProtectionRestore' : 'kernelProtectionRelease';
+            release.hidden = stopFirst || !['system', 'required_unavailable', 'disabled'].includes(info?.disconnectProtection);
             release.dataset.i18n = key;
             release.textContent = t(key);
         }
@@ -83,7 +86,8 @@ export function initKernelStatus() {
             : info?.disconnectProtection === 'system' ? t('stateOn')
             : info?.disconnectProtection === 'automatic' ? t('kernelProtectionAuto')
             : info?.disconnectProtection === 'app_requests' ? t('kernelProtectionRequests')
-            : info?.disconnectProtection === 'disabled' ? t('stateOff')
+            : stopFirst ? [t('stateOff'), t('kernelProtectionStopFirst')].join(' · ')
+            : restoring ? t('stateOff')
             : info?.disconnectProtection === 'unsupported' ? t('kernelProtectionUnsupported') : t('kernelUnconfirmed');
         const status = { ...kernelStatus(info), protection };
         for (const [field, value] of Object.entries(status)) {
