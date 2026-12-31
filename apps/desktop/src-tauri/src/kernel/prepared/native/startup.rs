@@ -17,6 +17,7 @@ enum Status {
     Extension,
     Stopped,
     Publication,
+    HostRequired(u64, [u8; 16]),
     Repair,
     ProtectionUnavailable,
 }
@@ -93,15 +94,25 @@ pub(crate) fn begin(app: &AppHandle, settings_authoritative: bool) {
             .send_replace(Status::ProtectionUnavailable);
         return;
     }
-    start_reconciliation(app, settings_authoritative, user_stop_count());
+    start_reconciliation(app, settings_authoritative, user_stop_count(), None);
 }
 
-fn start_reconciliation(app: &AppHandle, settings_authoritative: bool, stop_epoch: u64) {
+fn start_reconciliation(
+    app: &AppHandle,
+    settings_authoritative: bool,
+    stop_epoch: u64,
+    expected: Option<Journal>,
+) {
     let handle = app.clone();
     let worker = app.clone();
     tauri::async_runtime::spawn(async move {
         let task = tokio::task::spawn_blocking(move || {
-            reconcile(&worker, stop_epoch, settings_authoritative)
+            reconcile(
+                &worker,
+                stop_epoch,
+                settings_authoritative,
+                expected.as_ref(),
+            )
         });
         let status = match task.await {
             Ok(Ok(status)) => status,
@@ -186,7 +197,7 @@ pub(crate) async fn release_disconnect_requirement(
             .release_requirement(&mut current, |next| crate::persist_settings(&app, next))?;
         drop(current);
         drop(picker);
-        start_reconciliation(&app, true, stop);
+        start_reconciliation(&app, true, stop, None);
         Ok(true)
     })
     .await
@@ -218,7 +229,10 @@ async fn settled(mut rx: watch::Receiver<Status>, scheduler: bool) -> bool {
                 && (!scheduler
                     || !matches!(
                         state,
-                        Status::Repair | Status::Publication | Status::ProtectionUnavailable
+                        Status::Repair
+                            | Status::Publication
+                            | Status::HostRequired(..)
+                            | Status::ProtectionUnavailable
                     ))
         })
         .await;
@@ -228,6 +242,7 @@ async fn settled(mut rx: watch::Receiver<Status>, scheduler: bool) -> bool {
 
 const BLOCKED: &str = "Kernel requires a prepared handoff or recovery";
 const PUBLICATION_BLOCKED: &str = "KERNEL_PUBLICATION_BLOCKED";
+const HOST_REQUIRED: &str = "KERNEL_TUN_AUTH_REQUIRED";
 
 pub(crate) async fn wait_for_ordinary(app: &AppHandle) -> Result<(), String> {
     let gate = app.state::<Startup>();
@@ -237,6 +252,8 @@ pub(crate) async fn wait_for_ordinary(app: &AppHandle) -> Result<(), String> {
         Err(PROTECTION_UNAVAILABLE.to_owned())
     } else if *gate.0.borrow() == Status::Publication {
         Err(PUBLICATION_BLOCKED.to_owned())
+    } else if matches!(*gate.0.borrow(), Status::HostRequired(..)) {
+        Err(HOST_REQUIRED.to_owned())
     } else {
         Err(BLOCKED.to_owned())
     }
@@ -373,15 +390,121 @@ fn open(home: &Path) -> Result<Option<(Store, Journal)>, Failure> {
     Err(Failure::Frozen)
 }
 
+// A desktop grant ends with its GUI process. Only an already verified
+// elevated binding can pause reconciliation here, before any retry charge.
+fn host_gate(journal: &Journal, authorized: bool) -> Option<Status> {
+    if !cfg!(target_os = "macos") || authorized {
+        return None;
+    }
+    let target = journal.active()?.change.target;
+    Some(Status::HostRequired(journal.revision(), target.id))
+}
+
+fn pending_host(app: &AppHandle, stop: u64, status: Status) -> Result<Journal, String> {
+    require_network(app)?;
+    super::admission::desktop(app).map_err(|_guard| HOST_REQUIRED)?;
+    let home = install::root(app).map_err(|_paths| HOST_REQUIRED)?;
+    let mut store = Store::existing(&home)
+        .map_err(|_io| HOST_REQUIRED)?
+        .ok_or(HOST_REQUIRED)?;
+    store.require_retired().map_err(|_live| HOST_REQUIRED)?;
+    let journal = store.reconcile_stop().map_err(|_io| HOST_REQUIRED)?;
+    if journal.resume() == Resume::Stopped {
+        app.state::<Startup>().0.send_if_modified(|current| {
+            if *current != status {
+                return false;
+            }
+            *current = Status::Stopped;
+            true
+        });
+        return Err(BLOCKED.to_owned());
+    }
+    let slot = app.state::<super::CoreState>();
+    let core = slot.0.lock().map_err(|_lock| HOST_REQUIRED)?;
+    if core.instance_revision() != 0
+        || core.process().is_some()
+        || core.run_ref().is_some()
+        || core.started_at().is_some()
+        || core.runtime_reload_unconfirmed()
+    {
+        return Err(HOST_REQUIRED.to_owned());
+    }
+    drop(core);
+    if host_gate(&journal, false) != Some(status)
+        || *app.state::<Startup>().0.borrow() != status
+        || user_stopped_since(stop)
+        || store.stop_requested().map_err(|_io| HOST_REQUIRED)?
+    {
+        return Err(HOST_REQUIRED.to_owned());
+    }
+    Ok(journal)
+}
+
+pub(crate) async fn retry_host(
+    window: &tauri::WebviewWindow,
+    app: &AppHandle,
+    stop: u64,
+) -> Result<bool, String> {
+    let gate = app.state::<Startup>();
+    let status = *gate.0.borrow();
+    if !matches!(status, Status::HostRequired(..)) {
+        return Ok(false);
+    }
+    let _picker = std::sync::Arc::clone(&app.state::<super::Previews>().picker)
+        .try_lock_owned()
+        .map_err(|_busy| HOST_REQUIRED)?;
+    super::super::require_main(window).map_err(|_window| HOST_REQUIRED)?;
+    let handle = app.clone();
+    let expected = tokio::task::spawn_blocking(move || {
+        let pending = pending_host(&handle, stop, status)?;
+        #[cfg(target_os = "macos")]
+        super::admission::authorize_host().map_err(|_denied| HOST_REQUIRED)?;
+        if pending_host(&handle, stop, status)? != pending {
+            return Err(HOST_REQUIRED.to_owned());
+        }
+        Ok(pending)
+    })
+    .await
+    .map_err(|_worker| HOST_REQUIRED)??;
+    super::super::require_main(window).map_err(|_window| HOST_REQUIRED)?;
+    if !gate.0.send_if_modified(|current| {
+        if *current != status || user_stopped_since(stop) {
+            return false;
+        }
+        *current = Status::Checking;
+        true
+    }) {
+        return Err(HOST_REQUIRED.to_owned());
+    }
+    start_reconciliation(app, true, stop, Some(expected));
+    let _ordinary = settled(gate.0.subscribe(), false).await;
+    if user_stopped_since(stop) || !matches!(*gate.0.borrow(), Status::Extension | Status::Ordinary)
+    {
+        return Err(BLOCKED.to_owned());
+    }
+    Ok(true)
+}
+
 fn reconcile(
     app: &AppHandle,
     stop_epoch: u64,
     settings_authoritative: bool,
+    expected: Option<&Journal>,
 ) -> Result<Status, Failure> {
     let home = install::root(app).map_err(|_paths| Failure::Frozen)?;
     let Some((writer, journal)) = open(&home)? else {
+        if expected.is_some() {
+            return Err(Failure::Stale);
+        }
         return Ok(Status::Ordinary);
     };
+    if expected.is_some_and(|approved| *approved != journal) {
+        return Err(if journal.resume() == Resume::Stopped {
+            Failure::Stopped
+        } else {
+            Failure::Stale
+        });
+    }
     match journal.resume() {
         Resume::Normal if journal.active().is_none() => return Ok(Status::Ordinary),
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -424,9 +547,17 @@ fn reconcile(
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let store = writer;
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-    if recover_ordinary(app, &mut store, &journal, &key, &stopping)? {
-        return Ok(Status::Ordinary);
+    if let Some(status) = recover_ordinary(
+        app,
+        &mut store,
+        &journal,
+        &key,
+        &stopping,
+        expected.is_some(),
+    )? {
+        return Ok(status);
     }
+    let host = host_gate(&journal, expected.is_some());
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let interrupted = (journal.resume() != Resume::Normal).then(|| journal.clone());
     let request = if journal.resume() == Resume::Normal {
@@ -452,7 +583,8 @@ fn reconcile(
         .flatten();
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let mut requeue = None;
-    let plan = request.prepare_cold(
+    let mut waiting = None;
+    let prepared = request.prepare_cold(
         lease,
         &home,
         &key,
@@ -467,18 +599,27 @@ fn reconcile(
                 requeue = changed.then(|| binding.clone());
                 Ok(access)
             };
-            let Some(expected) = &interrupted else {
-                return access();
-            };
             // A crash may have happened on either side of the settings write.
             // An already authorized predecessor needs no target authority.
-            access().or_else(|_denied| {
-                reverse_activation(app, expected, &home, &key, binding, &active)?;
-                access()
-            })
+            let policy = match &interrupted {
+                Some(original) => access().or_else(|_denied| {
+                    reverse_activation(app, original, &home, &key, binding, &active)?;
+                    access()
+                })?,
+                None => access()?,
+            };
+            if binding.elevated && host.is_some() {
+                waiting = host;
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(policy)
         },
         &active,
-    )?;
+    );
+    if let Some(status) = waiting {
+        return Ok(status);
+    }
+    let plan = prepared?;
     let lifecycle = tokio::runtime::Handle::current()
         .block_on(Lifecycle::acquire(app))
         .map_err(|_lock| Failure::Frozen)?;
@@ -676,7 +817,8 @@ fn recover_ordinary(
     journal: &Journal,
     key: &[u8; 32],
     stopping: &dyn Fn() -> bool,
-) -> Result<bool, Failure> {
+    authorized: bool,
+) -> Result<Option<Status>, Failure> {
     use crate::{
         core_manager::core::session::SessionOwner,
         kernel::supervisor::{
@@ -688,13 +830,13 @@ fn recover_ordinary(
     use zephyr_kernel::recovery::Stage;
     let transition = journal.active().ok_or(Failure::Frozen)?;
     let Some(snapshot) = transition.fallback else {
-        return Ok(false);
+        return Ok(None);
     };
     if transition.stage == Stage::Stable
         || !zephyr_kernel_install::recovery::BundledImage::identifies(store, key, snapshot.id)
             .map_err(|_io| Failure::Frozen)?
     {
-        return Ok(false);
+        return Ok(None);
     }
     let owner = ProcessOwner {
         operation: transition.change.operation,
@@ -729,13 +871,20 @@ fn recover_ordinary(
         }
         Err(_) => return Err(Failure::Frozen),
     };
+    if standby.binding.elevated && !matches!(transition.stage, Stage::Restored(_)) {
+        if let Some(status) = host_gate(journal, authorized) {
+            return Ok(Some(status));
+        }
+    }
     #[cfg(any(windows, target_os = "macos"))]
     let standby = {
         let mut staged = standby;
-        let root = install::root(app).map_err(|_paths| Failure::Frozen)?;
-        staged
-            .reserve_host(&root, owner.run.instance)
-            .map_err(|_host| Failure::Frozen)?;
+        if !matches!(transition.stage, Stage::Restored(_)) {
+            let root = install::root(app).map_err(|_paths| Failure::Frozen)?;
+            staged
+                .reserve_host(&root, owner.run.instance)
+                .map_err(|_host| Failure::Frozen)?;
+        }
         staged
     };
     let lifecycle = tokio::runtime::Handle::current()
@@ -756,16 +905,17 @@ fn recover_ordinary(
         }
         store.require_retired().map_err(|_io| Failure::Frozen)?;
         allowed(&standby.binding).map_err(|_denied| Failure::Frozen)?;
-        standby.admit(None).map_err(|_guard| Failure::Frozen)?;
         if let Stage::Restored(_) = transition.stage {
             // The previous app committed a verified restore but died before
             // releasing it. Its retired process has no remaining launch claim.
+            standby.confirm().map_err(|_guard| Failure::Frozen)?;
             let published = transition.current().ok_or(Failure::Frozen)?;
             store
                 .update(journal, |j| j.release_restored(published))
                 .map_err(|_io| Failure::Frozen)?;
             return Ok(None);
         }
+        standby.admit(None).map_err(|_guard| Failure::Frozen)?;
         Rollback {
             store,
             expected: journal,
@@ -791,7 +941,7 @@ fn recover_ordinary(
     // The outer start and mode guards cover readiness, publication and
     // durable release. Only the synchronous config guard ended at admission.
     drop(lifecycle);
-    Ok(true)
+    Ok(Some(Status::Ordinary))
 }
 
 /// Only an interrupted transition with a bundled predecessor may undo a
@@ -922,8 +1072,13 @@ mod tests {
         let gate = Startup::default();
         let task = settled(gate.0.subscribe(), true);
         tokio::pin!(task);
-        for state in [Status::Checking, Status::Repair] {
+        for state in [
+            Status::Checking,
+            Status::Repair,
+            Status::HostRequired(2, [7; 16]),
+        ] {
             gate.0.send_replace(state);
+            assert!(!gate.can_enter());
             tokio::select! {
                 biased;
                 _ = &mut task => panic!("scheduler released without reconciliation"),

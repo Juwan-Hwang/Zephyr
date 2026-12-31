@@ -4357,6 +4357,24 @@ pub async fn start_core(
         &window.url().map_err(|_url| "denied")?,
     );
     let resume = explicit_start == Some(true) && main && !startup::is_ordinary(&app);
+    if resume && startup::retry_host(&window, &app, stop).await? {
+        let slot = app.state::<CoreState>();
+        let core = slot.0.lock().map_err(|_lock| CORE_START_SUPERSEDED)?;
+        let run = core.run_ref().ok_or(CORE_START_SUPERSEDED)?;
+        if core.instance_revision() != run.instance
+            || core.started_at().is_none()
+            || core.runtime_reload_unconfirmed()
+            || user_stopped_since(stop)
+        {
+            return Err(CORE_START_SUPERSEDED.to_owned());
+        }
+        return Ok(CoreStartResult {
+            run: Some(run),
+            already_running: true,
+            managed: core.extension_session().is_some(),
+            ..CoreStartResult::default()
+        });
+    }
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let saved = ((resume || !force.unwrap_or(false)) && custom_args.is_empty() && main)
         .then(|| (app.clone(), config_path.clone(), stop));
