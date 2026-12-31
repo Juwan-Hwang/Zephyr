@@ -138,6 +138,18 @@ const activeTraps = [];
 const trapContainers = new WeakMap();
 
 /**
+ * Whether a trapped dialog is open somewhere other than inside `el`: an
+ * active trap whose container is still on screen.
+ * @param {Element | null} [el]
+ */
+export function trapOpenOutside(el) {
+    return activeTraps.some((t) => {
+        const c = trapContainers.get(t);
+        return Boolean(c?.isConnected && shown(c) && !el?.contains(c));
+    });
+}
+
+/**
  * Lets a trap closing underneath hand its return target to a trap above
  * that will otherwise return focus into the closing container.
  * @type {WeakMap<FocusTrapHandle, (from: HTMLElement, target: HTMLElement) => void>}
