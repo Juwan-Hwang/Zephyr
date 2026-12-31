@@ -1585,7 +1585,7 @@ impl Standby {
             return Err(stale());
         }
         self.confirm()?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let opening = if let Some(plan) = verified.device().cloned() {
             Some(
                 tokio::task::spawn_blocking(move || super::tun::changes::opening(&plan))
@@ -1630,7 +1630,7 @@ impl Standby {
         {
             return Err(stale());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(pending) = opening {
             pending.opened(&ManagedChild(
                 capture.peer.process.upgrade().ok_or_else(stale)?,

@@ -255,7 +255,7 @@ pub mod routed;
 pub mod signal;
 #[cfg(any(windows, target_os = "macos", test))]
 mod tun;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use tun::changes::defer as defer_device_change;
 #[cfg(unix)]
 mod unix;
@@ -469,7 +469,7 @@ impl Process {
             return Ok(());
         }
         self.requested = true;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let retired = self.delivery.tun.as_ref().and_then(tun::changes::retiring);
         #[cfg(all(unix, not(target_os = "macos")))]
         let signalled = graceful && unix::request_stop(&self.child);
@@ -508,7 +508,7 @@ impl Process {
             let status = self.child.wait()?;
             self.publish(status);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(confirm) = retired {
             confirm();
         }

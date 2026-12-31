@@ -1,9 +1,12 @@
 //! An authenticated start can create addresses before the first OS sample.
 //! Hold only its candidate notifications until that sample identifies the
 //! adapter. An abandoned or mismatched sample revokes readiness as usual.
-use super::{Addresses, Device, IpAddr, TunPlan};
+#[cfg(any(windows, test))]
+use super::IpAddr;
+use super::{Addresses, Device, TunPlan};
 use std::{io, sync::Mutex};
 
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Change {
     Add,
@@ -12,7 +15,10 @@ enum Change {
 }
 
 struct Expected {
+    #[cfg(any(windows, test))]
     addresses: [IpAddr; 2],
+    #[cfg(any(target_os = "macos", test))]
+    interface: Option<String>,
     retiring: Option<Device>,
     seen: Option<(Device, Box<dyn FnOnce() + Send>)>,
 }
@@ -39,7 +45,10 @@ impl Events {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         *slot = Some(Expected {
+            #[cfg(any(windows, test))]
             addresses: [plan.ipv4.0.into(), plan.ipv6.0.into()],
+            #[cfg(any(target_os = "macos", test))]
+            interface: plan.interface.clone(),
             retiring,
             seen: None,
         });
@@ -52,6 +61,7 @@ impl Events {
 
     // No OS calls or waiting on the IP Helper callback thread. In particular,
     // a reused interface index does not match the old adapter's LUID.
+    #[cfg(any(windows, test))]
     fn defer(
         &self,
         device: Device,
@@ -74,6 +84,59 @@ impl Events {
                 .is_some_and(|id| id != device)
             || !(expected.addresses.contains(&ip)
                 || matches!(ip, IpAddr::V6(addr) if addr.is_unicast_link_local()))
+        {
+            return false;
+        }
+        expected
+            .seen
+            .get_or_insert_with(|| (device, Box::new(replay)));
+        true
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn darwin(
+        &self,
+        keys: impl IntoIterator<Item = impl AsRef<str>>,
+        index: impl FnOnce(&str) -> Option<u32>,
+        replay: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        // configd can coalesce unrelated changes. Only a batch entirely
+        // about one utun is a candidate; global and service keys never are.
+        let mut unit = None;
+        for key in keys {
+            let Some((suffix, "IPv4" | "IPv6" | "Link")) = key
+                .as_ref()
+                .strip_prefix("State:/Network/Interface/utun")
+                .and_then(|s| s.split_once('/'))
+            else {
+                return false;
+            };
+            let Ok(n) = suffix.parse::<u32>() else {
+                return false;
+            };
+            if suffix != n.to_string() || unit.replace(n).is_some_and(|prev| prev != n) {
+                return false;
+            }
+        }
+        let Some(unit) = unit else { return false };
+        let name = format!("utun{unit}");
+        let token = u64::from(unit) + 1;
+        let Some(index) = index(&name) else {
+            return false;
+        };
+        let Ok(mut slot) = self.0.try_lock() else {
+            return false;
+        };
+        let Some(expected) = slot.as_mut() else {
+            return false;
+        };
+        let device = match expected.retiring {
+            Some(old) if old.token == token && index == 0 => old,
+            None if index != 0 => Device { index, token },
+            _ => return false,
+        };
+        if expected.interface.as_ref().is_some_and(|id| id != &name)
+            || expected.seen.as_ref().is_some_and(|(id, _)| *id != device)
         {
             return false;
         }
@@ -116,15 +179,15 @@ impl Drop for Pending<'_> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static EVENTS: Events = Events(Mutex::new(None));
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn opening(plan: &TunPlan) -> io::Result<Pending<'static>> {
     EVENTS.opening(plan, super::platform::addresses(plan).as_ref())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Pending<'_> {
     pub(crate) fn opened(self, child: &super::super::ManagedChild) -> io::Result<()> {
         let device = {
@@ -148,7 +211,7 @@ impl Pending<'_> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(in crate::kernel::supervisor) fn retiring(
     tunnel: &super::super::delivery::Tunnel,
 ) -> Option<impl FnOnce()> {
@@ -157,6 +220,14 @@ pub(in crate::kernel::supervisor) fn retiring(
     Some(move || {
         let _ = pending.confirm(device);
     })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn defer(
+    keys: impl Iterator<Item = String>,
+    replay: impl FnOnce() + Send + 'static,
+) -> bool {
+    EVENTS.darwin(keys, super::platform::interface_index, replay)
 }
 
 #[cfg(windows)]
@@ -195,6 +266,57 @@ mod tests {
 
     fn unexpected() {
         panic!("unexpected revocation");
+    }
+
+    const V4: &str = "State:/Network/Interface/utun6/IPv4";
+    const V6: &str = "State:/Network/Interface/utun6/IPv6";
+
+    #[test]
+    fn darwin_never_defers_global_mixed_or_reused_interface_changes() {
+        let events = Events::default();
+        let plan = super::super::tests::plan();
+        let index = |_: &str| Some(FIRST.index);
+        assert!(!events.darwin([V4], index, unexpected));
+        let pending = events.begin(&plan, None).unwrap();
+        for unrelated in [
+            "State:/Network/Global/DNS",
+            "State:/Network/Service/utun6/IPv4",
+            "State:/Network/Interface/utun06/IPv4",
+            "State:/Network/Interface/utun7/IPv6",
+            "State:/Network/Interface/en0/IPv4",
+            "State:/Network/Interface/utun6/Proxies",
+        ] {
+            assert!(!events.darwin([V4, unrelated], index, unexpected));
+        }
+        assert!(!events.darwin([V6], |_| None, unexpected));
+        assert!(!events.darwin([V6], |_| Some(0), unexpected));
+        assert!(events.darwin([V4, V6], index, unexpected));
+        assert!(!events.darwin([V4], |_| Some(13), unexpected));
+        pending.confirm(FIRST).unwrap();
+    }
+
+    #[test]
+    fn darwin_requires_matching_sample_or_pinned_interface_removal() {
+        let events = Events::default();
+        let mut plan = super::super::tests::plan();
+        plan.interface = Some("utun6".into());
+        let index = |_: &str| Some(FIRST.index);
+        for cancel in [true, false] {
+            let pending = events.begin(&plan, None).unwrap();
+            assert!(!events.darwin(["State:/Network/Interface/utun7/Link"], index, unexpected));
+            let (tx, rx) = mpsc::channel();
+            assert!(events.darwin([V4], index, move || tx.send(()).unwrap()));
+            if cancel {
+                drop(pending);
+            } else {
+                assert!(pending.confirm(REUSED).is_err());
+            }
+            assert_eq!(rx.try_recv(), Ok(()));
+        }
+        let pending = events.begin(&plan, Some(FIRST)).unwrap();
+        assert!(!events.darwin([V4], index, unexpected));
+        assert!(events.darwin([V4, V6], |_| Some(0), unexpected));
+        pending.confirm(FIRST).unwrap();
     }
 
     #[test]

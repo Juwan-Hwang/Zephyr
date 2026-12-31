@@ -3,6 +3,14 @@ use std::{ffi::CStr, mem::size_of, ptr};
 
 struct Interfaces(*mut libc::ifaddrs);
 
+pub(super) fn interface_index(name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: the NUL-terminated name stays alive through the lookup.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO))
+        .then_some(index)
+}
+
 impl Drop for Interfaces {
     fn drop(&mut self) {
         // SAFETY: the guard owns the unmodified head returned by getifaddrs.

@@ -43,9 +43,18 @@ impl Events {
         let store = SCDynamicStoreBuilder::new("Zephyr")
             .callback_context(SCDynamicStoreCallBackContext {
                 info: self,
-                callout: |_, _, events| {
+                callout: |_, keys, events| {
                     if events.active() {
-                        let _ = super::notify_native(&events.tx, "macos_network");
+                        let tx = events.tx.clone();
+                        let deferred = crate::kernel::supervisor::defer_device_change(
+                            keys.iter().map(|key| key.to_string()),
+                            move || {
+                                let _ = super::notify_native(&tx, "macos_network");
+                            },
+                        );
+                        if !deferred {
+                            let _ = super::notify_native(&events.tx, "macos_network");
+                        }
                     }
                 },
             })
@@ -57,7 +66,7 @@ impl Events {
             "State:/Network/Global/Proxies",
         ];
         let patterns = [
-            "State:/Network/Interface/[^/]+/Link",
+            "State:/Network/Interface/[^/]+/(IPv4|IPv6|Link)",
             "State:/Network/Service/[^/]+/(IPv4|IPv6|DNS|Proxies)",
         ];
         if !store.set_notification_keys(

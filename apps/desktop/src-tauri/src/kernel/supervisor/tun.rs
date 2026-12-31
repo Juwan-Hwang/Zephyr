@@ -7,7 +7,7 @@ use std::{
 };
 use zephyr_kernel::managed::TunPlan;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[path = "tun/changes.rs"]
 pub(super) mod changes;
 

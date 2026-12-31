@@ -369,7 +369,7 @@ impl Supervisor {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
                 let receipt = clash.checked.receipt();
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 let opening = prepared
                     .as_ref()
                     .map(|_| {
@@ -388,7 +388,7 @@ impl Supervisor {
                 let facts = runtime
                     .block_on(child.confirm_managed(owner, Arc::clone(&clash.audited), deadline))
                     .ok_or(io::ErrorKind::TimedOut)?;
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if let Some(pending) = opening {
                     pending.opened(&child)?;
                 }
