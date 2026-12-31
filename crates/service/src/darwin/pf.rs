@@ -21,6 +21,9 @@ fn rules(tun: Option<&str>) -> Result<String, ErrorCode> {
     Ok(format!("pass out quick on lo0 all no state label \"zephyr-v11-local\"\n\
         {device}pass out quick proto tcp all user 0 group {GROUP} flags any no state label \"zephyr-v11-tcp\"\n\
         pass out quick proto udp all user 0 group {GROUP} no state label \"zephyr-v11-udp\"\n\
+        pass out quick inet proto udp from any port 68 to 255.255.255.255 port 67 no state label \"zephyr-v11-dhcp\"\n\
+        pass out quick inet proto udp from any port 68 to any port 67 user 0 no state label \"zephyr-v11-renew\"\n\
+        pass out quick inet6 proto udp from any port 546 to ff02::1:2 port 547 no state label \"zephyr-v11-dhcp6\"\n\
         pass out quick inet6 proto ipv6-icmp all icmp6-type {{ routersol, neighbrsol, neighbradv }} no state label \"zephyr-v11-nd\"\n\
         block drop out quick all label \"{BLOCK}\"\n"))
 }
@@ -269,6 +272,20 @@ mod tests {
         assert_eq!(token("Token: 456"), Some(456));
         assert_eq!(token("warning: 123\nToken: 12 -d"), None);
     }
+
+    #[test]
+    fn dhcp_does_not_grant_unicast_to_ordinary_sockets() -> Result<(), ErrorCode> {
+        for tun in [None, Some("utun1")] {
+            let policy = rules(tun)?;
+            assert!(owned(&policy));
+            assert!(policy.contains("port 68 to 255.255.255.255 port 67 no state"));
+            assert!(policy.contains("port 546 to ff02::1:2 port 547 no state"));
+            assert!(policy.contains("port 68 to any port 67 user 0 no state"));
+            assert_eq!(policy.matches("port 68 to any").count(), 1);
+        }
+        Ok(())
+    }
+
     #[test]
     fn never_accept_a_root_wide_or_caller_supplied_exception() -> Result<(), ErrorCode> {
         let closed = rules(None)?;

@@ -85,6 +85,32 @@ impl KernelDescriptor {
         }
     }
 
+    fn blocked_flag<'a>(&self, arg: &'a str) -> Option<&'a str> {
+        let flag = arg.split_once('=').map_or(arg, |(key, _)| key);
+        self.blocked_args
+            .iter()
+            .any(|blocked| flag.eq_ignore_ascii_case(blocked))
+            .then_some(flag)
+    }
+
+    /// For legacy settings only. Go flags consume the next nonblank argument
+    /// even when it starts with a dash. New settings must reject these flags.
+    pub fn remove_legacy_blocked_args(&self, args: &mut Vec<String>) {
+        let mut skip_value = false;
+        args.retain(|arg| {
+            let trimmed = arg.trim();
+            if skip_value {
+                skip_value = trimmed.is_empty();
+                return false;
+            }
+            if self.blocked_flag(trimmed).is_some() {
+                skip_value = !trimmed.contains('=');
+                return false;
+            }
+            true
+        });
+    }
+
     /// Trim user-supplied arguments, drop empty ones and refuse any that
     /// would override a setting Zephyr controls.
     pub fn filter_custom_args(&self, custom_args: &[String]) -> Result<Vec<String>, LaunchError> {
@@ -95,12 +121,7 @@ impl KernelDescriptor {
                 continue;
             }
             // Never include the value of an inline secret in an error.
-            let flag = trimmed.split_once('=').map_or(trimmed, |(key, _)| key);
-            if self
-                .blocked_args
-                .iter()
-                .any(|blocked| flag.eq_ignore_ascii_case(blocked))
-            {
+            if let Some(flag) = self.blocked_flag(trimmed) {
                 return Err(LaunchError::BlockedArgument(flag.to_owned()));
             }
             safe_args.push(trimmed.to_owned());

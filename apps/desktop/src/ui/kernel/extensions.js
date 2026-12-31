@@ -237,10 +237,10 @@ export function initKernelExtensions(repair) {
                     state.textContent = row.installed ? t('kernelExtInstalled') : t('kernelExtMissing');
                 }
                 details.append(state);
-                if (row.balancerAccess === 'no_private_transport') {
+                if (row.activationSupported === false || row.balancerAccess === 'no_private_transport') {
                     const notice = document.createElement('p');
                     notice.className = 'text-xs text-[var(--text-secondary)]';
-                    notice.textContent = t('kernelExtNoPrivateTransport');
+                    notice.textContent = t(row.activationSupported === false ? 'kernelExtInstallOnly' : 'kernelExtNoPrivateTransport');
                     details.append(notice);
                 }
                 const action = document.createElement('button');

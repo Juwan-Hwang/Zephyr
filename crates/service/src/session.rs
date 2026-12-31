@@ -11,7 +11,11 @@ use std::time::{Duration, Instant};
 
 /// Implementations retain the original process handle until exit is confirmed.
 pub trait Process {
-    fn guard(_action: GuardAction, _active: Option<&Self>) -> Result<bool, ErrorCode> {
+    fn guard(
+        _action: GuardAction,
+        _active: Option<&Self>,
+        _sid: Option<&str>,
+    ) -> Result<bool, ErrorCode> {
         Err(ErrorCode::PolicyDenied)
     }
     fn pid(&self) -> u32;
@@ -96,32 +100,49 @@ impl<P: Process> Slot<P> {
     }
 }
 
-pub struct Account<P>(Mutex<Slot<P>>);
+pub struct Account<P> {
+    slot: Mutex<Slot<P>>,
+    sid: Option<String>,
+}
 
 impl<P> Default for Account<P> {
     fn default() -> Self {
-        Self(Mutex::new(Slot {
-            active: None,
-            admission: Arc::new(()),
-            next: NonZeroU64::MIN,
-            confirmed: BTreeMap::new(),
-            rollback: None,
-        }))
+        Self {
+            sid: None,
+            slot: Mutex::new(Slot {
+                active: None,
+                admission: Arc::new(()),
+                next: NonZeroU64::MIN,
+                confirmed: BTreeMap::new(),
+                rollback: None,
+            }),
+        }
     }
 }
 
 impl<P: Process> Account<P> {
+    /// The service creates these slots from its authorized user list, never
+    /// from a request. Guard operations can precede the first launch.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn for_sid(sid: String) -> Self {
+        Self {
+            sid: Some(sid),
+            ..Self::default()
+        }
+    }
+
     /// Darwin clients observe process identity without waiting on the socket.
     /// Reap exited children even if no further request arrives.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn reap_idle(&self) {
-        if let Ok(mut slot) = self.0.try_lock() {
+        if let Ok(mut slot) = self.slot.try_lock() {
             let _result = slot.reap();
         }
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Slot<P>>, ErrorCode> {
-        self.0.lock().map_err(|_poison| ErrorCode::Internal)
+        self.slot.lock().map_err(|_poison| ErrorCode::Internal)
     }
 
     /// Called by the service control manager. Invalidate outstanding preparations
@@ -435,7 +456,7 @@ impl<P: Process> Session<P> {
                 if matches!(action, GuardAction::Attach { .. }) && active.is_none() {
                     return Err(ErrorCode::InvalidRequest);
                 }
-                let armed = P::guard(action, active)?;
+                let armed = P::guard(action, active, self.account.sid.as_deref())?;
                 drop(slot);
                 Ok(Response::Guard { action, armed })
             }
