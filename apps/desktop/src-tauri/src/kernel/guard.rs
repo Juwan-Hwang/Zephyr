@@ -81,12 +81,60 @@ pub(crate) fn reconcile(app: &AppHandle, retry: Option<u64>) -> Result<(), &'sta
             !retry.is_some_and(crate::core_manager::core::core_process::user_stopped_since)
                 && policy() == Ok(expected)
         },
-        platform::ready,
+        |interactive| {
+            platform::ready(interactive)?;
+            #[cfg(target_os = "linux")]
+            if expected.0 != Some(false) && expected.1 == Some(true) {
+                preflight_startup(
+                    &marker(app).map_err(io::Error::other)?,
+                    &super::install::root(app).map_err(io::Error::other)?,
+                    || crate::core_manager::core::core_process::check_protected_core(app),
+                )?;
+            }
+            Ok(())
+        },
     )?;
     if expected.0 == Some(false) {
         return release_locked(app, false);
     }
     arm_locked(app)
+}
+
+// PENDING also covers an unsuccessful unattended attempt. Only a durable
+// intent predating this launch must be restored regardless of the local pin.
+#[cfg(target_os = "linux")]
+fn preflight_startup(
+    intent: &std::path::Path,
+    home: &std::path::Path,
+    check: impl FnOnce() -> Result<(), &'static str>,
+) -> io::Result<()> {
+    if intent.try_exists()? {
+        return Ok(());
+    }
+    // An active handoff recovers its own verified snapshot, not the
+    // ordinary installation. Leave the journal untouched for startup.
+    if let Some(store) = zephyr_kernel_install::recovery::Store::existing(home)? {
+        if store.read()?.active().is_some() {
+            return Ok(());
+        }
+    }
+    check().map_err(io::Error::other)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn new_startup_block_requires_a_pin_but_previous_intent_survives() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let intent = home.path().join("disconnect.required");
+    for _ in 0..2 {
+        assert!(preflight_startup(&intent, home.path(), || Err(UNAVAILABLE)).is_err());
+        assert!(!intent.try_exists()?);
+    }
+    preflight_startup(&intent, home.path(), || Ok(()))?;
+    std::fs::write(&intent, "required\n")?;
+    preflight_startup(&intent, home.path(), || panic!("existing protection"))?;
+    assert!(intent.try_exists()?);
+    Ok(())
 }
 
 fn checked_host(

@@ -10,9 +10,10 @@
   * Before InstallValidate, on every run (install, upgrade, repair,
     uninstall): ask the service to stop every core it runs, with the same
     command as ZEPHYR_STOP_SERVICE_CORES in hooks.nsh. 128 is
-    CONTROL_STOP_CORES in the service; the accounts that installed the
-    service may send it without elevation, so it runs impersonated before
-    any file is replaced or removed, like the NSIS hook.
+    CONTROL_STOP_CORES in the service. This impersonated request is best
+    effort for older services and elevated callers. Current services allow
+    only administrators to stop other accounts' cores. Each app releases
+    its own core on pipe closure; host snapshots are outside the app tree.
   * A full uninstall (REMOVE="ALL" and not as part of an upgrade) also
     removes the service, through its own "uninstall" command: it stops and
     deletes the service and removes %ProgramData%\Zephyr, only when an
