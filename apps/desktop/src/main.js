@@ -499,7 +499,7 @@ async function startCoreAndConfigure(explicitStart = false) {
 async function hasCoreUpdate() {
   try {
     const latest = await invoke(COMMANDS.GET_LATEST_VERSION);
-    return latest.update_available === true;
+    return latest.update_available === true && latest.install_allowed !== false;
   } catch (e) {
     apiLogger.warn('Auto core update check failed', e);
     return false;
