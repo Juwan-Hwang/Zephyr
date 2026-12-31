@@ -34,6 +34,7 @@ export async function requestWindowsTunService(current = () => true) {
         throw new Error('canceled');
     }
     if ((await installTunService())?.state !== 'ready') throw new Error('Service unavailable');
+    Bus.emit(Events.TUN_SERVICE_CHANGED);
 }
 
 /** Read TUN with the native identity that must still own its preference write. */

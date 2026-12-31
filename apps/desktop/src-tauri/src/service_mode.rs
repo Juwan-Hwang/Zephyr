@@ -71,13 +71,13 @@ mod windows {
 
     const SERVICE_START_TIMEOUT: Duration = Duration::from_secs(10);
 
-    pub fn status() -> TunServiceStatus {
+    pub fn status(passive: bool) -> TunServiceStatus {
         match Connection::open() {
             Ok(connection) => Probe::Ready {
                 version: connection.version().to_owned(),
             }
             .status(),
-            Err(zephyr_service::client_error::ClientError::NotRunning) => {
+            Err(zephyr_service::client_error::ClientError::NotRunning) if !passive => {
                 match zephyr_service::win::start_service(SERVICE_START_TIMEOUT) {
                     Ok(_) => Connection::open().map_or_else(
                         |error| probe_error(&error).status(),
@@ -99,10 +99,10 @@ mod windows {
 }
 
 #[tauri::command]
-pub async fn get_tun_service_status() -> TunServiceStatus {
+pub async fn get_tun_service_status(passive: Option<bool>) -> TunServiceStatus {
     #[cfg(target_os = "windows")]
     {
-        tokio::task::spawn_blocking(windows::status)
+        tokio::task::spawn_blocking(move || windows::status(passive.unwrap_or(false)))
             .await
             .unwrap_or(TunServiceStatus {
                 state: "unavailable",
@@ -112,6 +112,7 @@ pub async fn get_tun_service_status() -> TunServiceStatus {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = passive;
         TunServiceStatus {
             state: "unsupported",
             version: None,
@@ -140,6 +141,25 @@ fn bundled_service_exe(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
 
 #[cfg(target_os = "windows")]
 async fn run_service_command(app: tauri::AppHandle, command: &'static str) -> Result<(), String> {
+    use tauri::Manager as _;
+    let _start = crate::core_manager::core::CORE_START_LOCK
+        .try_lock()
+        .map_err(|_| "TUN_SERVICE_ACTIVE")?;
+    // Pending recovery can require an upgrade, but not silent removal of protection.
+    if crate::kernel::guard::armed() || (command == "uninstall" && crate::kernel::guard::pending())
+    {
+        return Err("TUN_SERVICE_ACTIVE".to_owned());
+    }
+    let state = app.state::<crate::CoreState>();
+    let hosted = state
+        .0
+        .try_lock()
+        .map_err(|_| "TUN_SERVICE_ACTIVE")?
+        .process()
+        .is_some_and(|child| child.is_local() != Some(true));
+    if hosted {
+        return Err("TUN_SERVICE_ACTIVE".to_owned());
+    }
     let exe = bundled_service_exe(&app).ok_or_else(|| "service_missing".to_owned())?;
     let code = tokio::task::spawn_blocking(move || {
         crate::elevation::run_elevated_and_wait(&exe, command, std::time::Duration::from_secs(120))
@@ -157,7 +177,7 @@ async fn run_service_command(app: tauri::AppHandle, command: &'static str) -> Re
 #[tauri::command]
 pub async fn install_tun_service(app: tauri::AppHandle) -> Result<TunServiceStatus, String> {
     run_service_command(app, "install").await?;
-    Ok(get_tun_service_status().await)
+    Ok(get_tun_service_status(None).await)
 }
 
 #[cfg(not(target_os = "windows"))]

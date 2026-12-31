@@ -1527,7 +1527,8 @@ pub fn ensure_executable(path: &Path) -> Result<(), String> {
         return Ok(());
     }
     let mut permissions = metadata.permissions();
-    permissions.set_mode(0o755);
+    // Grant only owner execution, without making private files world-readable.
+    permissions.set_mode((mode & 0o777) | 0o100);
     std::fs::set_permissions(path, permissions)
         .map_err(|e| format!("Failed to set executable permissions: {e}"))
 }

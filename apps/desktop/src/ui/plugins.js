@@ -37,6 +37,7 @@ import { showLinkDialog } from './link-dialog.js';
 import { createEditor, getEditorContent } from './editor/prism-editor.js';
 import { getLatestLandedSeq, noteExternalClipboardWrite, nextClipboardSeq, withClipboardTimeout } from './tray.js';
 import { Bus, Events } from './events.js';
+import { releaseHiddenSmoothScroll } from './smooth-scroll.js';
 
 /**
  * Status text for the inline editor: "Ln 9, Col 31 · 248 chars".
@@ -72,6 +73,8 @@ function setEditorChrome(editing) {
     document.getElementById('plugin-toolbar')?.classList.toggle('hidden', editing);
     document.getElementById('plugin-list')?.classList.toggle('hidden', editing);
     document.getElementById('plugin-script-area')?.classList.toggle('hidden', !editing);
+    // The list's glide instance goes with it while the editor is shown.
+    releaseHiddenSmoothScroll();
 }
 
 /**
@@ -450,9 +453,11 @@ export function initPlugins() {
             panelHideTimer = setTimeout(() => {
                 panelHideTimer = undefined;
                 panel.classList.add('hidden');
+                releaseHiddenSmoothScroll();
             }, 150);
         } else {
             panel.classList.add('hidden');
+            releaseHiddenSmoothScroll();
         }
     };
 

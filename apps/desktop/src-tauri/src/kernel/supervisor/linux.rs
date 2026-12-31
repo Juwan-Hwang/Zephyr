@@ -3,6 +3,7 @@ use super::OwnedPid;
 use std::io::{BufRead as _, BufReader};
 use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::path::Path;
+use zephyr_service::protocol::{LinuxCheck, LinuxProof};
 
 pub(crate) mod tun;
 
@@ -90,7 +91,7 @@ fn loopback(mapped: bool) -> String {
 
 fn accepted_inodes(
     pending: &mut std::collections::BTreeSet<(u16, u16)>,
-    sockets: &mut std::collections::BTreeSet<std::path::PathBuf>,
+    sockets: &mut std::collections::BTreeSet<u64>,
     mapped: bool,
 ) -> Option<()> {
     let table = if mapped {
@@ -111,7 +112,7 @@ fn accepted_inodes(
             if pair.is_some_and(|ports| pending.remove(&ports)) {
                 // Inode zero means the connection is still on the accept queue.
                 let inode = fields.nth(5)?.parse::<u64>().ok()?;
-                if inode == 0 || !sockets.insert(format!("socket:[{inode}]").into()) {
+                if inode == 0 || !sockets.insert(inode) {
                     return None;
                 }
             }
@@ -154,12 +155,39 @@ pub(super) fn owns_peers(process: OwnedPid, peers: &[(u16, u16)]) -> bool {
     if !pending.is_empty() {
         return false;
     }
-    std::fs::read_dir(format!("/proc/{}/fd", process.pid)).is_ok_and(|fds| {
+    owns_sockets(process, &sockets)
+}
+
+fn owns_sockets(process: OwnedPid, sockets: &std::collections::BTreeSet<u64>) -> bool {
+    if sockets.is_empty() || sockets.contains(&0) || identity(process.pid) != Some(process) {
+        return false;
+    }
+    let mut pending = sockets.clone();
+    let local = std::fs::read_dir(format!("/proc/{}/fd", process.pid)).is_ok_and(|fds| {
         fds.flatten().any(|fd| {
-            std::fs::read_link(fd.path())
-                .is_ok_and(|target| sockets.remove(&target) && sockets.is_empty())
+            let Ok(target) = std::fs::read_link(fd.path()) else {
+                return false;
+            };
+            target
+                .to_str()
+                .and_then(|s| {
+                    s.strip_prefix("socket:[")?
+                        .strip_suffix(']')?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .is_some_and(|id| pending.remove(&id) && pending.is_empty())
         })
-    }) && identity(process.pid) == Some(process)
+    });
+    // Never complete a partial local result with a later host observation.
+    (local
+        || crate::kernel::guard::inspect(
+            process,
+            LinuxCheck::Sockets {
+                inodes: sockets.iter().copied().collect(),
+            },
+        ) == Some(LinuxProof::Confirmed {}))
+        && identity(process.pid) == Some(process)
 }
 
 /// Re-check the image and cwd between two observations of the same process.
@@ -180,7 +208,16 @@ pub(super) fn owns_launch(owner: OwnedPid, launch: &zephyr_kernel::LaunchSpec) -
     let Some(home) = &launch.cwd else {
         return false;
     };
-    if !matches_record(owner, &launch.program, home) {
+    use sha2::{Digest as _, Sha256};
+    if !matches_record(owner, &launch.program, home)
+        && crate::kernel::guard::inspect(
+            owner,
+            LinuxCheck::Launch {
+                image: Sha256::digest(launch.program.as_os_str().as_bytes()).into(),
+                home: Sha256::digest(home.as_os_str().as_bytes()).into(),
+            },
+        ) != Some(LinuxProof::Confirmed {})
+    {
         return false;
     }
     let Ok(argv) = std::fs::read(format!("/proc/{}/cmdline", owner.pid)) else {
@@ -267,13 +304,7 @@ pub(super) fn owns_listeners(
     if identity(process.pid) != Some(process) {
         return false;
     }
-    let Ok(descriptors) = std::fs::read_dir(format!("/proc/{}/fd", process.pid)) else {
-        return false;
-    };
-    let sockets: BTreeSet<_> = descriptors
-        .flatten()
-        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
-        .collect();
+    let mut sockets = BTreeSet::new();
     for (transport, v6, name) in [
         (NativeTransport::Tcp, false, "tcp"),
         (NativeTransport::Tcp, true, "tcp6"),
@@ -319,19 +350,17 @@ pub(super) fn owns_listeners(
             if transport == NativeTransport::Tcp && state != Some("0A") {
                 continue;
             }
-            let Some(inode) = fields.nth(5) else {
+            let Some(inode) = fields.nth(5).and_then(|s| s.parse::<u64>().ok()) else {
                 return false;
             };
-            if !sockets.contains(Path::new(&format!("socket:[{inode}]"))) {
-                return false;
-            }
+            sockets.insert(inode);
             found.insert(local.to_owned());
         }
         if expected != found {
             return false;
         }
     }
-    identity(process.pid) == Some(process)
+    owns_sockets(process, &sockets)
 }
 
 #[cfg(test)]

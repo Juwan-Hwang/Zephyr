@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": [
+      "bundled/*",
+      "service/*",
+      "THIRD-PARTY-LICENSES.txt"
+    ]
+  }
+}

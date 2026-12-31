@@ -1,0 +1,164 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Zephyr MSI: the TUN service (crates/service, src/service_mode.rs), the
+  counterpart of the NSIS hooks in hooks.nsh.
+
+  Linked through bundle.windows.wix.fragmentPaths and pulled into the package
+  by the empty component group below (componentGroupRefs): WiX links a
+  fragment only when something in it is referenced.
+
+  * Before InstallValidate, on every run (install, upgrade, repair,
+    uninstall): ask the service to stop every core it runs, with the same
+    command as ZEPHYR_STOP_SERVICE_CORES in hooks.nsh. 128 is
+    CONTROL_STOP_CORES in the service; the accounts that installed the
+    service may send it without elevation, so it runs impersonated before
+    any file is replaced or removed, like the NSIS hook.
+  * A full uninstall (REMOVE="ALL" and not as part of an upgrade) also
+    removes the service, through its own "uninstall" command: it stops and
+    deletes the service and removes %ProgramData%\Zephyr, only when an
+    install made that directory (the logs and core copies at once; the
+    running command's own binary, renamed aside, and the then empty
+    directories at the next restart, since a running file cannot be
+    deleted). It runs as LocalSystem (the MSI is already
+    elevated, so no prompt) and only when the service is registered with
+    exactly the command line its install gives it (ImagePath
+    "%ProgramData%\Zephyr\service\zephyr-service.exe" run): only an
+    administrator can register it, and the service control manager already
+    runs that very file as LocalSystem at every boot, so running it here
+    trusts nothing the machine does not trust already. A service registered
+    with any other ImagePath (or one whose binary is gone, so its own
+    command cannot run) is still removed, by "net stop" and "sc.exe delete"
+    from the native System32 (System64Folder, run through WixQuietExec64
+    so WOW64 redirection is off: in a 64-bit package SystemFolder is
+    SysWOW64), which run no file of the service's;
+    stopping it first keeps "sc delete" from leaving a running service
+    marked for deletion, which would refuse a reinstall before the next
+    restart. After the service's own command both find nothing left to do.
+    The ImagePath is read from the registry by AppSearch into
+    ZEPHYRSERVICEIMAGE. Windows Installer requires a search property to be
+    public, and it is Secure so the result reaches the elevated side: with
+    full UI, AppSearch runs on the client and is skipped on the server. Only
+    an administrator can approve a per-machine uninstall, so a value forced
+    on the command line by anyone else never reaches the server unapproved.
+    All three are commit actions: they run only once the uninstall has succeeded,
+    so an uninstall that fails or is cancelled, and rolls back, keeps the
+    service and the accounts it serves. (With rollback disabled by policy,
+    commit actions do not run and the service stays, as after an NSIS
+    uninstall that keeps the app data: harmless, and removable with
+    "zephyr-service.exe uninstall" from an elevated prompt.)
+    The user's own data (%APPDATA%) is left alone.
+
+  Every action ignores its result: a missing service or a failed command
+  must not fail or roll back the install.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <Fragment>
+    <ComponentGroup Id="ZephyrServiceActions" />
+
+    <!-- Set only when the service is registered (its ImagePath). -->
+    <Property Id="ZEPHYRSERVICEIMAGE" Secure="yes">
+      <RegistrySearch Id="ZephyrServiceImagePath"
+                      Root="HKLM"
+                      Key="SYSTEM\CurrentControlSet\Services\ZephyrService"
+                      Name="ImagePath"
+                      Type="raw" />
+    </Property>
+
+    <!-- Quiet: no console window flashes. The actions that run System32
+         tools use WixQuietExec64: WixCA is a 32-bit DLL, and plain
+         WixQuietExec would leave WOW64 file-system redirection on, so
+         [System64Folder] would still resolve to SysWOW64. WixQuietExec64
+         turns redirection off (the packages are x64 and arm64 only); its
+         immediate command line is WixQuietExec64CmdLine. -->
+    <CustomAction Id="ZephyrStopServiceCores"
+                  BinaryKey="WixCA"
+                  DllEntry="WixQuietExec64"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <CustomAction Id="ZephyrUninstallService"
+                  BinaryKey="WixCA"
+                  DllEntry="WixQuietExec"
+                  Execute="commit"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <CustomAction Id="ZephyrStopService"
+                  BinaryKey="WixCA"
+                  DllEntry="WixQuietExec64"
+                  Execute="commit"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <CustomAction Id="ZephyrDeleteService"
+                  BinaryKey="WixCA"
+                  DllEntry="WixQuietExec64"
+                  Execute="commit"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <!-- The ImagePath the service's own install registers (install.rs),
+         as AppSearch reads it raw: plain for REG_SZ, prefixed with "#%" for
+         REG_EXPAND_SZ (what CreateService writes). -->
+    <SetProperty Id="ZephyrServiceOwnImage"
+                 Action="ZephyrSetServiceOwnImage"
+                 Value="&quot;[CommonAppDataFolder]Zephyr\service\zephyr-service.exe&quot; run"
+                 Before="ZephyrSetServiceOwnImageExpand"
+                 Sequence="execute" />
+
+    <SetProperty Id="ZephyrServiceOwnImageExpand"
+                 Action="ZephyrSetServiceOwnImageExpand"
+                 Value="#%[ZephyrServiceOwnImage]"
+                 Before="ZephyrSetUninstallServiceCmd"
+                 Sequence="execute" />
+
+    <SetProperty Id="WixQuietExec64CmdLine"
+                 Action="ZephyrSetStopServiceCoresCmd"
+                 Value="&quot;[System64Folder]sc.exe&quot; control ZephyrService 128"
+                 Before="ZephyrStopServiceCores"
+                 Sequence="execute" />
+
+    <SetProperty Id="ZephyrUninstallService"
+                 Action="ZephyrSetUninstallServiceCmd"
+                 Value="&quot;[CommonAppDataFolder]Zephyr\service\zephyr-service.exe&quot; uninstall"
+                 Before="ZephyrUninstallService"
+                 Sequence="execute">
+      <![CDATA[(REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE AND (ZEPHYRSERVICEIMAGE ~= ZephyrServiceOwnImage OR ZEPHYRSERVICEIMAGE ~= ZephyrServiceOwnImageExpand)]]>
+    </SetProperty>
+
+    <!-- Before deleting a registration the service's own command did not
+         remove: "net stop" waits for the stop, so "sc delete" does not leave
+         a running service marked for deletion. -->
+    <SetProperty Id="ZephyrStopService"
+                 Action="ZephyrSetStopServiceCmd"
+                 Value="&quot;[System64Folder]net.exe&quot; stop ZephyrService"
+                 Before="ZephyrStopService"
+                 Sequence="execute">
+      <![CDATA[(REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE AND ZEPHYRSERVICEIMAGE]]>
+    </SetProperty>
+
+    <!-- After the service's own command: by then the service is gone and
+         this fails harmlessly; otherwise it removes the registration. -->
+    <SetProperty Id="ZephyrDeleteService"
+                 Action="ZephyrSetDeleteServiceCmd"
+                 Value="&quot;[System64Folder]sc.exe&quot; delete ZephyrService"
+                 Before="ZephyrDeleteService"
+                 Sequence="execute">
+      <![CDATA[(REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE AND ZEPHYRSERVICEIMAGE]]>
+    </SetProperty>
+
+    <InstallExecuteSequence>
+      <Custom Action="ZephyrStopServiceCores" Before="InstallValidate" />
+      <Custom Action="ZephyrUninstallService" Before="ZephyrStopService">
+        <![CDATA[(REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE AND (ZEPHYRSERVICEIMAGE ~= ZephyrServiceOwnImage OR ZEPHYRSERVICEIMAGE ~= ZephyrServiceOwnImageExpand)]]>
+      </Custom>
+      <Custom Action="ZephyrStopService" Before="ZephyrDeleteService">
+        <![CDATA[(REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE AND ZEPHYRSERVICEIMAGE]]>
+      </Custom>
+      <Custom Action="ZephyrDeleteService" Before="InstallFinalize">
+        <![CDATA[(REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE AND ZEPHYRSERVICEIMAGE]]>
+      </Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

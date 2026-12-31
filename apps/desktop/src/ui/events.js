@@ -204,6 +204,8 @@ export const Events = Object.freeze({
     PROXY_SWITCHED: 'proxy-switched',
     MODE_CHANGED: 'mode-changed',
     TUN_CHANGED: 'tun-changed',
+    /** The Windows TUN service was installed or removed. */
+    TUN_SERVICE_CHANGED: 'tun-service-changed',
     SYS_PROXY_CHANGED: 'sys-proxy-changed',
     CONFIG_SYNCED: 'config-synced',
     CONFIG_UPDATED: 'config-updated',

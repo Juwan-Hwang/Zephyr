@@ -65,11 +65,12 @@ import * as prism from './ui/prism.js';
 // --- UI module imports ---
 import { showNotification } from './ui/notifications.js';
 import { initSettings, initUwpExemption } from './ui/settings.js';
+import { initTunServiceSetting } from './ui/settings/tun-service.js';
 import { autoApplyIfNeeded } from './ui/network-optim.js';
 import { initNavigation, switchPage, navigateTo } from './ui/navigation.js';
 import { initNavTooltips } from './ui/nav-tooltip.js';
 import { initSidebar } from './ui/sidebar.js';
-import { initProxyControls, syncCoreConfig, refreshProxies } from './ui/proxies.js';
+import { initProxyControls, syncCoreConfig, refreshProxies, stopProviderPoll, stopProxiesLiveSync } from './ui/proxies.js';
 import { initPlugins } from './ui/plugins.js';
 import { initModeSelector } from './ui/modes.js';
 import { initConsoleHome, activateConsole, deactivateConsole } from './ui/console-home.js';
@@ -103,6 +104,8 @@ import { appStore } from './ui/state.js';
 import { Bus, Events } from './ui/events.js';
 import { normalizeVersion, isRemoteNewer } from './utils/version-utils.js';
 import { initInputModality } from './ui/input-modality.js';
+import { initSmoothScroll } from './ui/smooth-scroll.js';
+import { initEdgeFades } from './utils/edge-fade.js';
 import { invalidateSettingsCache } from './ui/cache.js';
 import { activeProfile, noteActiveProfile, noteRunningProfile } from './ui/active-profile.js';
 
@@ -650,7 +653,10 @@ async function initApp() {
     onLeaveLogs: () => { import('./ui/logs.js').then(m => m.destroyLogsPage()).catch(() => {}); },
     onLeaveProxies: () => {
         import('./ui/observed-group.js').then(m => m.stopObservedGroupWatcher()).catch(() => {});
-        import('./ui/proxies.js').then(m => { if (m.stopProviderPoll) m.stopProviderPoll(); }).catch(() => {});
+        // At once: a quick return to the page starts them again, and a stop
+        // landing after that start would leave the page without updates.
+        stopProviderPoll();
+        stopProxiesLiveSync();
     },
   };
   initNavigation(Object.fromEntries(Object.entries(navigationCallbacks).map(([key, callback]) =>
@@ -659,6 +665,10 @@ async function initApp() {
       else if (key === 'onConsole') initConsoleHome();
     }])));
   registerCleanup(initNavTooltips());
+  // Page scrollers glide on the wheel (Windows/Linux, mouse wheels only) and
+  // lists fade at the edges they can still scroll past.
+  registerCleanup(initSmoothScroll());
+  registerCleanup(initEdgeFades());
   // Unlock check: the Home node card's row, the Proxies actions and its page.
   initUnlockEntries();
 
@@ -719,6 +729,7 @@ async function initApp() {
   initPlugins();
   await initSettings();
   initUwpExemption();
+  initTunServiceSetting();
   // Intentionally skip OS-level network optimization auto-apply when a window
   // reattaches to an already-running core (lightweight reopen / crash recovery):
   // re-running it on every tray reopen would re-prompt the macOS admin password

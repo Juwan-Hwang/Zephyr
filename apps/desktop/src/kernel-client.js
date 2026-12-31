@@ -400,6 +400,10 @@ export function connectTunService() {
     return invoke(COMMANDS.GET_TUN_SERVICE_STATUS);
 }
 
+export function inspectTunService() {
+    return invoke(COMMANDS.GET_TUN_SERVICE_STATUS, { passive: true });
+}
+
 export function installTunService() {
     return invoke(COMMANDS.INSTALL_TUN_SERVICE);
 }

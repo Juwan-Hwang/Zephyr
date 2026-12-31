@@ -273,6 +273,23 @@ pub struct Session<P: Process> {
 }
 
 impl<P: Process> Session<P> {
+    /// Only a running core needs its pipe to survive indefinite silence.
+    /// A prepared rollback can remain idle for its full revalidation window.
+    #[must_use]
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        if self.account.lock().is_ok_and(|slot| {
+            slot.active
+                .as_ref()
+                .is_some_and(|core| Arc::ptr_eq(&core.connection, &self.connection))
+        }) {
+            None
+        } else if self.prepared.is_some() {
+            Some(PREPARED_TTL)
+        } else {
+            Some(crate::timeouts::START_TIMEOUT)
+        }
+    }
+
     #[must_use]
     pub const fn closed(&self) -> bool {
         matches!(self.phase, Phase::Closed)

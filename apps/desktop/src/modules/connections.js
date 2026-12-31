@@ -31,6 +31,7 @@ import { toError } from '../types/guards.js';
 import { dialogLeave } from '../ui/dialog-motion.js';
 import { reserveLabelWidth, setReservedLabel } from '../ui/reserve-width.js';
 import { setPauseGlyph, setSvgContent } from '../ui/icons.js';
+import { observeEdgeFade } from '../utils/edge-fade.js';
 
 // ============================================
 // State
@@ -169,7 +170,7 @@ const PAGE_HTML = `
         </div>
     </div>
     <!-- List Body -->
-    <div id="connections-list" class="flex-1 overflow-y-auto custom-scrollbar py-1 pb-1 space-y-0.5 px-2">
+    <div id="connections-list" data-smooth-scroll data-edge-fade class="flex-1 overflow-y-auto custom-scrollbar py-1 pb-1 space-y-0.5 px-2">
         <!-- Empty State (Active): hidden until the first poll answers, so an
              unloaded list never flashes "No active connections". -->
         <div id="connections-empty" class="empty-state hidden">
@@ -205,6 +206,10 @@ export function initConnectionsPage() {
         container.innerHTML = PAGE_HTML; // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
         // Apply i18n translations to newly injected DOM elements
         applyTranslations();
+        // The page may already be on screen (entered again once the core is
+        // up), so the page-switch refresh has passed: show the list's fades now.
+        const list = document.getElementById('connections-list');
+        if (list) observeEdgeFade(list);
         // The header unfolded (ui/header-fit.js): a bulk-action label that
         // was clipped while folded can be measured and its width reserved now,
         // even while the list is paused and no poll re-syncs it.

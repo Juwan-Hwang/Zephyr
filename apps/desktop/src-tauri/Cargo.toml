@@ -65,11 +65,11 @@ url = "2"
 aes-gcm = "0.11"
 pbkdf2 = "0.13"
 hmac = "0.13"
-clash-prism-core = "0.1.5"
-clash-prism-extension = { version = "0.1.9", features = ["watcher"] }
-clash-prism-plugin = "0.1.1"
-clash-prism-script = "0.1.3"
-clash-prism-smart = "0.1.1"
+clash-prism-core = "0.3.1"
+clash-prism-extension = { version = "0.3.1", features = ["watcher"] }
+clash-prism-plugin = "0.3.1"
+clash-prism-script = "0.3.1"
+clash-prism-smart = "0.3.1"
 chrono = { version = "0.4", features = ["serde"] }
 toml = "1.1"
 dashmap = "6.0"
@@ -108,6 +108,8 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_Foundation",
     "Win32_UI_Shell",
+    # elevation: COM for ShellExecuteExW on the TUN service installer's thread
+    "Win32_System_Com",
     # process_icon: icon extraction (SHDefExtractIconW) and pixel readback
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi"

@@ -171,7 +171,7 @@ def run(binary, nodes, warm_requests, inject_failure=False):
                     wait_ready(proxy, time.monotonic() + 5)
                     route, _ = request_once()
                     recovered = route == 'A'
-                except (OSError, ValueError, EOFError, TimeoutError):
+                except (OSError, ValueError, EOFError):
                     recovered = False
                 failure_probe = {
                     'helper_killed': True,

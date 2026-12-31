@@ -7,7 +7,7 @@ use std::{
     path::Path,
     process::{Command, Stdio},
 };
-use zephyr_service::protocol::{self, LinuxGuard, PROTOCOL_VERSION};
+use zephyr_service::protocol::{self, LinuxCheck, LinuxGuard, LinuxProof, LINUX_PROTOCOL_VERSION};
 
 const GROUP: &str = "/sys/fs/cgroup/zephyr_tun";
 const TABLE: &str = "zephyr_disconnect";
@@ -115,8 +115,8 @@ fn identity(dir: &Path, uid: u32, birth: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn tunnel(dir: &Path) -> io::Result<u32> {
-    let mut found = None;
+fn tunnel(dir: &Path) -> io::Result<(String, u32)> {
+    let mut found: Option<(String, u32)> = None;
     for file in fs::read_dir(dir.join("fd"))? {
         let entry = file?;
         if fs::read_link(entry.path()).ok().as_deref() != Some(Path::new("/dev/net/tun")) {
@@ -139,11 +139,89 @@ fn tunnel(dir: &Path) -> io::Result<u32> {
             .trim()
             .parse::<u32>()
             .map_err(|_parse| denied())?;
-        if id <= 1 || found.replace(id).is_some_and(|old| old != id) {
+        if id <= 1
+            || found
+                .as_ref()
+                .is_some_and(|(old, index)| old != name || *index != id)
+        {
             return Err(denied());
         }
+        found = Some((name.to_owned(), id));
     }
     found.ok_or_else(denied)
+}
+
+fn parent(dir: &Path) -> io::Result<u32> {
+    fs::read_to_string(dir.join("status"))?
+        .lines()
+        .find_map(|s| s.strip_prefix("PPid:")?.trim().parse::<u32>().ok())
+        .filter(|pid| *pid > 1)
+        .ok_or_else(denied)
+}
+
+// File capabilities can make /proc links unreadable by the desktop. Check
+// only its own direct children. No caller path is ever opened, no descriptor
+// list is returned, and a failed observation cannot change packet policy.
+fn inspect(
+    uid: u32,
+    desktop: u32,
+    pid: u32,
+    birth: u64,
+    query: &LinuxCheck,
+) -> io::Result<LinuxProof> {
+    use std::{collections::BTreeSet, os::unix::ffi::OsStrExt as _};
+    let dir = Path::new("/proc").join(pid.to_string());
+    let current = || {
+        identity(&dir, uid, birth)?;
+        if parent(&dir)? != desktop || parent(Path::new("/proc/self"))? != desktop {
+            return Err(denied());
+        }
+        Ok(())
+    };
+    current()?;
+    let proof = match query {
+        LinuxCheck::Sockets { inodes } => {
+            let mut pending: BTreeSet<_> =
+                inodes.iter().map(|id| format!("socket:[{id}]")).collect();
+            if pending.is_empty() || pending.len() != inodes.len() || inodes.contains(&0) {
+                return Err(denied());
+            }
+            for fd in fs::read_dir(dir.join("fd"))? {
+                if let Ok(link) = fs::read_link(fd?.path()) {
+                    if let Some(name) = link.to_str() {
+                        pending.remove(name);
+                    }
+                }
+                if pending.is_empty() {
+                    break;
+                }
+            }
+            if !pending.is_empty() {
+                return Err(denied());
+            }
+            LinuxProof::Confirmed {}
+        }
+        LinuxCheck::Launch { image, home } => {
+            for (link, expected) in [("exe", image), ("cwd", home)] {
+                let path = fs::read_link(dir.join(link))?;
+                let hash: [u8; 32] = Sha256::digest(path.as_os_str().as_bytes()).into();
+                if &hash != expected {
+                    return Err(denied());
+                }
+            }
+            LinuxProof::Confirmed {}
+        }
+        LinuxCheck::Tunnel { namespace } => {
+            let local = fs::metadata("/proc/self/ns/net")?;
+            if (local.dev(), local.ino()) != *namespace {
+                return Err(denied());
+            }
+            let (name, index) = tunnel(&dir)?;
+            LinuxProof::Tunnel { name, index }
+        }
+    };
+    current()?;
+    Ok(proof)
 }
 
 fn attach(uid: u32, pid: u32, birth: u64) -> io::Result<String> {
@@ -162,7 +240,7 @@ fn attach(uid: u32, pid: u32, birth: u64) -> io::Result<String> {
     }
     zephyr_kernel::Mihomo::installed_plan(&hex::encode(digest.finalize()))
         .map_err(|_pin| denied())?;
-    let id = tunnel(&dir)?;
+    let device = tunnel(&dir)?;
     let procs = Path::new(GROUP).join("cgroup.procs");
     if fs::read_to_string(&procs)?
         .lines()
@@ -173,10 +251,10 @@ fn attach(uid: u32, pid: u32, birth: u64) -> io::Result<String> {
     identity(&dir, uid, birth)?;
     fs::write(procs, pid.to_string())?;
     identity(&dir, uid, birth)?;
-    if tunnel(&dir)? != id || image.metadata()?.ino() != fs::metadata(dir.join("exe"))?.ino() {
+    if tunnel(&dir)? != device || image.metadata()?.ino() != fs::metadata(dir.join("exe"))?.ino() {
         return Err(denied());
     }
-    install(Some(id))
+    install(Some(device.1))
 }
 
 fn release() -> io::Result<()> {
@@ -240,7 +318,7 @@ pub(super) fn serve() -> io::Result<()> {
         .ok_or_else(denied)?;
     if !env::args()
         .skip(1)
-        .eq(["guard", &PROTOCOL_VERSION.to_string()])
+        .eq(["guard", &LINUX_PROTOCOL_VERSION.to_string()])
     {
         return Err(denied());
     }
@@ -251,13 +329,27 @@ pub(super) fn serve() -> io::Result<()> {
         .truncate(false)
         .write(true)
         .open(LOCK)?;
-    lock.try_lock().map_err(io::Error::other)?;
-    io::stdout().write_all(&protocol::encode(&PROTOCOL_VERSION)?)?;
+    let desktop = parent(Path::new("/proc/self"))?;
+    io::stdout().write_all(&protocol::encode(&LINUX_PROTOCOL_VERSION)?)?;
     io::stdout().flush()?;
     let mut lease = Lease::default();
     while let Some(frame) = protocol::read_frame(&mut reader).map_err(io::Error::other)? {
         let action: LinuxGuard = serde_json::from_slice(&frame)?;
+        if expected.is_none() && matches!(action, LinuxGuard::Arm {} | LinuxGuard::Release {}) {
+            lock.try_lock().map_err(io::Error::other)?;
+        }
         expected = match action {
+            LinuxGuard::Inspect {
+                pid,
+                started_at,
+                ref query,
+            } => {
+                let proof = inspect(uid, desktop, pid, started_at, query)
+                    .unwrap_or(LinuxProof::Unconfirmed {});
+                io::stdout().write_all(&protocol::encode(&proof)?)?;
+                io::stdout().flush()?;
+                continue;
+            }
             LinuxGuard::Arm {} => {
                 lease.claim_group()?;
                 Some(install(None)?)
@@ -273,15 +365,14 @@ pub(super) fn serve() -> io::Result<()> {
                 if lease.group.is_none() && Path::new(GROUP).try_exists()? {
                     let _owned = lease.claim_group();
                 }
+                lease = Lease::default();
+                lock.unlock()?;
                 None
             }
             LinuxGuard::Verify {} | LinuxGuard::Attach { .. } => return Err(denied()),
         };
         io::stdout().write_all(&protocol::encode(&action)?)?;
         io::stdout().flush()?;
-        if expected.is_none() {
-            break;
-        }
     }
     Ok(())
 }
@@ -289,6 +380,56 @@ pub(super) fn serve() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspect_requires_current_caller_and_all_open_sockets() -> io::Result<()> {
+        use std::os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _};
+        let this = Path::new("/proc/self");
+        let desktop = parent(this)?;
+        let uid = fs::metadata(this)?.uid();
+        let pid = std::process::id();
+        let tick = fs::read_to_string(this.join("stat"))?
+            .rsplit_once(')')
+            .ok_or_else(denied)?
+            .1
+            .split_ascii_whitespace()
+            .nth(19)
+            .ok_or_else(denied)?
+            .parse::<u64>()
+            .map_err(io::Error::other)?;
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let inode = fs::metadata(this.join("fd").join(listener.as_raw_fd().to_string()))?.ino();
+        let query = LinuxCheck::Sockets {
+            inodes: vec![inode],
+        };
+        let prove = |query: &LinuxCheck| inspect(uid, desktop, pid, tick, query);
+        assert_eq!(prove(&query)?, LinuxProof::Confirmed {});
+        assert!(inspect(uid ^ 1, desktop, pid, tick, &query).is_err());
+        assert!(inspect(uid, desktop ^ 1, pid, tick, &query).is_err());
+        assert!(inspect(uid, desktop, pid, tick + 1, &query).is_err());
+        for inodes in [
+            vec![],
+            vec![inode, inode],
+            vec![inode, 0],
+            vec![inode, u64::MAX],
+        ] {
+            assert!(prove(&LinuxCheck::Sockets { inodes }).is_err());
+        }
+        let image = Sha256::digest(env::current_exe()?.as_os_str().as_bytes()).into();
+        let home = Sha256::digest(env::current_dir()?.as_os_str().as_bytes()).into();
+        assert_eq!(
+            prove(&LinuxCheck::Launch { image, home })?,
+            LinuxProof::Confirmed {}
+        );
+        assert!(prove(&LinuxCheck::Launch {
+            image,
+            home: [0; 32]
+        })
+        .is_err());
+        drop(listener);
+        assert!(prove(&query).is_err());
+        Ok(())
+    }
     #[test]
     fn atomic_dual_stack_policy_has_no_fallback_to_user_or_established_flows() {
         let active = rules(true, Some(42));

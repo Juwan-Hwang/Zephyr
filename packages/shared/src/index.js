@@ -188,6 +188,7 @@ export const SETTINGS = Object.freeze({
     GET_SETTINGS: "get_settings",
     SAVE_SETTINGS: "save_settings",
     PATCH_SETTINGS: "patch_settings",
+    FIND_RESERVED_CORE_ARG: "find_reserved_core_arg",
     SET_UI_SCALE: "set_ui_scale",
     GET_THIRD_PARTY_LICENSES: "get_third_party_licenses",
     AUTOSTART_ENABLE: "autostart_enable",

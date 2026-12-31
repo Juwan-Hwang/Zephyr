@@ -18,6 +18,7 @@ const proxiesUi = await import('./proxies.js');
 const unlockRunner = await import('./unlock/runner.js');
 const { appStore } = await import('./state.js');
 const { Bus, Events } = await import('./events.js');
+const { _resetTweensForTest } = await import('../utils/number-tween.js');
 
 describe('home stats helpers', () => {
     it.each([false, true])('publishes a held proxy snapshot only while its cache revision is current (invalidated=%s)', async (invalidated) => {
@@ -386,6 +387,8 @@ describe('home stats helpers', () => {
 
     it('keeps IP focus on latency updates and returns it to the trigger when the address disappears', async () => {
         vi.useFakeTimers();
+        // A frame left queued by an earlier test's fake clock would hold up this test's glide.
+        _resetTweensForTest();
         document.body.innerHTML = '<div data-page="home"><div id="home-node"><button id="home-node-trigger"><span id="current-node-name" data-group="HK">HK</span></button><span id="home-node-name"></span><span id="home-node-sub"></span></div></div>';
         appStore.set('uiGroupName', null);
         appStore.set('uiPrimaryGroupName', null);
@@ -403,6 +406,9 @@ describe('home stats helpers', () => {
             await vi.advanceTimersByTimeAsync(10_000);
             expect(document.querySelector('.home-ip-btn')).toBe(button);
             expect(document.activeElement).toBe(button);
+            // The first change after the line was built glides too (its text was seeded).
+            expect(document.querySelector('.home-ms-value')?.textContent).toBe('40 ms');
+            await vi.advanceTimersByTimeAsync(500);
             expect(document.querySelector('.home-ms-value')?.textContent).toBe('45 ms');
             vi.mocked(ip.exitIpFor).mockResolvedValue(null);
             vi.mocked(cache.getProxiesCached).mockResolvedValue({ JP: { name: 'JP' } });

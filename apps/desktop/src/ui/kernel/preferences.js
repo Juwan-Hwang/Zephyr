@@ -191,11 +191,17 @@ export function initKernelPreferences() {
             if (stopped || !activeConfig) { disable(false); return; }
             discard = reviewSwitch(review, current, async signal => {
                 try {
-                    const prepared = action === 'switch' ? await preflightKernelSwitch(kind, info.run, signal)
-                        : await preflightKernelPreference(action === 'default' ? { action: 'set_default', kind }
-                            : kind ? { action: 'set_override', profile: activeConfig, kind }
-                                : { action: 'clear_override', profile: activeConfig }, signal);
-                    const ready = action === 'switch' ? prepared : prepared?.ready;
+                    let ready;
+                    if (action === 'switch') {
+                        ready = await preflightKernelSwitch(kind, info.run, signal);
+                    } else {
+                        /** @type {import('../../kernel-client.js').PreferenceEdit} */
+                        let change;
+                        if (action === 'default') change = { action: 'set_default', kind };
+                        else if (kind) change = { action: 'set_override', profile: activeConfig, kind };
+                        else change = { action: 'clear_override', profile: activeConfig };
+                        ready = (await preflightKernelPreference(change, signal))?.ready;
+                    }
                     return await checkedTarget(ready, kind || info.default?.kind);
                 } finally {
                     Bus.emit(Events.KERNEL_INVENTORY_CHANGED);

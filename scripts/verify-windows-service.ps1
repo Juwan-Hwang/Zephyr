@@ -1,6 +1,11 @@
 # Inspect final artifacts without executing either the app or the elevated host.
+param([Parameter(Mandatory)][ValidateSet('x64','arm64')][string]$Arch)
 $ErrorActionPreference = 'Stop'
-$expected = (Get-FileHash 'signed-service/zephyr-service.exe').Hash
+$exe = 'apps/desktop/src-tauri/service/zephyr-service.exe'
+$bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+$machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 60) + 4)
+if ($machine -ne @{ x64 = 0x8664; arm64 = 0xaa64 }[$Arch]) { throw 'Wrong service architecture' }
+$expected = (Get-FileHash $exe).Hash
 foreach ($suffix in 'full.msi', 'lite.msi', 'setup-full.exe', 'setup-lite.exe', 'portable.zip') {
     $files = @(Get-ChildItem dist-artifacts -File -Filter "*-$suffix")
     if ($files.Count -ne 1) { throw "Expected exactly one $suffix package" }

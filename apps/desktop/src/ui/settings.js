@@ -28,7 +28,9 @@ import {
 } from '../api.js';
 import { restartCore, getConfig, resetHostedTun } from '../kernel-client.js';
 import { bindRestoreDefaults } from './settings/restore-defaults.js';
-import { translations, setLanguage } from '../i18n.js';
+import { translations, setLanguage, t as translate } from '../i18n.js';
+import { findReservedCoreArg, parseCustomArgs } from './core-args.js';
+import { initTunServiceSetting } from './settings/tun-service.js';
 import { escapeHtml } from '../utils/sanitize.js';
 import { debounce } from '../utils/debounce.js';
 import { createSerialQueue } from '../utils/sequential.js';
@@ -2037,6 +2039,7 @@ export async function initSettings() {
     registerCleanup(initKernelPreferences());
     registerCleanup(initRoutedGroups());
     initSettingsNav();
+    initTunServiceSetting();
     // Portable mode: hide unsupported options
     const isPortable = await invoke(COMMANDS.GET_PORTABLE_MODE);
     if (isPortable) {
@@ -2179,8 +2182,13 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
 
     if (applyArgsBtn) {
         applyArgsBtn.onclick = async () => {
-            const argsStr = customArgsInput.value.trim();
-            const customArgs = argsStr.split('\n').map(a => a.trim()).filter(Boolean);
+            const customArgs = parseCustomArgs(customArgsInput.value);
+            const reserved = await findReservedCoreArg(invoke, customArgs);
+            if (reserved) {
+                showNotification(translate('customArgsReserved', { arg: reserved }), 'error');
+                customArgsInput.focus();
+                return;
+            }
 
             /** @type {any} */
             const t = /** @type {any} */ (translations)[appStore.get('currentLang')];
@@ -3145,7 +3153,10 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             // switch may show off only because the Prism page turned the policy off).
             if (failoverToggle) patch.failover_enabled = !!appStore.get('failoverEnabled');
             patch.theme = appStore.get('currentTheme');
-            if (customArgsInput) patch.custom_args = customArgsInput.value.split('\n').map(a => a.trim()).filter(Boolean);
+            if (customArgsInput) {
+                const args = parseCustomArgs(customArgsInput.value);
+                if (!(await findReservedCoreArg(invoke, args))) patch.custom_args = args;
+            }
             await invoke(COMMANDS.PATCH_SETTINGS, { patch });
             invalidateSettingsCache();
             return true;

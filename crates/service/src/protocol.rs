@@ -31,14 +31,44 @@ pub enum GuardAction {
     },
 }
 
+/// The private Linux pipe additionally supports read-only child proofs.
+#[cfg(target_os = "linux")]
+pub const LINUX_PROTOCOL_VERSION: u32 = 12;
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "check", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LinuxCheck {
+    Sockets { inodes: Vec<u64> },
+    Launch { image: [u8; 32], home: [u8; 32] },
+    Tunnel { namespace: (u64, u64) },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "proof", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LinuxProof {
+    Unconfirmed {},
+    Confirmed {},
+    Tunnel { name: String, index: u32 },
+}
+
 /// Linux uses a private pkexec pipe, not a caller-selected executable or
 /// interface. Only the helper can resolve the process to a TUN descriptor.
 #[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LinuxGuard {
+    Inspect {
+        pid: u32,
+        started_at: u64,
+        query: LinuxCheck,
+    },
     Arm {},
-    Attach { pid: u32, started_at: u64 },
+    Attach {
+        pid: u32,
+        started_at: u64,
+    },
     Verify {},
     Release {},
 }

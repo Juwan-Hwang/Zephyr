@@ -9,9 +9,11 @@
  */
 
 import { t } from '../i18n.js';
-import { readCoreLog } from '../api.js';
+import { invoke, readCoreLog } from '../api.js';
+import { dropSavedReservedArgs, reservedCoreArgOf } from './core-args.js';
 import { appStore } from './state.js';
 import { reserveLabelWidth, setReservedLabel } from './reserve-width.js';
+import { stopSmoothScrollAround } from './smooth-scroll.js';
 
 const LOG_TAIL_LINES = 40;
 
@@ -34,6 +36,14 @@ export function startupDecision(message) {
         || message === HOST_REQUIRED || message === TUN_CHOICE
         || message === HELPER_REQUIRED || message === PROFILE_UNSUPPORTED;
 }
+const descriptions = new Map([
+    [PROTECTION_UNAVAILABLE, 'kernelProtectionBlocked'],
+    [TUN_CHOICE, 'kernelTunChoice'],
+    [HELPER_REQUIRED, 'kernelExtInstall'],
+    [PROFILE_UNSUPPORTED, 'kernelCatalogBlocked'],
+    [HOST_REQUIRED, 'kernelTunRecovery'],
+    [PUBLICATION_BLOCKED, 'kernelPublicationBlocked'],
+]);
 const DOWN_CLASS = 'core-down';
 
 /** The dimmed sections behind the card (matches the `.core-down` rules in styles.css). */
@@ -114,6 +124,7 @@ function placeCard(card) {
     if (page) {
         if (card.parentElement !== page || page.firstElementChild !== card) {
             page.prepend(card);
+            stopSmoothScrollAround(card);
             card.scrollIntoView?.({ block: 'nearest' });
         }
     } else {
@@ -148,12 +159,7 @@ export function showCoreStartError(message, requestRelease, protectedStart = fal
     const blocked = message === PROTECTION_UNAVAILABLE;
     const choice = message === TUN_CHOICE && !protectedStart;
     const federation = message === HELPER_REQUIRED || message === PROFILE_UNSUPPORTED;
-    const description = blocked ? 'kernelProtectionBlocked'
-        : message === TUN_CHOICE ? 'kernelTunChoice'
-        : message === HELPER_REQUIRED ? 'kernelExtInstall'
-        : message === PROFILE_UNSUPPORTED ? 'kernelCatalogBlocked'
-        : message === HOST_REQUIRED ? 'kernelTunRecovery'
-        : message === PUBLICATION_BLOCKED ? 'kernelPublicationBlocked' : 'coreStartFailedSub';
+    const description = descriptions.get(message) ?? 'coreStartFailedSub';
     // The banner opens the home page that is showing (minimal or console);
     // on any other page it floats so its Retry is still reachable.
     const card = document.createElement('div');
@@ -167,7 +173,8 @@ export function showCoreStartError(message, requestRelease, protectedStart = fal
 
     const title = document.createElement('h3');
     title.className = 'core-error-title';
-    title.textContent = t(blocked ? 'kernelProtection' : federation ? 'kernelFederation' : 'coreStartFailedTitle');
+    const defaultTitle = federation ? 'kernelFederation' : 'coreStartFailedTitle';
+    title.textContent = t(blocked ? 'kernelProtection' : defaultTitle);
 
     const sub = document.createElement('p');
     sub.className = 'core-error-sub';
@@ -175,8 +182,9 @@ export function showCoreStartError(message, requestRelease, protectedStart = fal
 
     const detail = document.createElement('code');
     detail.className = 'core-error-detail';
-    detail.textContent = message;
-    detail.title = message;
+    const reserved = reservedCoreArgOf(message);
+    detail.textContent = reserved ? t('coreStartReservedArg', { arg: reserved }) : message;
+    detail.title = detail.textContent;
 
     const retry = document.createElement('button');
     retry.type = 'button';
@@ -280,7 +288,19 @@ export function showCoreStartError(message, requestRelease, protectedStart = fal
             setReservedLabel(retry, t('loading'), [action]);
             resolve();
         };
-        retry.addEventListener('click', resume, { once: true });
+        retry.addEventListener('click', async () => {
+            if (reserved) {
+                retry.disabled = release.disabled = true;
+                try {
+                    await dropSavedReservedArgs(invoke);
+                } catch {
+                    sub.textContent = t('kernelExtOperationError');
+                    retry.disabled = release.disabled = false;
+                    return;
+                }
+            }
+            resume();
+        });
         release.addEventListener('click', async () => {
             if (!requestRelease || release.disabled) return;
             retry.disabled = release.disabled = true;

@@ -2986,6 +2986,7 @@ pub(crate) async fn grant_linux_tun_permission(
     // authenticate: run both on the blocking pool, not an async worker.
     let core_path_owned = core_path_str.to_owned();
     let output = tokio::task::spawn_blocking(move || {
+        crate::kernel::guard::inspector_ready(true)?;
         let username = whoami().map_err(|e| format!("Failed to get username: {e}"))?;
         run_pkexec_grant(&core_path_owned, &username)
     })

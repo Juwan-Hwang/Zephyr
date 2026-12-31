@@ -128,7 +128,7 @@ Zephyr implements defense-in-depth security measures:
 | **Network** | SSRF Protection | DNS validation before subscription/rule URL downloads; redirects to private addresses blocked |
 | **Network** | DNS routing | Managed Mihomo TUN uses `dns-hijack` for matching DNS queries |
 | **Config** | Config Sanitization | Recursive removal of dangerous YAML fields, provider path traversal limits |
-| **Script** | Permission Control | Script execution constrained by resource limits and permission restrictions |
+| **Script** | Runtime Isolation | The script runtime exposes no network, filesystem, child-process, or worker API, and runs under time, memory, and other resource limits |
 | **Input** | Input Validation | IPC command entry points with length, format, and UTF-8 safety checks |
 | **Rate Limit** | Dual Rate Limiting | Fixed cooldown for standard commands + sliding window for Prism commands |
 | **File** | File Security | Secure permissions, UUID temp files, archive path traversal protection, symlink rejection, zip bomb detection |
@@ -254,7 +254,7 @@ Desktop package commands:
 pnpm --filter @zephyr/desktop typecheck
 pnpm --filter @zephyr/desktop test
 pnpm --filter @zephyr/desktop lint
-pnpm --filter @zephyr/desktop build:frontend   # CSS + CodeMirror bundle (src/cm6.bundle.js is committed)
+pnpm --filter @zephyr/desktop build:frontend   # CSS + CodeMirror / Lenis bundles (src/cm6.bundle.js, src/lenis.bundle.js are committed)
 ```
 
 Rust-side verification:

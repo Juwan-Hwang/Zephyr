@@ -964,7 +964,12 @@ fn parse_proxy_endpoint(yaml_val: &serde_yaml::Value) -> Option<ProxyEndpoint> {
 fn validate_custom_args(custom_args: &[String]) -> Result<Vec<String>, String> {
     zephyr_kernel::mihomo::DESCRIPTOR
         .filter_custom_args(custom_args)
-        .map_err(|e| e.to_string())
+        .map_err(|e| match e {
+            zephyr_kernel::LaunchError::BlockedArgument(flag) => {
+                format!("reserved_core_arg: {flag}")
+            }
+            other => other.to_string(),
+        })
 }
 
 /// Global user preferences to inject into runtime config.
@@ -3471,10 +3476,18 @@ async fn start_core_locked(
     #[cfg(target_os = "linux")]
     let linux_tun = crate::kernel::guard::opens_device(&config_to_write)?;
     #[cfg(target_os = "linux")]
-    if linux_tun || crate::kernel::guard::pending() {
+    {
         let host = app.clone();
+        let executable = exe_path.clone();
         let ready = tokio::task::spawn_blocking(move || {
-            crate::kernel::guard::ensure_with(&host, linux_tun, false)
+            use crate::kernel::guard;
+            if linux_tun || guard::pending() {
+                guard::ensure_with(&host, linux_tun, false)?;
+            }
+            if guard::needs_inspector(&executable) {
+                guard::inspector_ready(false)?;
+            }
+            Ok::<_, &'static str>(())
         })
         .await;
         if !matches!(ready, Ok(Ok(()))) {
@@ -3582,7 +3595,22 @@ async fn start_core_locked(
             }
         }
         #[cfg(target_os = "macos")]
-        wait_for_port_free(DEFAULT_API_PORT).await;
+        {
+            let executable = exe_path.clone();
+            if tokio::task::spawn_blocking(move || {
+                crate::kernel::supervisor::macos_root::ordinary_occupied(&executable)
+            })
+            .await
+            .map_err(|e| format!("Kernel ownership check failed: {e}"))?
+            .map_err(|e| format!("Cannot inspect managed kernel processes: {e}"))?
+            {
+                return Err(format!(
+                    "A previous kernel is still running. Stop {} in Activity Monitor and retry.",
+                    exe_path.display()
+                ));
+            }
+            wait_for_port_free(DEFAULT_API_PORT).await;
+        }
         // The old core is stopped: forget the previous run's log, so this run's failure shows
         // its own log (a failed preflight below writes one) instead of an older run's. With TUN
         // active the root core keeps running, so its log stays the one to show.

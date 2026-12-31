@@ -77,6 +77,31 @@ const FIRST: NonZeroU64 = NonZeroU64::MIN;
 const SECOND: NonZeroU64 = NonZeroU64::MAX;
 
 #[test]
+fn only_the_running_owner_can_idle_without_a_deadline() {
+    let account = Arc::default();
+    let mut owner = open(&account);
+    let handle = Arc::default();
+    let request = start(FIRST);
+    assert!(owner.idle_timeout().is_some());
+    assert!(matches!(
+        send(&mut owner, Request::PrepareCore(request.clone()), &handle),
+        Response::Prepared(_)
+    ));
+    assert_eq!(owner.idle_timeout(), Some(PREPARED_TTL));
+    assert!(matches!(
+        send(&mut owner, Request::StartCore(request), &handle),
+        Response::Started { .. }
+    ));
+    assert_eq!(owner.idle_timeout(), None);
+    assert!(open(&account).idle_timeout().is_some());
+    assert!(matches!(
+        send(&mut owner, Request::StopCore { instance: FIRST }, &handle),
+        Response::Stopped { .. }
+    ));
+    assert!(owner.idle_timeout().is_some());
+}
+
+#[test]
 fn guard_requires_a_live_owner_to_attach_and_never_assumes_support() {
     let account = Arc::default();
     for (action, code) in [

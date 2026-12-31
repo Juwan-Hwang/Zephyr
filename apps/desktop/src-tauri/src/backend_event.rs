@@ -272,10 +272,14 @@ pub fn emit_to_main<S: Serialize + Clone>(app: &AppHandle, event: &str, payload:
 
 /// All three sinks see the same closed catalogue of diagnostic messages.
 pub fn emit_backend_event(event: &BackendEvent) {
-    eprintln!("{}", event.log_line());
+    record_backend_event(event);
     if let Some(handle) = APP_HANDLE.get() {
         emit_to_main(handle, "backend-event", event);
     }
+}
+
+pub(crate) fn record_backend_event(event: &BackendEvent) {
+    eprintln!("{}", event.log_line());
     if let Some(writer) = APP_LOG_WRITER.get().filter(|_| is_app_log_active()) {
         if writer.write_event(event).is_err() {
             eprintln!("[log-writer] Failed to persist application diagnostic");

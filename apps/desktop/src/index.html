@@ -93,7 +93,7 @@
             </div>
 
             <!-- Dashboard Page -->
-            <div data-page="home" class="flex-1 flex flex-col px-8 pt-4 gap-4 overflow-y-auto custom-scrollbar relative">
+            <div data-page="home" data-smooth-scroll class="flex-1 flex flex-col px-8 pt-4 gap-4 overflow-y-auto custom-scrollbar relative">
 
                 <!-- Switch strip: system proxy, mode, TUN -->
                 <div id="home-strip" class="glass-card home-strip relative z-10 shrink-0">
@@ -220,7 +220,7 @@
                     </div>
                 </header>
 
-                <div id="configs-list" class="flex-1 overflow-y-auto space-y-3 pt-2 -mt-2 custom-scrollbar relative z-10">
+                <div id="configs-list" data-smooth-scroll data-edge-fade class="flex-1 overflow-y-auto space-y-3 pt-2 -mt-2 custom-scrollbar relative z-10">
                     <!-- Subscriptions will be rendered here -->
                 </div>
 
@@ -285,7 +285,7 @@
                             </div>
                         </div>
                         <!-- Override cards list -->
-                        <div id="plugin-list" class="flex-1 overflow-y-auto overflow-x-hidden space-y-2 pb-1 custom-scrollbar">
+                        <div id="plugin-list" data-smooth-scroll data-edge-fade class="flex-1 overflow-y-auto overflow-x-hidden space-y-2 pb-1 custom-scrollbar">
                             <!-- Override cards rendered by plugins.js -->
                         </div>
                         <!-- Script editor area -->
@@ -374,7 +374,7 @@
                 <!-- Group Explanation Bar: shown when uiGroup differs from effectiveGroup -->
                 <div id="group-explanation-bar" class="group-mismatch-bar hidden relative z-10 shrink-0" role="status" data-flex-class="flex"></div>
                 <!-- Container added p-4 to prevent 3D scale clipping -->
-                <div id="proxies-list" role="listbox" aria-label="Proxy Nodes" class="grid gap-4 overflow-y-auto px-4 pt-4 pb-0 -mx-4 -mt-4 custom-scrollbar relative z-10">
+                <div id="proxies-list" data-smooth-scroll data-edge-fade role="listbox" aria-label="Proxy Nodes" class="grid gap-4 overflow-y-auto px-4 pt-4 pb-0 -mx-4 -mt-4 custom-scrollbar relative z-10">
                     <!-- Cards will be injected here -->
                 </div>
             </div>
@@ -408,13 +408,13 @@
                         </button>
                     </div>
                 </header>
-                <div id="rl-content" class="flex-1 overflow-y-auto custom-scrollbar pt-2 -mt-2 px-1 -mx-1 space-y-4 relative z-10">
+                <div id="rl-content" data-smooth-scroll data-edge-fade class="flex-1 overflow-y-auto custom-scrollbar pt-2 -mt-2 px-1 -mx-1 space-y-4 relative z-10">
                     <!-- Rendered by rule-library.js -->
                 </div>
             </div>
 
             <!-- Settings Page -->
-            <div data-page="settings" class="flex-1 hidden flex flex-col px-8 pt-4 pb-10 overflow-y-auto custom-scrollbar relative">
+            <div data-page="settings" data-smooth-scroll class="flex-1 hidden flex flex-col px-8 pt-4 pb-10 overflow-y-auto custom-scrollbar relative">
 
                 <h2 class="text-2xl font-light text-[var(--text-primary)] mb-6 relative z-10" data-i18n="settingsTitle">Settings</h2>
 
@@ -1146,6 +1146,31 @@
                                 </button>
                                 </div>
                             </div>
+
+                            <!-- TUN service (Windows; divider included so it hides with the row elsewhere) -->
+                            <div id="tun-service-item" class="flex flex-col" style="display: none">
+                                <div class="h-px bg-[var(--zephyr-bg-muted)] mb-4"></div>
+                                <div class="flex items-center justify-between gap-4">
+                                <div class="flex items-center gap-4">
+                                    <div class="text-[var(--text-secondary)]">
+                                        <svg aria-hidden="true" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                                    </div>
+                                    <div>
+                                        <p class="text-sm font-semibold text-[var(--text-primary)]" data-i18n="tunServiceTitle">TUN service</p>
+                                        <p class="text-2xs text-[var(--text-muted)]" data-i18n="tunServiceDesc">Runs the core with administrator rights for TUN mode, without restarting Zephyr</p>
+                                        <p id="tun-service-state" class="text-2xs text-[var(--text-secondary)] mt-0.5" aria-live="polite"></p>
+                                    </div>
+                                </div>
+                                <div class="flex items-center gap-2 shrink-0">
+                                    <button id="tun-service-install-btn" class="row-action hidden">
+                                        <span id="tun-service-install-label" data-i18n="tunServiceInstallAction">Install</span>
+                                    </button>
+                                    <button id="tun-service-uninstall-btn" class="row-action hidden">
+                                        <span data-i18n="tunServiceUninstallAction">Remove</span>
+                                    </button>
+                                </div>
+                                </div>
+                            </div>
                         </div>
                     </section>
 
@@ -1487,7 +1512,7 @@
             </div>
 
             <!-- Advanced Page -->
-            <div data-page="advanced" class="flex-1 flex flex-col px-8 pt-4 pb-10 gap-6 overflow-y-auto hidden custom-scrollbar relative">
+            <div data-page="advanced" data-smooth-scroll class="flex-1 flex flex-col px-8 pt-4 pb-10 gap-6 overflow-y-auto hidden custom-scrollbar relative">
 
                 <header class="flex items-center gap-3 relative z-10">
                     <button type="button" id="btn-back-settings" class="btn-ghost shrink-0" data-i18n-title="backToSettings" title="Back to Settings" data-i18n-aria-label="backToSettings" aria-label="Back to Settings">
@@ -1505,7 +1530,7 @@
                     <p class="settings-section-desc" data-i18n="customArgsDesc">Extra Mihomo flags, one per line</p>
                     <div class="glass-card p-5 space-y-3">
                         <div class="textarea-paste-wrapper">
-                            <textarea id="custom-args-input" class="form-control form-control-mono w-full h-24 p-3 text-xs" aria-label="Custom Startup Arguments" data-i18n-aria-label="customArgs" placeholder="--ext-ui ui&#10;--another-flag" spellcheck="false"></textarea>
+                            <textarea id="custom-args-input" class="form-control form-control-mono w-full h-24 p-3 text-xs" aria-label="Custom Startup Arguments" data-i18n-aria-label="customArgs" placeholder="-m&#10;--another-flag" spellcheck="false"></textarea>
                             <button type="button" id="custom-args-paste-btn" class="btn-paste-base btn-textarea-paste" title="Paste" data-i18n-title="paste" aria-label="Paste" data-i18n-aria-label="paste">
                                 <svg aria-hidden="true" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>
                             </button>

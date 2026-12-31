@@ -17,7 +17,7 @@ import {
 import { fetchProxyGroups } from './proxy-groups.js';
 import { showNotification } from './notifications.js';
 import { translations, currentLang } from '../i18n.js';
-import { invalidateSettingsCache } from './cache.js';
+import { invalidateSettingsCache, invalidateProxiesCache, invalidateConfigCacheOnly } from './cache.js';
 import { Bus, Events } from './events.js';
 import { modesLogger } from '../utils/logger.js';
 import { toError } from '../types/guards.js';
@@ -119,10 +119,17 @@ export async function applyMode(mode) {
             // reconcile the buttons with the live core instead of leaving
             // the previous mode highlighted. Awaited while the switch guard
             // is still held, so a later switch cannot be overwritten by
-            // this older snapshot.
+            // this older snapshot. A read of the groups begun before the
+            // switch may describe the old mode: it is dropped, and so is the
+            // cached /configs the redraw would take the old mode from.
+            invalidateProxiesCache();
+            invalidateConfigCacheOnly();
             try {
                 const m = await import('./proxies.js');
                 await m.syncCoreConfig();
+                // The node list follows the mode the core now runs (a
+                // background read only repaints figures, not another mode's groups).
+                void m.refreshProxies();
             } catch (e) {
                 modesLogger.warn('Failed to reconcile mode after switch failure', e);
             }
@@ -136,6 +143,9 @@ export async function applyMode(mode) {
         // The backend writes settings.json, so drop the cached snapshot:
         // other readers take the mode from `getSettingsCached()`.
         invalidateSettingsCache();
+        invalidateProxiesCache();
+        // The node list picks its groups by the mode in the cached /configs.
+        invalidateConfigCacheOnly();
         updateModeUI(mode);
 
         // The mode command has already verified the selection. A second PUT

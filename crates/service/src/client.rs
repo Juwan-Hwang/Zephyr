@@ -159,18 +159,18 @@ pub fn unexpected(response: &Response) -> ClientError {
     ClientError::Io(format!("unexpected answer from the service: {response:?}"))
 }
 
-/// The client end of the pipe, opened for overlapped I/O: each read and
-/// write waits at most until the current deadline, then is cancelled.
-struct Pipe {
+/// Both ends use overlapped I/O. Reads and writes share an absolute deadline
+/// so a peer cannot keep an incomplete frame alive by trickling bytes.
+pub struct Pipe {
     file: std::fs::File,
     /// Manual-reset event the overlapped operations signal.
     event: OwnedHandle,
-    deadline: Deadline,
+    deadline: Option<Deadline>,
     step: &'static str,
 }
 
 impl Pipe {
-    fn new(file: std::fs::File) -> Result<Self, ClientError> {
+    pub fn new(file: std::fs::File) -> Result<Self, ClientError> {
         use windows_sys::Win32::System::Threading::CreateEventW;
         // SAFETY: no attributes and no name; a manual-reset event, unsignaled.
         let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
@@ -185,14 +185,25 @@ impl Pipe {
         Ok(Self {
             file,
             event,
-            deadline: Deadline::after(CONNECT_TIMEOUT),
+            deadline: Some(Deadline::after(CONNECT_TIMEOUT)),
             step: "connect",
         })
     }
 
-    const fn set_deadline(&mut self, deadline: Deadline, step: &'static str) {
-        self.deadline = deadline;
+    /// Only the server waiting for an active owner's first byte can idle
+    /// indefinitely. Restore the frame deadline before reading any more.
+    pub fn set_idle_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.deadline = timeout.map(Deadline::after);
+        self.step = "idle";
+    }
+
+    pub const fn set_deadline(&mut self, deadline: Deadline, step: &'static str) {
+        self.deadline = Some(deadline);
         self.step = step;
+    }
+
+    fn wait_ms(&self) -> Option<u32> {
+        self.deadline.map_or(Some(u32::MAX), |end| end.wait_ms())
     }
 
     /// Run one overlapped read (`write == None`) or write, waiting until the
@@ -207,7 +218,7 @@ impl Pipe {
 
         let handle = self.file.as_raw_handle();
         let event = self.event.as_raw_handle();
-        if self.deadline.wait_ms().is_none() {
+        if self.wait_ms().is_none() {
             return Err(timed_out(self.step));
         }
         // SAFETY: resets an event this pipe owns.
@@ -254,7 +265,7 @@ impl Pipe {
                 code => return Err(win_error(code)),
             }
             // Re-read the deadline: the wait starts now.
-            let wait = self.deadline.wait_ms().unwrap_or(0);
+            let wait = self.wait_ms().unwrap_or(0);
             // SAFETY: waits on an event this pipe owns.
             if unsafe { WaitForSingleObject(event, wait) } != WAIT_OBJECT_0 {
                 // Out of time: cancel, then wait for the cancellation, so the

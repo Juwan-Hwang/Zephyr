@@ -68,6 +68,18 @@ describe('motion tokens', () => {
     });
 });
 
+describe('subscription expiry text', () => {
+    it('darkens the light theme\'s warning ink so the small text stays readable', () => {
+        const css = read('styles.css');
+        expect(css).toMatch(/html:not\(\.dark\) \.sub-expiry\[data-tone="warning"\] \{ color: color-mix\(in srgb, var\(--zephyr-color-warning\) 62%, #000\); \}/);
+    });
+
+    it('lightens the dark theme\'s danger ink so the small text stays readable', () => {
+        const css = read('styles.css');
+        expect(css).toMatch(/html\.dark \.sub-expiry\[data-tone="danger"\] \{ color: #f87171; \}/);
+    });
+});
+
 describe('Windows country-flag font', () => {
     it('ships the woff2 and scopes it to regional indicators / flag tags', () => {
         expect(fs.existsSync(path.join(SRC, 'fonts/ZephyrCountryFlags.woff2'))).toBe(true);

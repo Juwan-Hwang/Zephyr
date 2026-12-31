@@ -51,7 +51,7 @@
 │  按 UI 中拖拽顺序依次执行                           │
 │  每个: main(config) → 返回修改后的 config           │
 │  容错: 单个失败不中断管道，记录日志继续              │
-│  沙箱: QuickJS + 5 层纵深防御                       │
+│  沙箱: QuickJS（无宿主 I/O）+ 运行时加固 + 资源限制 │
 └────────────────────────────────────────────────────┘
     │
     ▼
@@ -79,7 +79,7 @@
 | **适用场景** | 规则注入、DNS/TUN 配置、代理组微调 | 动态分组、条件逻辑、复杂数据变换 |
 | **学习曲线** | 低（声明式，YAML 即配置） | 中（需要编程基础） |
 | **灵活性** | 中（DSL 操作符覆盖常见场景） | 高（图灵完备，任意逻辑） |
-| **安全性** | 高（纯数据，无代码执行） | 高（QuickJS 沙箱 + 5 层纵深防御） |
+| **安全性** | 高（纯数据，无代码执行） | 高（QuickJS 沙箱 + 运行时加固） |
 | **调试** | Prism Trace 报告 | `log.*` 输出 + 执行结果面板 |
 | **编辑器** | Prism DSL 高亮 + 自动补全 | JavaScript 语法高亮 + 自动补全 |
 | **条件执行** | `__when__` 块 | 脚本内 `if` 判断 |
@@ -222,20 +222,29 @@ tun:
     stack: system
 ```
 
-### 5.5 `$filter` — 元素过滤
-
-用 JS 表达式过滤数组元素。表达式中的 `p` 代表当前元素，返回 `true` 保留，`false` 移除。
+`$default` 以整个字段为单位判断：字段已存在时整块都不注入，不会逐个补缺失的子键。同一字段下也可以同时写普通键，普通键照常深度合并：
 
 ```yaml
-# 过滤掉名称包含"过期"的节点
-proxies:
-  $filter: "p.name.includes('过期')"
+dns:
+  enable: true        # 始终合并
+  $default:           # dns 不存在时才注入
+    enhanced-mode: redir-host
+```
 
-# 过滤掉 TLS 未启用的节点
+### 5.5 `$filter` — 元素过滤
+
+用表达式筛选数组元素。表达式中的 `p` 代表当前元素，**返回 `true` 保留，`false` 移除**（想按条件删除请用 `$remove`）。
+
+```yaml
+# 只保留名称包含"香港"的节点
+proxies:
+  $filter: "p.name.includes('香港')"
+
+# 只保留启用了 TLS 的节点
 proxies:
   $filter: "p.tls === true"
 
-# 过滤掉 skip-cert-verify 为 true 的节点
+# 只保留没有开启 skip-cert-verify 的节点
 proxies:
   $filter: "!p['skip-cert-verify']"
 ```
@@ -352,6 +361,18 @@ __when__:
 | `linux` | Linux 系统 |
 | `android` | Android 系统 |
 | `ios` | iOS 系统 |
+
+### 单条规则的 `__when__`
+
+`rules` 的 `$prepend` / `$append` 中，可以给单条规则加条件，条件字段与上表相同。条件不满足的规则不会写入配置；条件写错（如未知字段、格式错误）时该文件解析失败并报错。
+
+```yaml
+rules:
+  $prepend:
+    - __when__: { platform: windows }
+      __rule__: "PROCESS-NAME,Teams.exe,DIRECT"
+    - "DOMAIN-SUFFIX,example.com,{{proxy}}"
+```
 
 ### 规则库中的 `__when__`
 
@@ -503,6 +524,8 @@ env.profileName   // 当前 Profile 名称
 
 #### `utils` — 结构化工具（推荐使用）
 
+在 `main(config)` 里，`utils.*` 与直接修改 `config` 作用于同一份数据，可以混用。`remove(pred)` 删除 `pred` 返回 `true` 的元素；`prepend` / `append` / `addProxy` 等既接受多个参数，也接受一个数组。
+
 ```javascript
 // 代理节点工具
 utils.proxies.filter(pred)               // 过滤代理节点
@@ -593,15 +616,17 @@ config['proxy-groups'].forEach(function(group) {
 
 ### 9.3 沙箱安全机制
 
-Zephyr 使用 **5 层纵深防御**：
+脚本的隔离由运行时保证，执行前的静态检查只负责尽早给出清晰的报错：
 
-| 层级 | 机制 | 说明 |
-|------|------|------|
-| 第 1 层 | 词法验证 | 编译前拒绝 `eval`/`Function`/`require` 等危险标识符 |
-| 第 2 层 | 危险属性删除 | 运行时删除 `globalThis.eval`/`Function`/`require` 等全局属性 |
-| 第 3 层 | Per-property 锁定 | `Object.defineProperty` 将危险属性设为不可配置 accessor（getter/setter 均抛异常） |
-| 第 4 层 | 原型链阻断 | 内置构造器的 `prototype.constructor` 设为不可配置 getter，阻止 `constructor.constructor` 逃逸 |
-| 第 5 层 | Strict mode + JSON 冻结 | `'use strict'` 执行，`JSON` 对象冻结，config 为深拷贝 |
+| 机制 | 说明 |
+|------|------|
+| 运行时无宿主能力 | QuickJS 中没有文件、网络、子进程、模块加载 API，脚本只能使用下文列出的 `config` / `utils` / `patch` / `store` / `env` / `log` |
+| 动态代码执行被锁死 | `eval` 被删除；普通函数、async 函数、generator 的 `constructor` 都被替换为只会抛错的函数且不可改写，`(()=>{}).constructor(...)` 之类的写法无法拿回 `Function` |
+| 危险全局名不可用 | `Reflect`、`Proxy`、`WebAssembly`、`process`、`require` 等访问即抛错，也不能被重新定义 |
+| 资源限制 | 内存上限、执行超时、中断检查（见下表） |
+| 静态检查 | 只检查代码本身，**注释和字符串里的单词不会触发**；拒绝 `eval`、`Function`、`require`、`import`、`__proto__`、`Reflect`、`WebAssembly` 等标识符，以及 `this['eval']`、`'ev' + 'al'` 这类拼接写法 |
+
+> 正常写法不会被误拦截：在注释或日志字符串里写 `process`、`import`，使用 `re.exec(s)`、`p['ws-opts'].path`、`class` 和 `constructor()` 都可以。
 
 ### 9.4 资源限制
 
@@ -614,8 +639,8 @@ Zephyr 使用 **5 层纵深防御**：
 | `maxScriptSizeBytes` | 10 MB | 脚本源码最大大小 |
 | `maxConfigBytes` | 10 MB | 配置最大大小 |
 | `maxStringLength` | 1 MB | 单个字符串最大长度 |
-| `maxLoopIterations` | 100,000 次 | 循环最大迭代次数 |
-| `maxRecursionDepth` | 32 层 | 最大递归深度 |
+| `maxLoopIterations` | 100,000 次 | 中断检查次数上限。QuickJS 约每执行 1 万条字节码检查一次，所以这不是循环次数；死循环通常先被 `maxExecutionTimeMs` 终止 |
+| `maxRecursionDepth` | 32 层 | `fn.call()` / `fn.apply()` 的最大嵌套深度。普通递归不受此项限制，超出 JS 调用栈（1 MiB）时抛出 RangeError |
 
 超出限制将终止脚本执行并记录错误。
 
@@ -626,6 +651,8 @@ Zephyr 使用 **5 层纵深防御**：
 ```javascript
 eval("code");                    // ❌ 禁止动态代码执行
 new Function("return 1");        // ❌ 禁止 Function 构造器
+(() => {}).constructor("...");   // ❌ 同上，运行时抛错
+Reflect.apply(fn, null, []);     // ❌ Reflect / Proxy 不可用
 require('fs');                   // ❌ 禁止模块加载
 import('fs');                    // ❌ 禁止动态导入
 fetch('http://...');             // ❌ 禁止网络请求（默认）
@@ -991,11 +1018,17 @@ JS 覆写脚本创建了与原始配置中同名的代理组。解决方法：
 
 ### Q: Prism DSL 的 `$filter` / `$transform` 表达式支持什么语法？
 
-支持标准 JavaScript 表达式，但有以下限制：
-- `p` 代表当前元素
-- 不能使用 `eval`、`Function` 等动态代码
-- 表达式必须是单个表达式，不能是语句块
-- 可以使用逻辑运算符（`&&`、`||`、`!`）、比较运算符、字符串方法（`includes`、`startsWith`、`indexOf`、`replace`）
+DSL 表达式由 Prism 内置的求值器执行（不经过 JS 引擎），支持的是 JavaScript 写法的一个子集：
+- `p` 代表当前元素，字段写作 `p.name` 或 `p['skip-cert-verify']`
+- 比较：`==` / `===` / `!=` / `!==` / `>` / `>=` / `<` / `<=`
+- 逻辑：`&&`、`||`、`!`、括号；单独写字段（如 `p.tls`、`!p['skip-cert-verify']`）按 JavaScript 真值判断
+- 字符串方法：`includes`、`startsWith`、`endsWith`、`match(/正则/)`，以及与 `-1` / `0` 比较的 `indexOf`（如 `p.name.indexOf('香港') !== -1`）；数组可用 `includes`（如 `p.alpn.includes('h2')`）
+- 正则判断：`/香港|HK/i.test(p.name)` 与 `p.name.match(/香港|HK/i)` 等价，支持 `i`（忽略大小写）标志
+- 元素没有的字段按 `undefined` 处理：`p.tls === true` 对没有 `tls` 字段的节点为 `false`
+- `$transform` 可写成赋值 `p.name = p.name.replace(/正则/, '')`（多个用 `;` 分隔），或对象 `{...p, tls: true}`
+- 不支持三元运算符、任意函数调用等更复杂的语法，这类逻辑请改用 JS 覆写
+
+表达式写错时该元素会被原样保留，并在日志中记录一条警告。
 
 ### Q: 远程覆写的 URL 无法访问怎么办？
 

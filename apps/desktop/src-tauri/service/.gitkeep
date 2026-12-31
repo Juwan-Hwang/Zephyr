@@ -1,0 +1,2 @@
+The release workflow builds the TUN service (crates/service) into this
+directory as zephyr-service.exe before the Windows bundle is made.

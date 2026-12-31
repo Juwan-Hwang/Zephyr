@@ -1,14 +1,16 @@
 //! Local pipe authenticated by the Windows access token and SCM account list.
 use super::{launch, runtime::runtime, snapshot::Snapshot, token};
 use std::{
-    io::{BufReader, Write as _},
-    os::windows::io::{AsRawHandle as _, OwnedHandle},
+    io::{BufRead as _, BufReader, Write as _},
+    os::windows::io::OwnedHandle,
     sync::Arc,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_PIPE_CONNECTED, HANDLE, WAIT_TIMEOUT},
+    Foundation::{ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, WAIT_TIMEOUT},
     Security::{SECURITY_ATTRIBUTES, TOKEN_QUERY},
-    Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX},
+    Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    },
     System::{
         Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
@@ -18,13 +20,16 @@ use windows_sys::Win32::{
             OpenProcess, OpenProcessToken, WaitForSingleObject, PROCESS_DUP_HANDLE,
             PROCESS_QUERY_LIMITED_INFORMATION,
         },
+        IO::{GetOverlappedResult, OVERLAPPED},
     },
 };
 use zephyr_service::{
+    client::Pipe,
     protocol::{
         decode_request, encode, read_frame, ErrorCode, Response, MAX_FRAME_BYTES, PIPE_NAME,
     },
     security::pipe_sddl,
+    timeouts::{Deadline, REQUEST_TIMEOUT},
     win::{last_error, wide, SecurityDescriptor},
 };
 
@@ -48,6 +53,7 @@ fn create_instance(descriptor: &SecurityDescriptor, first: bool) -> Result<Owned
     };
     let buffer = u32::try_from(MAX_FRAME_BYTES).unwrap_or(u32::MAX);
     let open_mode = PIPE_ACCESS_DUPLEX
+        | FILE_FLAG_OVERLAPPED
         | if first {
             FILE_FLAG_FIRST_PIPE_INSTANCE
         } else {
@@ -73,6 +79,25 @@ fn create_instance(descriptor: &SecurityDescriptor, first: bool) -> Result<Owned
     token::owned(pipe).ok_or_else(|| "CreateNamedPipeW returned no pipe".to_owned())
 }
 
+fn accept(pipe: &OwnedHandle) -> bool {
+    let handle = token::raw(pipe);
+    // Connect is the sole pending operation, so the pipe itself signals it.
+    let mut operation = OVERLAPPED::default();
+    // SAFETY: the pipe and operation remain live through completion below.
+    if unsafe { ConnectNamedPipe(handle, &mut operation) } != 0 {
+        return true;
+    }
+    match last_error() {
+        ERROR_PIPE_CONNECTED => true,
+        ERROR_IO_PENDING => {
+            let mut ignored = 0;
+            // SAFETY: wait for this connect before handing the pipe to a worker.
+            unsafe { GetOverlappedResult(handle, &operation, &mut ignored, 1) != 0 }
+        }
+        _ => false,
+    }
+}
+
 fn accept_loop(descriptor: &SecurityDescriptor, first: OwnedHandle) {
     let mut next = Some(first);
     loop {
@@ -86,10 +111,7 @@ fn accept_loop(descriptor: &SecurityDescriptor, first: OwnedHandle) {
                 continue;
             }
         };
-        // SAFETY: `pipe` is a server end created without overlapped I/O.
-        let connected = unsafe { ConnectNamedPipe(token::raw(&pipe), std::ptr::null_mut()) } != 0
-            || last_error() == ERROR_PIPE_CONNECTED;
-        if !connected {
+        if !accept(&pipe) {
             continue;
         }
         // Listen again before serving this client: once its worker finishes
@@ -130,8 +152,14 @@ fn client(pipe: HANDLE, sid: &str) -> Option<OwnedHandle> {
 }
 
 fn serve(pipe: OwnedHandle) {
-    let mut reader = BufReader::new(std::fs::File::from(pipe));
-    let raw = reader.get_ref().as_raw_handle();
+    let raw = token::raw(&pipe);
+    let Ok(pipe) = Pipe::new(std::fs::File::from(pipe)) else {
+        return;
+    };
+    let mut reader = BufReader::new(pipe);
+    reader
+        .get_mut()
+        .set_deadline(Deadline::after(REQUEST_TIMEOUT), "hello");
     let Ok(Some(mut frame)) = read_frame(&mut reader) else {
         return;
     };
@@ -181,9 +209,19 @@ fn serve(pipe: OwnedHandle) {
             },
         };
         let Ok(line) = encode(&reply) else { break };
+        reader
+            .get_mut()
+            .set_deadline(Deadline::after(REQUEST_TIMEOUT), "reply");
         if reader.get_mut().write_all(&line).is_err() || session.closed() {
             break;
         }
+        reader.get_mut().set_idle_timeout(session.idle_timeout());
+        if !reader.fill_buf().is_ok_and(|bytes| !bytes.is_empty()) {
+            break;
+        }
+        reader
+            .get_mut()
+            .set_deadline(Deadline::after(REQUEST_TIMEOUT), "request");
         let Ok(Some(next)) = read_frame(&mut reader) else {
             break;
         };

@@ -285,8 +285,10 @@ class Batch(unittest.TestCase):
             report(rows)
         for field, value in [('gap_ms', 0), ('failures', True), ('new_connections', 4),
                              ('timeouts', 1), ('before', rows[-1]['before'])]:
-            with self.subTest(field=field), self.assertRaises(ValueError):
-                report([*rows, dict(self.trial(30), **{field: value})])
+            with self.subTest(field=field):
+                edited = dict(self.trial(30), **{field: value})
+                with self.assertRaises(ValueError):
+                    report([*rows, edited])
         trial = self.trial(30)
         trial['after']['kernel'] = 'f'*64
         with self.assertRaises(ValueError):

@@ -7,7 +7,8 @@ targets = ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows
 [advisories]
 # cargo-deny does not support ignoreUntil/expiry fields (unlike osv-scanner.toml).
 # Review-by dates below mirror the OSV ignoreUntil = 2027-12-31 for periodic
-# re-evaluation.  Ignored advisories are NOT fully suppressed from cargo-deny
+# re-evaluation (RUSTSEC-2026-0724 is due earlier, by its OSV
+# ignoreUntil = 2027-06-30).  Ignored advisories are NOT fully suppressed from cargo-deny
 # output — cargo-deny still emits an advisory-ignored note when encountering
 # them.  See osv-scanner.toml for the time-bounded suppressions of the same
 # advisory IDs.
@@ -31,6 +32,15 @@ ignore = [
   # Transitive via hyper/h2; upgrade blocked by Tauri's reqwest/hyper stack.
   # Track: https://rustsec.org/advisories/RUSTSEC-2026-0258.html
   "RUSTSEC-2026-0258",
+  # zbus unknown header field stops the D-Bus connection (RUSTSEC-2026-0724)
+  # Only zbus >=6.9.0 is fixed; zbus 5.x has no fixed release and is pinned
+  # to ^5 by tauri-plugin-notification / -opener / -single-instance. The
+  # zbus 6 copy (via notify-rust) is already on 6.9.0. Linux-only, session
+  # bus: a peer in the user's own session could stop notifications or the
+  # single-instance handoff until restart.
+  # Review by: 2027-06-30 (osv-scanner.toml ignoreUntil for this entry).
+  # Track: https://rustsec.org/advisories/RUSTSEC-2026-0724.html
+  "RUSTSEC-2026-0724",
   # chrono unmaintained (RUSTSEC-2026-0543): maintenance notice only, no
   # vulnerability and no fixed release. It is a direct dependency (local
   # timestamps in logs, backups and events) and also comes in through
@@ -67,6 +77,13 @@ ignore = [
 #   Transitive via hyper/h2 (Tauri's reqwest stack); upgrade to h2 >=0.4.16 blocked
 #   by current hyper/reqwest versions. Tracked until upstream stack updates.
 #   Track: https://rustsec.org/advisories/RUSTSEC-2026-0258.html
+#
+# RUSTSEC-2026-0724: zbus stops reading at an unknown header field
+#   zbus 6 (notify-rust) upgraded 6.5.0 → 6.9.0 (fixed). zbus 5.19.0 stays:
+#   no fixed 5.x release, and the Tauri notification / opener /
+#   single-instance plugins require zbus ^5. Drop the waiver once they move
+#   to zbus >=6.9. Review by: 2027-06-30 (its OSV ignoreUntil).
+#   Track: https://rustsec.org/advisories/RUSTSEC-2026-0724.html
 #
 # RUSTSEC-2026-0543: chrono unmaintained, no fixed release
 #   Direct dependency and transitive via clash-prism-*, so the crate stays in

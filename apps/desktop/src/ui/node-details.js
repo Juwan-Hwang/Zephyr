@@ -38,6 +38,16 @@ export function typeLabel(raw) {
 }
 
 /**
+ * The label `labels` gives `raw`, or '' for a value it does not know.
+ * @param {Record<string, string>} labels
+ * @param {string | undefined} raw
+ */
+function ownLabel(labels, raw) {
+    // Own keys only: a "constructor" state is not Object's.
+    return raw && Object.prototype.hasOwnProperty.call(labels, raw) ? labels[raw] : '';
+}
+
+/**
  * A country code as the user's language names it, else the provider's name.
  * @param {ExitIpInfo} info
  * @param {string} [lang]
@@ -168,6 +178,11 @@ export function buildDetailRows(info, { now = Date.now(), lang = currentLang } =
     add('connection', 'ndConnType', typeLabel(info.connection_type));
     add('iptype', 'ndIpType', typeLabel(info.user_type));
     if (typeof info.is_anycast === 'boolean') add('anycast', 'ndAnycast', t(info.is_anycast ? 'ndYes' : 'ndNo'));
+    // Cloudflare's own view of the exit: the data centre it reached, and
+    // whether it is WARP or goes through Gateway.
+    if (info.colo) add('colo', 'ndColo', info.colo_city ? `${info.colo} · ${info.colo_city}` : info.colo);
+    add('warp', 'ndWarp', ownLabel({ off: t('ndNo'), on: t('ndYes'), plus: 'WARP+' }, info.warp));
+    add('gateway', 'ndGateway', ownLabel({ off: t('ndNo'), on: t('ndYes') }, info.gateway));
     if (typeof info.is_eu === 'boolean') add('eu', 'ndEu', t(info.is_eu ? 'ndYes' : 'ndNo'));
     return rows;
 }
@@ -206,6 +221,15 @@ export function closeNodeDetails(refocus = false, owner = undefined) {
         ? home.querySelector('button:not([disabled]):not([hidden]), [tabindex="0"]')
         : null);
     fallback?.focus({ preventScroll: true });
+}
+
+/**
+ * Whether the card is open for an IP line inside `owner` (the user is
+ * reading or using it, so what it belongs to should not be redrawn).
+ * @param {Element | null | undefined} owner
+ */
+export function nodeDetailsOpenIn(owner) {
+    return !!open && !!owner && (owner.contains(open.anchor) || (!!open.home && owner.contains(open.home)));
 }
 
 /**
@@ -416,12 +440,20 @@ export async function openNodeDetails(anchor, leaf, knownInfo = null) {
         if (open?.el !== el || !(event.target instanceof Node) || el.contains(event.target)) return;
         if (event.target.contains(open.anchor)) closeNodeDetails(el.contains(document.activeElement));
     };
+    // The exit's local time ticks on while the card stays open.
+    const clockTimer = setInterval(() => {
+        const v = body.querySelector('[data-row="timezone"] .nd-value');
+        if (!v || !shownInfo?.timezone) return;
+        const text = detailTimezone(shownInfo.timezone, currentLang, Date.now());
+        if (v.textContent !== text) v.textContent = text;
+    }, 15_000);
     const page = anchor.closest('[data-page]');
     const pageObserver = page ? new MutationObserver(() => {
         if (page.classList.contains('hidden') && open?.el === el) closeNodeDetails();
     }) : null;
     if (page && pageObserver) pageObserver.observe(page, { attributes: true, attributeFilter: ['class'] });
     const teardown = () => {
+        clearInterval(clockTimer);
         pageObserver?.disconnect();
         document.removeEventListener('click', onDoc, true);
         document.removeEventListener('keydown', onKey, true);

@@ -1921,6 +1921,11 @@ fn keep_backend_owned(next: &mut Settings, current: &Settings) {
         .clone_from(&current.subscription_user_agent);
 }
 
+/// Set once setup has created the config's `"main"` window; see the
+/// `RunEvent::Opened` handler.
+#[cfg(target_os = "macos")]
+static APP_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Serializes the `encrypt_configs` profile transform *and* every profile write.
 ///
 /// Held across the whole encrypt/decrypt batch, and *not* the settings lock —
@@ -1994,11 +1999,26 @@ async fn patch_settings(app: tauri::AppHandle, patch: serde_json::Value) -> Resu
         .map_err(|e| format!("Settings patch task failed: {e}"))?
 }
 
+#[tauri::command]
+fn find_reserved_core_arg(args: Vec<String>) -> Option<String> {
+    match zephyr_kernel::mihomo::DESCRIPTOR.filter_custom_args(&args) {
+        Err(zephyr_kernel::LaunchError::BlockedArgument(flag)) => Some(flag),
+        _ => None,
+    }
+}
+
 #[allow(clippy::cognitive_complexity)]
 fn patch_settings_blocking(
     app: &tauri::AppHandle,
     patch: &serde_json::Value,
 ) -> Result<(), String> {
+    if let Some(value) = patch.get("custom_args") {
+        if let Ok(args) = serde_json::from_value(value.clone()) {
+            if let Some(flag) = find_reserved_core_arg(args) {
+                return Err(format!("reserved_core_arg: {flag}"));
+            }
+        }
+    }
     // Serialize DNS intent with overlays and TUN resets with device handoffs.
     // Take the runtime writer lock before acquiring settings.
     let runtime_config_guard = if [
@@ -3099,7 +3119,7 @@ pub fn run() {
             }
             // Focus the existing window, or recreate it if the webview is dead.
             show_or_recreate_main_window(app);
-            for arg in args {
+            for arg in args.into_iter().filter(|arg| deep_link::is_deep_link(arg)) {
                 deep_link::emit_deep_link(app, &arg);
             }
         }));
@@ -3282,6 +3302,8 @@ pub fn run() {
             // Handle deep link URLs from command-line arguments
             // (protocol associations on Windows/macOS pass URLs via argv)
             deep_link::handle_cli_deep_links(app.handle());
+            #[cfg(target_os = "macos")]
+            APP_READY.store(true, Ordering::Release);
 
             // Arm Layer 1 crash recovery for the initial window (created by
             // tauri.conf.json). `recreate_main_window` arms it via `on_page_load`,
@@ -3616,6 +3638,7 @@ pub fn run() {
             speed_test::commands::lookup_exit_ip_cancel,
             get_portable_mode,
             service_mode::get_tun_service_status,
+            find_reserved_core_arg,
             service_mode::install_tun_service,
             service_mode::uninstall_tun_service,
             get_flatpak_mode,
@@ -3957,18 +3980,30 @@ pub fn run() {
                     }
                 }
             }
-            #[cfg(target_os = "macos")]
-            tauri::RunEvent::Opened { urls, .. } => {
-                for url in urls {
-                    if let Some(payload) = deep_link::parse_deep_link(url.as_str()) {
-                        show_or_recreate_main_window(handle);
-                        deep_link::deliver(handle, payload);
-                    }
-                }
-            }
             tauri::RunEvent::Resumed => {
                 crate::kernel::supervisor::network::invalidate();
                 handle_system_resume(handle);
+            }
+            // macOS hands `clash://` links to the running app (or to the one
+            // it is launching) as an Apple event rather than as arguments.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Opened { urls } => {
+                let mut opened = false;
+                for url in urls
+                    .iter()
+                    .filter(|url| deep_link::is_deep_link(url.as_str()))
+                {
+                    deep_link::emit_deep_link(handle, url.as_str());
+                    opened = true;
+                }
+                // A link that launches Zephyr can arrive before setup has
+                // run (AppKit hands it over before it finishes launching), when
+                // `"main"` does not exist yet only because setup will create
+                // it: "recreating" it then would race setup's window. The page
+                // shows the window itself when it takes the link.
+                if opened && APP_READY.load(Ordering::Acquire) {
+                    show_or_recreate_main_window(handle);
+                }
             }
             tauri::RunEvent::Ready
             | tauri::RunEvent::MainEventsCleared

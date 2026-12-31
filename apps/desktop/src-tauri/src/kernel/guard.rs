@@ -54,6 +54,21 @@ pub(crate) fn reconcile(app: &AppHandle, retry: Option<u64>) -> Result<(), &'sta
     };
     let expected = policy()?;
     if !pending() && !wanted(app, false)? {
+        #[cfg(target_os = "linux")]
+        if let Some(stop) = retry {
+            let path = crate::core_manager::core::core_process::get_core_exe_path(app)
+                .map_err(|_| UNAVAILABLE)?;
+            if needs_inspector(&path) {
+                checked_host(
+                    true,
+                    || {
+                        !crate::core_manager::core::core_process::user_stopped_since(stop)
+                            && policy() == Ok(expected)
+                    },
+                    platform::ready,
+                )?;
+            }
+        }
         return Ok(());
     }
     if expected.0 != Some(false) && armed() && verify().is_ok() {
@@ -339,6 +354,31 @@ pub(super) fn check_reload(app: &AppHandle, opens: bool) -> Result<(), &'static 
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use platform::inspect;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn inspector_ready(interactive: bool) -> Result<(), &'static str> {
+    platform::ready(interactive).map_err(|_| UNAVAILABLE)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn needs_inspector(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return true;
+    };
+    // SAFETY: both strings are NUL-terminated; size zero queries length only.
+    unsafe {
+        libc::getxattr(
+            name.as_ptr(),
+            c"security.capability".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        ) > 0
+    }
+}
+
+#[cfg(target_os = "linux")]
 mod platform {
     use super::{io, GuardAction, Mutex, UNAVAILABLE};
     use std::{
@@ -348,7 +388,9 @@ mod platform {
         sync::mpsc::{self, Receiver},
         time::Duration,
     };
-    use zephyr_service::protocol::{self, LinuxGuard, PROTOCOL_VERSION};
+    use zephyr_service::protocol::{
+        self, LinuxCheck, LinuxGuard, LinuxProof, LINUX_PROTOCOL_VERSION,
+    };
     static HOST: Mutex<Option<Pipe>> = Mutex::new(None);
 
     struct Pipe {
@@ -363,7 +405,7 @@ mod platform {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             let mut child = Command::new("/usr/bin/pkexec")
-                .args([HOST_PATH, "guard", &PROTOCOL_VERSION.to_string()])
+                .args([HOST_PATH, "guard", &LINUX_PROTOCOL_VERSION.to_string()])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -383,21 +425,22 @@ mod platform {
             let hello = replies
                 .recv_timeout(Duration::from_secs(90))
                 .map_err(io::Error::other)?;
-            if serde_json::from_slice::<u32>(&hello)? != PROTOCOL_VERSION {
+            if serde_json::from_slice::<u32>(&hello)? != LINUX_PROTOCOL_VERSION {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             Ok(Self { writer, replies })
         }
-        fn send(&mut self, action: LinuxGuard) -> io::Result<()> {
-            self.writer.write_all(&protocol::encode(&action)?)?;
+        fn send<T: serde::de::DeserializeOwned>(&mut self, action: &LinuxGuard) -> io::Result<T> {
+            let line = protocol::encode(action)?;
+            if line.len() > protocol::MAX_FRAME_BYTES + 1 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            self.writer.write_all(&line)?;
             let frame = self
                 .replies
                 .recv_timeout(Duration::from_secs(15))
                 .map_err(io::Error::other)?;
-            if serde_json::from_slice::<LinuxGuard>(&frame)? != action {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Ok(())
+            Ok(serde_json::from_slice(&frame)?)
         }
     }
     pub(super) fn ready(interactive: bool) -> io::Result<()> {
@@ -427,17 +470,36 @@ mod platform {
         }
     }
 
-    fn exchange(action: LinuxGuard) -> io::Result<()> {
+    pub(crate) fn inspect(
+        owner: crate::kernel::supervisor::OwnedPid,
+        query: LinuxCheck,
+    ) -> Option<LinuxProof> {
+        roundtrip(&LinuxGuard::Inspect {
+            pid: owner.pid,
+            started_at: owner.started_at,
+            query,
+        })
+        .ok()
+    }
+
+    fn roundtrip<T: serde::de::DeserializeOwned>(action: &LinuxGuard) -> io::Result<T> {
         let mut host = HOST.lock().map_err(|_lock| io::ErrorKind::Interrupted)?;
         let result = host
             .as_mut()
             .ok_or(io::ErrorKind::NotConnected)?
             .send(action);
-        if result.is_err() || action == (LinuxGuard::Release {}) {
+        if result.is_err() {
             *host = None;
         }
         drop(host);
         result
+    }
+
+    fn exchange(action: LinuxGuard) -> io::Result<()> {
+        if roundtrip::<LinuxGuard>(&action)? != action {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
     }
 
     pub(super) fn request(action: GuardAction) -> io::Result<()> {

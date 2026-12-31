@@ -169,6 +169,10 @@ describe('unlock service logos', () => {
         const one = new DOMParser().parseFromString(serviceMark(netflix), 'text/html').body;
         onLogoError(/** @type {Event} */ (/** @type {unknown} */ ({ target: one.querySelector('img') })));
         expect(one.querySelector('.ul-mark')?.classList.contains('is-fallback')).toBe(true);
+        // Marks drawn afterwards keep the fallback: a repaint that patches the
+        // page in place keeps the broken image, which does not fail again.
+        expect(serviceMark(SERVICES[0])).toMatch(/class="ul-mark has-logo is-fallback-dark"/);
+        expect(serviceMark(netflix, { small: true })).toContain('ul-mark has-logo is-sm is-fallback"');
     });
 });
 

@@ -160,7 +160,9 @@ html:not(.dark) ::-webkit-scrollbar-thumb:hover {
   font-weight: var(--zephyr-button-weight);
   text-transform: var(--zephyr-button-transform);
   letter-spacing: var(--zephyr-button-tracking);
-  transition-property: color, background-color, border-color, box-shadow, opacity;
+  /* scale: the press feedback below (the individual property, so it composes
+     with any transform a button already carries). */
+  transition-property: color, background-color, border-color, box-shadow, opacity, scale;
   transition-duration: var(--zephyr-time-standard);
   transition-timing-function: var(--zephyr-easing-ease-out);
   cursor: pointer;
@@ -219,9 +221,8 @@ html.is-mac .dz-picker-sub {
   padding-top: 6px;
   padding-bottom: 4px;
 }
-html.is-mac .dz-switch-node-btn {
-  padding-top: 4px;
-  padding-bottom: 2px;
+html.is-mac .dz-head-chip {
+  padding-top: 2px;
 }
 html.is-mac .home-current {
   padding-top: 7px;
@@ -1283,10 +1284,11 @@ html:not(.dark) .form-control:focus {
 }
 
 /* Search input focus glow */
-/* Connection list smooth scroll */
-#connections-list {
-  scroll-behavior: smooth;
-}
+/* #connections-list used to carry scroll-behavior: smooth, which animated
+   every programmatic scroll of the list even under reduced motion. Code that
+   scrolls a page list on purpose goes through ui/smooth-scroll.js
+   (smoothScrollTo), which picks the smooth or the instant behavior per call;
+   wheel smoothing for page lists lives there too. */
 
 
 /* ============================================
@@ -1604,6 +1606,27 @@ html:not(.dark) .form-control:focus {
   position: relative;
 }
 
+/* A background latency read hides or brings back cards ("hide timed-out
+   nodes"): those leaving fade out before the list redraws (180ms, the
+   LIVE_FADE_MS in proxies.js), those coming back fade in. */
+.proxy-wrapper.is-live-leaving {
+  opacity: 0;
+  transform: scale(.97);
+  transition: opacity 180ms ease-in, transform 180ms ease-in;
+  pointer-events: none;
+}
+.proxy-wrapper.is-live-entering {
+  animation: proxy-live-enter 240ms ease-out both;
+}
+@keyframes proxy-live-enter {
+  from { opacity: 0; transform: scale(.97); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .proxy-wrapper.is-live-leaving { transition: none; }
+  .proxy-wrapper.is-live-entering { animation: none; }
+}
+
 .conn-row:hover {
   background: var(--zephyr-bg-muted) !important;
   border-color: var(--zephyr-border-default) !important;
@@ -1702,6 +1725,7 @@ button:focus-visible:not(:disabled, [disabled]),
   .btn[aria-busy="true"]::after,
   .animate-spin,
   .dz-lat-num.is-pending::before,
+  .dz-test-btn[aria-busy="true"] svg,
   .nd-pop[aria-busy="true"] .nd-head .nd-icon-btn svg,
   .dz-picker-sub[aria-busy="true"]::after,
   .node-retest-btn.is-spinning svg {
@@ -1716,6 +1740,7 @@ button:focus-visible:not(:disabled, [disabled]),
   .btn[aria-busy="true"]::after,
   .animate-spin,
   .dz-lat-num.is-pending::before,
+  .dz-test-btn[aria-busy="true"] svg,
   .nd-pop[aria-busy="true"] .nd-head .nd-icon-btn svg,
   .node-retest-btn.is-spinning svg,
   .dz-picker-sub[aria-busy="true"]::after,
@@ -2037,7 +2062,25 @@ html.dark #fullscreen-editor-output {
 .dz-grid-main { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr); gap: 16px; flex-shrink: 0; min-width: 0; }
 .dz-grid-main > .glass-card { min-width: 0; overflow: hidden; }
 .dz-card-pad { padding: 20px; }
-.dz-card-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.dz-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 24px; margin-bottom: 12px; }
+/* Every card head has the same height (its control's), so titles in a row line up. */
+.dz-card-head > .dz-card-title { min-width: 0; }
+/* Short of room (long translations in a narrow column), title and chip both
+   give way with an ellipsis instead of colliding or spilling past the card. */
+.dz-card-head > .dz-card-title > .dot { flex: none; }
+.dz-card-head > .dz-card-title > span:last-child, .dz-head-chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The one control a card head carries: sort, switch node, all logs. */
+.dz-head-chip {
+  display: inline-flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; height: 24px; padding: 0 10px;
+  border-radius: var(--zephyr-radius-full); border: 1px solid var(--zephyr-border-subtle); background: var(--zephyr-bg-muted);
+  color: var(--zephyr-text-secondary); font-size: 11px; font-weight: 600; line-height: 1; white-space: nowrap; cursor: pointer;
+  transition: color var(--motion-base) var(--motion-ease-out), background-color var(--motion-base) var(--motion-ease-out), border-color var(--motion-base) var(--motion-ease-out);
+}
+.dz-head-chip:hover, .dz-head-chip.open { color: var(--accent-text-dark, var(--color-accent)); border-color: color-mix(in srgb, var(--color-accent) 25%, transparent); background: color-mix(in srgb, var(--color-accent) 10%, transparent); }
+/* 11px text on a faint accent tint: the accent as shaded for text keeps it legible. */
+html:not(.dark) .dz-head-chip:is(:hover, .open) { color: var(--accent-text-light, color-mix(in srgb, var(--color-accent) 72%, #000)); }
+.dz-head-chip:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
+.dz-head-chip svg { width: 10px; height: 10px; flex: none; }
 .dz-card-title { display: flex; align-items: center; gap: 8px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: var(--zephyr-text-muted); }
 .dz-card-title .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--color-accent); animation: dz-pulse 2s ease-in-out infinite; }
 .dz-legend { display: flex; align-items: center; gap: 14px; }
@@ -2061,24 +2104,45 @@ html.dark #fullscreen-editor-output {
 .dz-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 
 /* Current node card */
-.dz-node-name-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.dz-node-name { font-size: 15px; font-weight: 600; color: var(--zephyr-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.dz-node-latency { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
-.dz-latency-num { font-size: 28px; font-weight: 200; color: var(--zephyr-text-primary); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
-.dz-latency-num small { font-size: 11px; color: var(--zephyr-text-muted); font-weight: 600; margin-inline-start: 2px; }
+/* Current node card: who (name, protocol, exit address), how fast (the
+   reading and its test), then what else (unlock check, faster nodes). The
+   faster nodes sit on the card's floor, so a taller card opens the gap above
+   them instead of leaving a blank band under everything. */
+.dz-node-card { display: flex; flex-direction: column; }
+.dz-node-name-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; min-height: 22px; }
+.dz-node-name { min-width: 0; font-size: 16px; line-height: 22px; font-weight: 600; letter-spacing: -0.01em; color: var(--zephyr-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dz-node-type { flex: none; }
+.dz-node-latency { display: flex; align-items: center; gap: 10px; min-height: 34px; margin-top: 12px; }
+.dz-latency-num { display: inline-flex; align-items: baseline; font-size: 32px; line-height: 34px; font-weight: 300; color: var(--zephyr-text-primary); font-variant-numeric: tabular-nums; letter-spacing: -0.03em; }
+.dz-latency-num small { font-size: 12px; line-height: 1; color: var(--zephyr-text-muted); font-weight: 500; letter-spacing: 0; margin-inline-start: 3px; }
+.dz-node-latency > .latency-badge { padding: 0 8px; height: 20px; display: inline-flex; align-items: center; border-radius: var(--zephyr-radius-full); font-size: 11px; line-height: 1; font-weight: 600; letter-spacing: .02em; }
+.dz-node-latency > .latency-badge[hidden] { display: none; }
 /* Latency read-out states (see renderLatency): no dash while a first measurement runs */
 [data-lat-state]:not([data-lat-state="value"]) .dz-lat-unit { display: none; }
 .latency-badge[hidden] { display: none; }
 .dz-lat-num.is-pending::before { content: ''; display: inline-block; width: .5em; height: .5em; border: 2px solid currentColor; border-inline-end-color: transparent; border-radius: 50%; opacity: .35; vertical-align: middle; animation: spin var(--spin-duration) linear infinite; }
 .dz-lat-num.is-text { font-size: 15px; font-weight: 600; letter-spacing: 0; color: var(--zephyr-color-danger); }
 .dz-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
-.dz-test-btn { margin-inline-start: auto; padding: 5px 12px; }
+/* Latency test: a round icon button; its label stays for screen readers. */
+.dz-test-btn {
+  margin-inline-start: auto; flex: none; display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0;
+  border-radius: 50%; border: 1px solid var(--zephyr-border-subtle); background: var(--zephyr-bg-muted); color: var(--zephyr-text-secondary); cursor: pointer;
+  transition: color var(--motion-base) var(--motion-ease-out), background-color var(--motion-base) var(--motion-ease-out), border-color var(--motion-base) var(--motion-ease-out);
+}
+.dz-test-btn:hover:not(:disabled), .dz-test-btn[aria-busy="true"] { color: var(--accent-text-dark, var(--color-accent)); border-color: color-mix(in srgb, var(--color-accent) 25%, transparent); background: color-mix(in srgb, var(--color-accent) 10%, transparent); }
+/* Its glyph is the button's only cue: the accent as shaded for text keeps it visible. */
+html:not(.dark) .dz-test-btn:is(:hover:not(:disabled), [aria-busy="true"]) { color: var(--accent-text-light, color-mix(in srgb, var(--color-accent) 72%, #000)); }
+.dz-test-btn:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
+/* Disabled only while it runs: the spinner stays at full strength rather than
+   taking the global 40% disabled fade. */
+.dz-test-btn[aria-busy="true"] { opacity: 1; cursor: progress !important; }
+.dz-test-btn svg { width: 14px; height: 14px; }
+.dz-test-btn[aria-busy="true"] svg { animation: spin var(--spin-duration) linear infinite; }
+.dz-test-btn > span { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 
 /* Node card */
 .dz-node-wrap { position: relative; }
-.dz-switch-node-btn { display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: var(--zephyr-radius-full); border: 1px solid var(--zephyr-border-subtle); background: var(--zephyr-bg-muted); color: var(--zephyr-text-secondary); font-size: 11px; font-weight: 600; cursor: pointer; transition: color var(--motion-base) var(--motion-ease-out), background-color var(--motion-base) var(--motion-ease-out), border-color var(--motion-base) var(--motion-ease-out), box-shadow var(--motion-base) var(--motion-ease-out); white-space: nowrap; }
-.dz-switch-node-btn:hover, .dz-switch-node-btn.open { color: var(--color-accent); border-color: color-mix(in srgb, var(--color-accent) 25%, transparent); background: color-mix(in srgb, var(--color-accent) 10%, transparent); }
-.dz-switch-node-btn svg { width: 10px; height: 10px; transition: transform var(--motion-base) var(--motion-ease-out); }
+.dz-switch-node-btn svg { transition: transform var(--motion-base) var(--motion-ease-out); }
 .dz-switch-node-btn.open svg { transform: rotate(180deg); }
 
 /* Node picker panel */
@@ -2108,9 +2172,6 @@ html:not(.dark) .dz-node-picker { background: rgba(255,255,255,.97); }
 .dz-picker-sub-count { opacity: .55; font-weight: 500; margin-inline-start: 2px; }
 
 /* Connection sort button */
-.dz-sort-btn { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--zephyr-text-tertiary); font-weight: 600; background: none; border: none; cursor: pointer; padding: 3px 8px; border-radius: 6px; transition: color var(--motion-base) var(--motion-ease-out), background-color var(--motion-base) var(--motion-ease-out), border-color var(--motion-base) var(--motion-ease-out), box-shadow var(--motion-base) var(--motion-ease-out); white-space: nowrap; }
-.dz-sort-btn:hover { color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 8%, transparent); }
-.dz-sort-btn svg { width: 10px; height: 10px; }
 
 /* Connection chain colors */
 .dz-chain-direct { color: var(--zephyr-color-success); }
@@ -2122,7 +2183,7 @@ html:not(.dark) .dz-node-picker { background: rgba(255,255,255,.97); }
 @media (prefers-reduced-motion: reduce) {
     .dz-live-dot, .dz-card-title .dot, .dz-progress-fill::after { animation: none !important; }
     .dz-node-picker { animation: none; }
-    .dz-kpi, .dz-quick-row, .dz-switch-node-btn, .dz-picker-sub, .dz-mode-slider { transition: none !important; }
+    .dz-kpi, .dz-quick-row, .dz-head-chip, .dz-test-btn, .dz-alt, .dz-picker-sub, .dz-mode-slider { transition: none !important; }
 }
 
 /* Quick controls card */
@@ -2163,7 +2224,7 @@ html:not(.dark) #mode-slider { background: #fff; }
 .dz-sub-used { display: flex; align-items: baseline; gap: 6px; margin-top: 2px; }
 .dz-sub-used b { font-size: 26px; font-weight: 200; color: var(--zephyr-text-primary); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
 .dz-sub-used span { font-size: 11px; color: var(--zephyr-text-muted); font-weight: 500; font-variant-numeric: tabular-nums; }
-.dz-progress { height: 6px; border-radius: 3px; background: var(--zephyr-bg-muted); overflow: hidden; margin-top: 14px; }
+.dz-progress { flex-shrink: 0; height: 6px; border-radius: 3px; background: var(--zephyr-bg-muted); overflow: hidden; margin-top: 14px; }
 .dz-progress-fill { height: 100%; width: 0%; border-radius: 3px; background: linear-gradient(90deg, var(--color-accent), color-mix(in srgb, var(--color-accent) 65%, white)); position: relative; overflow: hidden; }
 .dz-progress-fill::after { content: ''; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--color-accent) 35%, transparent), transparent); animation: dz-shimmer 2.6s ease-in-out infinite; }
 @keyframes dz-shimmer { 0% { transform: translateX(calc(var(--rtl-sign, 1) * -100%)); } 60%,100% { transform: translateX(calc(var(--rtl-sign, 1) * 100%)); } }
@@ -2236,9 +2297,9 @@ html:not(.dark) #mode-slider { background: #fff; }
 }
 
 /* CJK floor for console labels that can carry Chinese/Japanese/Korean text */
-:lang(zh) :is(.dz-kpi-label, .dz-kpi-foot, .dz-card-title, .dz-legend-item, .dz-chart-meta span, .dz-switch-node-btn, .dz-sort-btn, .dz-mode-seg button, .dz-conn-chain, .dz-header .dz-sub, .dz-sub-row, .dz-mini-btn, .dz-sub-used span),
-:lang(ja) :is(.dz-kpi-label, .dz-kpi-foot, .dz-card-title, .dz-legend-item, .dz-chart-meta span, .dz-switch-node-btn, .dz-sort-btn, .dz-mode-seg button, .dz-conn-chain, .dz-header .dz-sub, .dz-sub-row, .dz-mini-btn, .dz-sub-used span),
-:lang(ko) :is(.dz-kpi-label, .dz-kpi-foot, .dz-card-title, .dz-legend-item, .dz-chart-meta span, .dz-switch-node-btn, .dz-sort-btn, .dz-mode-seg button, .dz-conn-chain, .dz-header .dz-sub, .dz-sub-row, .dz-mini-btn, .dz-sub-used span) {
+:lang(zh) :is(.dz-kpi-label, .dz-kpi-foot, .dz-card-title, .dz-legend-item, .dz-chart-meta span, .dz-head-chip, .dz-mode-seg button, .dz-conn-chain, .dz-header .dz-sub, .dz-sub-row, .dz-mini-btn, .dz-sub-used span, .dz-node-alts > p),
+:lang(ja) :is(.dz-kpi-label, .dz-kpi-foot, .dz-card-title, .dz-legend-item, .dz-chart-meta span, .dz-head-chip, .dz-mode-seg button, .dz-conn-chain, .dz-header .dz-sub, .dz-sub-row, .dz-mini-btn, .dz-sub-used span, .dz-node-alts > p),
+:lang(ko) :is(.dz-kpi-label, .dz-kpi-foot, .dz-card-title, .dz-legend-item, .dz-chart-meta span, .dz-head-chip, .dz-mode-seg button, .dz-conn-chain, .dz-header .dz-sub, .dz-sub-row, .dz-mini-btn, .dz-sub-used span, .dz-node-alts > p) {
   font-size: 12px;
   letter-spacing: normal;
 }
@@ -2269,15 +2330,42 @@ html:not(.dark) #mode-slider { background: #fff; }
 .dz-kpi-link .dz-kpi-label { display: inline-flex; align-items: center; gap: 4px; }
 .dz-kpi-arrow { width: 14px; height: 14px; color: var(--text-tertiary); flex: 0 0 14px; }
 [dir="rtl"] .dz-kpi-arrow { transform: scaleX(-1); }
-.dz-node-ip { margin-top: 4px; }
+.dz-node-ip { margin-top: 2px; }
 .dz-node-ip[hidden] { display: none; }
-.dz-node-alts { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--zephyr-border-subtle); }
+/* Faster nodes: a hairline, a caption, then a grid of tiles (two across in
+   the side column, more when the card is wide). margin-top: auto keeps them on
+   the card's floor; the hairline is drawn inside so 10px always stay above it. */
+.dz-node-alts { margin-top: auto; padding-top: 10px; flex: none; }
+.dz-node-alts::before { content: ''; display: block; height: 1px; margin-bottom: 8px; background: var(--zephyr-border-subtle); }
 .dz-node-alts[hidden] { display: none; }
-.dz-node-alts > p { font-size: 12px; font-weight: 500; color: var(--text-secondary); margin: 0 0 6px; }
-.dz-alt { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; margin-inline: -8px; width: calc(100% + 16px); border-radius: 10px; text-align: start; }
+.dz-node-alts > p { font-size: 11px; line-height: 16px; font-weight: 600; letter-spacing: .02em; color: var(--zephyr-text-tertiary); margin: 0 0 6px; }
+/* Too little room for everything: the caption goes first (the tiles say what they are). */
+.dz-node-alts.is-tight > p { display: none; }
+#dz-node-alts-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(116px, 1fr)); gap: 4px 6px; }
+/* 116px: under that a tile holds too little of a name to tell nodes apart, so a
+   narrow card lists fewer nodes, one across, with their names whole. */
+.dz-alt {
+  display: flex; align-items: center; gap: 5px; min-width: 0; height: 28px; padding: 0 7px; border-radius: 8px; text-align: start; cursor: pointer;
+  background: color-mix(in srgb, var(--zephyr-text-primary) 4%, transparent); border: 1px solid transparent;
+  transition: background-color var(--motion-base) var(--motion-ease-out), border-color var(--motion-base) var(--motion-ease-out);
+}
 .dz-alt[hidden] { display: none; }
-.dz-alt:hover { background: var(--zephyr-bg-muted); }
+.dz-alt:hover { background: color-mix(in srgb, var(--color-accent) 10%, transparent); border-color: color-mix(in srgb, var(--color-accent) 22%, transparent); }
 .dz-alt:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: -2px; }
+.dz-alt .home-alt-name { font-size: 12px; font-weight: 500; }
+.dz-alt .home-alt-ms { font-size: 11px; font-weight: 600; letter-spacing: -0.01em; }
+.dz-alt .home-alt-ms small { margin-inline-start: 1px; font-size: 9px; font-weight: 500; color: var(--zephyr-text-tertiary); }
+.dz-alt .home-alt-ms[data-q="fast"] { color: var(--zephyr-color-success); }
+.dz-alt .home-alt-ms[data-q="medium"] { color: var(--zephyr-color-warning); }
+.dz-alt .home-alt-ms[data-q="slow"] { color: var(--zephyr-color-danger); }
+/* Dark theme: the danger token (#ef4444) is about 4.1:1 on the card; the small
+   figure takes the lighter red other dark danger text uses. */
+html.dark .dz-alt .home-alt-ms[data-q="slow"] { color: #f87171; }
+html:not(.dark) .dz-alt .home-alt-ms[data-q="fast"] { color: color-mix(in srgb, var(--zephyr-color-success) 62%, #000); }
+html:not(.dark) .dz-alt .home-alt-ms[data-q="medium"] { color: color-mix(in srgb, var(--zephyr-color-warning) 62%, #000); }
+/* Light theme: #dc2626 is about 4.4:1 on the tinted tile; the small figure takes
+   the darker red the stop action uses. */
+html:not(.dark) .dz-alt .home-alt-ms[data-q="slow"] { color: color-mix(in srgb, var(--zephyr-color-danger) 80%, #000); }
 .dz-profile { margin-bottom: 8px; align-self: flex-start; }
 .dz-profile .proxy-sort-menu { top: auto; bottom: calc(100% + 6px); }
 @media (min-width: 1081px) {
@@ -2512,6 +2600,12 @@ html:not(.dark) .seg-tabs:not(.has-thumb) .seg-tab:is(.active, [aria-selected="t
 .sub-expiry { font-variant-numeric: tabular-nums; }
 .sub-expiry[data-tone="warning"] { color: var(--zephyr-color-warning); font-weight: 600; }
 .sub-expiry[data-tone="danger"] { color: var(--zephyr-color-danger); font-weight: 600; }
+/* Light theme: the warning token (#d97706) is about 3.2:1 on the card; the
+   small expiry text takes the darker ink other small warning text uses. */
+html:not(.dark) .sub-expiry[data-tone="warning"] { color: color-mix(in srgb, var(--zephyr-color-warning) 62%, #000); }
+/* Dark theme: the danger token (#ef4444) is about 4.1:1 on the card; the
+   small expiry text takes the lighter red other dark danger text uses. */
+html.dark .sub-expiry[data-tone="danger"] { color: #f87171; }
 
 /* ═══════════════════════════════════════════════════════════════════════════
    Page transitions (transform + opacity only; disabled under reduced motion)
@@ -2986,6 +3080,8 @@ html:not(.dark) .btn-ghost.active { color: var(--accent-ink); }
 .row-action + .row-action { margin-inline-start: 0; }
 .flex > .row-action:not(:last-child) { margin-inline-end: 0; }
 .row-action svg { width: 14px; height: 14px; }
+/* Its display above must not beat the .hidden utility (uno loads first). */
+.row-action.hidden { display: none; }
 /* Flatpak builds (#1449): where updates come from, in place of "Check for
    Updates" — a quiet read-out, not an action. */
 .update-source-pill {
@@ -4102,17 +4198,26 @@ html.dark [data-outcome="denied"] { --ink: #f87171; }
 .ul-dot { color: var(--zephyr-text-tertiary); }
 .node-unlock-btn svg { width: 12px; height: 12px; }
 
-/* ── Home: current node card row (replaces host:port) ──
-   A plain secondary line under the exit IP, the same weight as it: no fill, no
-   border. The line is the button (a faint fill on hover, like the IP button and
-   the lower-latency rows); the action at its end is a ghost icon button. */
-/* The IP line above keeps its 16px line but no longer clips vertically: its
-   button (2px over each edge) and tall descenders stay whole; this row starts
-   4px below so that button's hover fill never meets it. */
+/* ── Home: current node card unlock row (replaces host:port) ──
+   A plain secondary line between the latency reading and the lower-latency
+   tiles: no fill, no border. The line is the button (a faint fill on hover,
+   like the IP button and the tiles); the action at its end is a ghost icon
+   button. */
+/* The exit IP line keeps its 16px line but does not clip vertically: its
+   button (2px over each edge) and tall descenders stay whole. */
 .dz-node-ip.home-node-sub { overflow-x: clip; overflow-y: visible; }
-.dz-node-unlock { position: relative; margin-top: 4px; margin-inline: -6px; display: flex; align-items: center; gap: 2px; min-width: 0; }
+/* Short of room, the service count gives way before the row's own label;
+   in a narrow card it is left out of sight rather than cut to a lone dot,
+   but stays in the button's name for screen readers. */
+.dz-node-unlock { position: relative; margin-top: 8px; margin-inline: -6px; display: flex; align-items: center; gap: 2px; min-width: 0; container: dz-unlock / inline-size; }
 .dz-node-unlock[hidden] { display: none; }
-.dz-node-unlock:not([hidden]) ~ .dz-node-latency { margin-top: 10px; }
+.dz-node-unlock .ul-entry-text b { flex: 0 1 auto; }
+/* Its clip (for the ellipsis) gets the label's 4px above and below, so CJK
+   strokes outside the trimmed box stay whole. */
+.dz-node-unlock .ul-entry-text small { flex: 0 100 auto; min-width: 0; padding-block: 4px; margin-block: -4px; overflow: hidden; text-overflow: ellipsis; }
+@container dz-unlock (max-width: 299px) {
+  .dz-node-unlock .ul-entry-text small { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
 .ul-entry-main {
   position: relative; flex: 1; min-width: 0; height: 26px; display: flex; align-items: center; gap: 6px; padding: 0 6px;
   border-radius: 8px; background: transparent; color: var(--text-secondary); font-size: 12px; line-height: 16px; text-align: start; cursor: pointer;
@@ -4210,7 +4315,9 @@ html.dark .ul-seg-btn[aria-pressed="true"]:focus-visible { box-shadow: 0 0 0 1px
 html:not(.dark) .ul-action.is-stop, html:not(.dark) .ul-action.is-stop:hover:not(:disabled) { color: color-mix(in srgb, var(--zephyr-color-danger) 80%, #000); }
 .ul-action kbd { font: 600 10px/1 var(--font-mono); padding: 2px 5px; border-radius: 4px; border: 1px solid currentColor; opacity: .55; }
 
-.ul-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; padding: 10px 4px 32px; margin: -10px -4px 0; position: relative; z-index: 10; -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px); mask-image: linear-gradient(to bottom, transparent 0, #000 14px); }
+/* Its edges fade only while there is more to scroll that way: data-edge-fade
+   (see "Edge fades"), which replaced a fixed 14px top mask. */
+.ul-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; padding: 10px 4px 32px; margin: -10px -4px 0; position: relative; z-index: 10; --edge-fade-size-top: 14px; }
 
 /* Hero: node, exit, outcome counts (also the filter) */
 .ul-hero { padding: 18px 20px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px 24px; align-items: center; flex-shrink: 0; }
@@ -4453,7 +4560,13 @@ html:not(.dark) .ul-link:hover { color: var(--accent-text-light, color-mix(in sr
 .ul-chip-state { display: inline-grid; color: var(--zephyr-text-tertiary); }
 .ul-chip-state .ul-ico { width: 12px; height: 12px; }
 
-.ul-matrix-wrap { flex-shrink: 0; overflow: auto; padding: 0; border-radius: var(--zephyr-radius-md); max-height: max(320px, calc(100vh / var(--ui-scale, 1) - 230px)); overscroll-behavior: contain; }
+/* The matrix scrolls on its own both ways: that is what keeps its header row
+   and service column sticky while it scrolls sideways (a sticky cell sticks
+   to its nearest scroller). Its height is capped so it fits the page body.
+   Up and down, a wheel or swipe that reaches its top or bottom carries on to
+   the page body (it does not get stuck inside the table); sideways, the
+   overscroll stays in it, so it never turns into a back or forward swipe. */
+.ul-matrix-wrap { flex-shrink: 0; overflow: auto; padding: 0; border-radius: var(--zephyr-radius-md); max-height: max(320px, calc(100vh / var(--ui-scale, 1) - 230px)); overscroll-behavior-x: contain; overscroll-behavior-y: auto; }
 .ul-matrix { border-collapse: separate; border-spacing: 0; min-width: 100%; font-size: 12px; }
 .ul-matrix thead th { position: sticky; top: 0; z-index: 3; background: var(--menu-surface); border-bottom: 1px solid var(--zephyr-border-default); padding: 8px 6px; vertical-align: bottom; font-weight: 600; text-align: center; }
 .ul-matrix .ul-mx-corner { inset-inline-start: 0; z-index: 4; text-align: start; padding-inline-start: 14px; font-size: 11px; color: var(--zephyr-text-tertiary); min-width: 180px; }
@@ -4537,4 +4650,150 @@ button.ul-cell:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--zephyr
   .ul-icon-btn:focus-visible, .ul-link:focus-visible, .ul-chip:focus-visible, .ul-col-btn:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
   .ul-stat[aria-pressed="true"], .ul-chip[aria-checked="true"], .ul-seg-btn[aria-pressed="true"] { outline: 2px solid CanvasText; }
   .ul-progress-bar, .ul-entry-bar i { background: Highlight; }
+}
+
+/* ============================================
+   Interaction polish
+   ============================================ */
+
+/* ── Text selection in the accent ──
+   A translucent wash of the current accent (--accent-rgb follows the theme
+   colour, presets and custom alike). Selected text takes the primary text
+   colour: a custom accent can be as light as white or as dark as black, and
+   muted or secondary text on such a wash would drop below 4.5:1, while the
+   primary text keeps it on a 28% wash in either theme (a white accent on a
+   raised dark card, hovered, still gives about 5.4:1). The wash uses the
+   accent as already shaded for text on each surface (--accent-text-light /
+   --accent-text-dark, set by ui/theme.js for presets and custom colours), so
+   a white accent on light fields or a black one on dark fields still leaves
+   a visible highlight. A var() inside color-mix() is only checked once the
+   value is computed, too late to fall back to an earlier declaration, so the
+   colour-mix wash sits behind @supports and engines without it keep the plain
+   accent wash. Most of the chrome is select-none (body); this shows in
+   fields, logs, rule text and the other selectable text. */
+::selection {
+  background-color: rgba(var(--accent-rgb), 0.28);
+  color: var(--zephyr-text-primary);
+}
+@supports (background-color: color-mix(in srgb, red 50%, transparent)) {
+  ::selection {
+    background-color: color-mix(in srgb, var(--accent-text-light, rgb(var(--accent-rgb))) 28%, transparent);
+  }
+  html.dark ::selection {
+    background-color: color-mix(in srgb, var(--accent-text-dark, rgb(var(--accent-rgb))) 28%, transparent);
+  }
+}
+
+/* ── Smooth wheel scrolling (ui/smooth-scroll.js) ──
+   Lenis drives scrollTop itself while it glides: a native smooth behavior
+   on the same container would animate each of its per-frame writes. */
+.lenis.lenis-smooth {
+  scroll-behavior: auto !important;
+}
+/* Page-level scrollers keep the wheel to themselves at their ends instead of
+   chaining it to the window (no rubber-band of the whole UI on macOS, no
+   stray scroll of an outer container). */
+[data-smooth-scroll],
+[data-edge-fade] {
+  overscroll-behavior-y: contain;
+}
+
+/* ── Edge fades (utils/edge-fade.js) ──
+   A list's top edge fades out only when there is more above, its bottom edge
+   only when there is more below. The two fade lengths are registered
+   properties so they ease in and out instead of popping; where @property is
+   not supported they simply switch. Cards inside a faded list draw without
+   backdrop-filter (rule below), so a glide does not re-blur under the mask. */
+@property --edge-fade-top {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+@property --edge-fade-bottom {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+[data-edge-fade] {
+  --edge-fade-top: 0px;
+  --edge-fade-bottom: 0px;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 var(--edge-fade-top), #000 calc(100% - var(--edge-fade-bottom)), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 var(--edge-fade-top), #000 calc(100% - var(--edge-fade-bottom)), transparent 100%);
+  transition: --edge-fade-top var(--motion-base) var(--motion-ease-out), --edge-fade-bottom var(--motion-base) var(--motion-ease-out);
+  /* A row brought into view by the keyboard (focus, scrollIntoView with
+     block: nearest) stops clear of the fade bands, so its text and focus
+     ring stay fully opaque. */
+  scroll-padding-block: var(--edge-fade-size-top, 16px) var(--edge-fade-size-bottom, 24px);
+}
+/* The dark theme keeps the blur on cards inside dialogs, which includes the
+   plugin panel's list. Inside a masked list the blur has nothing to show (the
+   mask makes the list its own backdrop, over the dialog's flat fill) and
+   would be redrawn every frame of a glide: drop it, hover included. */
+[data-edge-fade] .glass-card,
+[data-edge-fade] .glass-card:hover {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+[data-edge-fade].fade-top {
+  --edge-fade-top: var(--edge-fade-size-top, 16px);
+}
+[data-edge-fade].fade-bottom {
+  --edge-fade-bottom: var(--edge-fade-size-bottom, 24px);
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-edge-fade] { transition: none; }
+}
+/* High contrast (forced colours, or a request for more contrast) keeps every
+   row fully opaque: no faded text at the edges. */
+@media (forced-colors: active), (prefers-contrast: more) {
+  [data-edge-fade] {
+    -webkit-mask-image: none;
+    mask-image: none;
+    /* No fade band to keep clear of. */
+    scroll-padding-block: 0;
+  }
+}
+
+/* ── Press feedback ──
+   Buttons give a little under the pointer: the `scale` property composes
+   with transforms a button already has, and it is in the button system's
+   transition list, so it eases out on release. */
+@media (prefers-reduced-motion: no-preference) {
+  :is(.btn, .btn-ghost, .btn-accent, .btn-danger, .btn-warning, .btn-success, .btn-primary):active:not(:disabled, [disabled], [aria-disabled="true"], [aria-busy="true"]) {
+    scale: 0.97;
+    transition-duration: var(--zephyr-time-micro);
+  }
+}
+
+/* ── Theme switch reveal (ui/theme-transition.js) ──
+   The new theme grows as a circle out of the click while the old one gets
+   the same circle cut out of it, so the two translucent snapshots never
+   stack. While the snapshots are taken every CSS transition is paused: the
+   new theme must be captured as it ends, not as it starts to fade. Only
+   active under html.theme-revealing, which is set just for the switch. */
+@property --theme-reveal-radius {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+html.theme-revealing *,
+html.theme-revealing *::before,
+html.theme-revealing *::after {
+  transition: none !important;
+}
+html.theme-revealing::view-transition-old(root),
+html.theme-revealing::view-transition-new(root) {
+  animation: theme-reveal 450ms var(--zephyr-easing-ease-in-out) both;
+  mix-blend-mode: normal;
+}
+html.theme-revealing::view-transition-new(root) {
+  clip-path: circle(var(--theme-reveal-radius) at var(--theme-reveal-x, 50%) var(--theme-reveal-y, 50%));
+}
+html.theme-revealing::view-transition-old(root) {
+  -webkit-mask-image: radial-gradient(circle at var(--theme-reveal-x, 50%) var(--theme-reveal-y, 50%), transparent var(--theme-reveal-radius), #000 calc(var(--theme-reveal-radius) + 1px));
+  mask-image: radial-gradient(circle at var(--theme-reveal-x, 50%) var(--theme-reveal-y, 50%), transparent var(--theme-reveal-radius), #000 calc(var(--theme-reveal-radius) + 1px));
+}
+@keyframes theme-reveal {
+  from { --theme-reveal-radius: 0px; }
+  to { --theme-reveal-radius: var(--theme-reveal-r, 150vmax); }
 }

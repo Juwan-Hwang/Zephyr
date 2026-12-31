@@ -32,9 +32,33 @@ fn device(owner: OwnedPid) -> Option<Device> {
     // Both if_nametoindex and the route subprocess use the calling thread's
     // network namespace. Interface names and indices are local to it.
     let local = namespace("/proc/thread-self/ns/net")?;
-    if namespace(&format!("{directory}/ns/net"))? != local {
+    let remote = namespace(&format!("{directory}/ns/net"));
+    if remote.is_some_and(|ns| ns != local) {
         return None;
     }
+    let (name, expected) = if let Some(name) = remote.and_then(|_| local_device(&directory)) {
+        (name, None)
+    } else {
+        use zephyr_service::protocol::{LinuxCheck, LinuxProof};
+        let LinuxProof::Tunnel { name, index } =
+            crate::kernel::guard::inspect(owner, LinuxCheck::Tunnel { namespace: local })?
+        else {
+            return None;
+        };
+        (name, Some(index))
+    };
+    let c_name = CString::new(name.as_str()).ok()?;
+    // SAFETY: c_name remains a valid NUL-terminated string during the call.
+    let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    (index != 0 && expected.is_none_or(|id| id == index) && identity(owner.pid) == Some(owner))
+        .then_some(Device {
+            name,
+            index,
+            namespace: local,
+        })
+}
+
+fn local_device(directory: &str) -> Option<String> {
     let mut found = None;
     for entry in fs::read_dir(format!("{directory}/fd")).ok()? {
         let fd = entry.ok()?;
@@ -42,7 +66,7 @@ fn device(owner: OwnedPid) -> Option<Device> {
             continue;
         }
         let info =
-            fs::read_to_string(Path::new(&directory).join("fdinfo").join(fd.file_name())).ok()?;
+            fs::read_to_string(Path::new(directory).join("fdinfo").join(fd.file_name())).ok()?;
         let name = info
             .lines()
             .find_map(|line| line.strip_prefix("iff:"))?
@@ -52,15 +76,7 @@ fn device(owner: OwnedPid) -> Option<Device> {
         }
         found = Some(name.to_owned());
     }
-    let name = found?;
-    let c_name = CString::new(name.as_str()).ok()?;
-    // SAFETY: c_name remains a valid NUL-terminated string during the call.
-    let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
-    (index != 0).then_some(Device {
-        name,
-        index,
-        namespace: local,
-    })
+    found
 }
 
 fn nameservers(text: &str) -> Option<Vec<IpAddr>> {
