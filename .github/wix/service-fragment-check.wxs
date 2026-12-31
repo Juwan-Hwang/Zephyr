@@ -30,14 +30,20 @@
       <Directory Id="$(var.PlatformProgramFilesFolder)">
         <Directory Id="INSTALLDIR" Name="Zephyr fragment check">
           <Component Id="Placeholder" Guid="7C4B2D91-0E5F-4A38-B6D2-9F1A3E8C5B47" Win64="$(var.Win64)">
-            <File Id="Placeholder" Source="placeholder.txt" KeyPath="yes" />
+            <File Id="Placeholder" Name="Zephyr.exe" Source="placeholder.txt" KeyPath="yes" />
           </Component>
+          <Directory Id="ServiceDir" Name="service">
+            <Component Id="ServiceFixture" Guid="*" Win64="$(var.Win64)">
+              <File Id="ServicePayload" Name="zephyr-service.exe" Source="service.txt" KeyPath="yes" />
+            </Component>
+          </Directory>
         </Directory>
       </Directory>
     </Directory>
 
     <Feature Id="Main" Level="1">
       <ComponentRef Id="Placeholder" />
+      <ComponentRef Id="ServiceFixture" />
     </Feature>
     <Feature Id="External" AllowAdvertise="no" Absent="disallow">
       <ComponentGroupRef Id="ZephyrServiceActions" />

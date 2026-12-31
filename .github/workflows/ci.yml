@@ -427,6 +427,7 @@ jobs:
             $out = "$env:RUNNER_TEMP\msi-$arch"
             New-Item -ItemType Directory -Force $out | Out-Null
             Set-Content "$out\placeholder.txt" "placeholder"
+            Set-Content "$out\service.txt" "service $arch"
             Push-Location $out
             try {
               & "$wix\candle.exe" -nologo -arch $arch -ext "$wix\WixUtilExtension.dll" $product $fragment
@@ -474,4 +475,5 @@ jobs:
               }
             }
             Write-Host "${arch}: fragment links and its actions are in order"
+            & ./scripts/verify-msi-service.ps1 -Package "$out\check.msi" -ExpectedHash (Get-FileHash "$out\service.txt").Hash
           }

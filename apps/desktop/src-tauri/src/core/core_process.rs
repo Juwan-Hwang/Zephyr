@@ -2078,6 +2078,7 @@ async fn spawn_with_cache_retry(
     app_data_dir: &Path,
     attempted_log: &mut Option<PathBuf>,
     pool: Option<&zephyr_kernel_install::BundledPool>,
+    #[cfg(target_os = "linux")] allow_file_caps: bool,
 ) -> Result<(ManagedChild, Option<PathBuf>, output::Capture), String> {
     let kernel = Kernel::default();
     let spec = kernel
@@ -2091,6 +2092,10 @@ async fn spawn_with_cache_retry(
     // Picking the log file stats and creates files: do it, and open the file
     // for the command's output, on the blocking pool.
     let attach_log = |mut cmd: Command, log_suffix: &'static str| {
+        #[cfg(target_os = "linux")]
+        if !allow_file_caps {
+            crate::kernel::supervisor::linux::unprivileged(&mut cmd);
+        }
         let data_dir = app_data_dir.to_path_buf();
         async move {
             tokio::task::spawn_blocking(move || {
@@ -3485,6 +3490,9 @@ async fn start_core_locked(
     #[cfg(target_os = "linux")]
     let linux_tun = crate::kernel::guard::opens_device(&config_to_write)?;
     #[cfg(target_os = "linux")]
+    // The explicit permission retry opens TUN only after the new owner is verified.
+    let allow_file_caps = linux_tun || authorized.is_some();
+    #[cfg(target_os = "linux")]
     {
         let host = app.clone();
         let executable = exe_path.clone();
@@ -3493,7 +3501,7 @@ async fn start_core_locked(
             if linux_tun || guard::pending() {
                 guard::ensure_with(&host, linux_tun, false)?;
             }
-            if guard::needs_inspector(&executable) {
+            if allow_file_caps && guard::needs_inspector(&executable) {
                 guard::inspector_ready(false)?;
             }
             Ok::<_, &'static str>(())
@@ -4250,6 +4258,8 @@ async fn start_core_locked(
         &paths.app_data_dir,
         &mut attempted_log,
         pool.as_ref(),
+        #[cfg(target_os = "linux")]
+        allow_file_caps,
     )
     .await;
     let (child, log_path, capture) = match spawn_result {

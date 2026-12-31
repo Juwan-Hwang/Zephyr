@@ -32,7 +32,8 @@ jobs:
   ggshield:
     name: "🛡️ GitGuardian Secret Scan"
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Full-history PR scans can take ten minutes before post-job cleanup.
+    timeout-minutes: 20
     steps:
       - name: Check whether GitGuardian is configured
         id: guard
