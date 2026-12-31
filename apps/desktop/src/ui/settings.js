@@ -27,6 +27,7 @@ import {
     speedTestReadyGeneration,
 } from '../api.js';
 import { restartCore, getConfig, resetHostedTun } from '../kernel-client.js';
+import { bindRestoreDefaults } from './settings/restore-defaults.js';
 import { translations, setLanguage } from '../i18n.js';
 import { escapeHtml } from '../utils/sanitize.js';
 import { debounce } from '../utils/debounce.js';
@@ -2417,35 +2418,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
 
     // ---- Restore defaults ----
     if (restoreDefaultsBtn) {
-        // One reset at a time: a second one would take the switch clicks the
-        // first one held (and already saved) as still held, and keep them
-        // over its own defaults.
-        let resetRunning = false;
-        restoreDefaultsBtn.onclick = async () => {
-            if (resetRunning) return;
-            resetRunning = true;
-            try {
-                await restoreDefaults();
-            } finally {
-                resetRunning = false;
-            }
-        };
-        const restoreDefaults = async () => {
-            /** @type {any} */
-            const t = /** @type {any} */ (translations)[appStore.get('currentLang')];
-            const confirmed = await showConfirmModal(
-                t.restoreDefaultsConfirmTitle || "Restore default settings?",
-                t.restoreDefaultsConfirmLead || "This only resets the preferences on this page; you can change them again anytime.",
-                {
-                    danger: true,
-                    confirmText: t.restoreDefaultsBtn || 'Restore defaults',
-                    points: [
-                        { tone: 'danger', label: t.restoreDefaultsResetsLabel || 'Resets: ', text: [t.restoreDefaultsResetsList, t.webrtcLeakProtection, t.sysProxyBypass, t.sysProxyBypassLocal, t.latencyTestUrl, t.speedTestSetting, t.speedTestFile, t.speedTestMaxSecs, t.showExitIp].filter(Boolean).join(', ') },
-                        { tone: 'success', label: t.restoreDefaultsKeepsLabel || 'Keeps: ', text: t.restoreDefaultsKeepsList || '' },
-                    ],
-                }
-            );
-            if (!confirmed) return;
+        bindRestoreDefaults(restoreDefaultsBtn, async (target, t) => {
             // A startup click after confirming comes after the reset: it
             // decides autostart, and the reset leaves it alone.
             const autostartAtConfirm = autostartChanges;
@@ -2508,11 +2481,10 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                 }
             };
 
-            const hosted = /^(win|mac)/i.test(navigator.platform) || /windows/i.test(navigator.userAgent);
             try {
                 // The original host revision must still match the device
                 // snapshot. Do this before changing ports, mode or DNS.
-                if (hosted) {
+                if (target) {
                     const controller = new AbortController();
                     const abort = () => controller.abort();
                     window.addEventListener('pagehide', abort, { once: true });
@@ -2520,7 +2492,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                         if (appStore.get('isNetworkUpdating')) throw new Error('Network busy');
                         appStore.set('isNetworkUpdating', true);
                         try {
-                            const handoff = await resetHostedTun(bundledWriteRun(), controller.signal);
+                            const handoff = await resetHostedTun(target, controller.signal);
                             appStore.set('isTunEnabled', false);
                             if (handoff) Bus.emit(Events.CORE_RESTARTED, { activeConfig: handoff.activeConfig, trafficUpdated: true, prepared: true, dnsOverlay: false });
                         } finally {
@@ -2994,7 +2966,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                 // commands apply changes to the running core first), so a stale
                 // snapshot cannot revert a concurrent toggle. Resetting it is an
                 // explicit partial update.
-                if (!hosted) await trackResult('tun_enabled', async () => {
+                if (!target) await trackResult('tun_enabled', async () => {
                     // Live core first, then the stored preference — the same
                     // order the mode reset above uses, and for the same reason:
                     // clearing only the preference would leave the core routing
@@ -3135,7 +3107,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             } finally {
                 releaseCoreToggles();
             }
-        };
+        });
     }
 
     // Theme color/mode/circles are handled by initThemeSettings above

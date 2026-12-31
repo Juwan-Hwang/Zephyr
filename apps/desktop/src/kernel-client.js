@@ -338,12 +338,29 @@ export async function switchBundledTun(run, enable, signal) {
     }
 }
 
-/** @param {import('./kernel-client/session.js').RunRef|null} run @param {AbortSignal} signal */
-export async function resetHostedTun(run, signal) {
+/** Capture before showing the reset confirmation. Only a confirmed stop can
+ * authorize the no-run path; extensions have no bundled write handle either.
+ * @typedef {{run: import('./kernel-client/session.js').RunRef|null, expectedInstance: number}} HostedReset
+ */
+/** @returns {Promise<HostedReset|null>} */
+export async function hostedResetTarget() {
+    if (coreReplacementInProgress()) throw new Error('TUN_RECORD_RETIRED');
+    const session = await refreshKernelSession({ preferenceOnly: true });
+    if (!session || session !== currentKernelSession() || coreReplacementInProgress()) throw new Error('TUN_RECORD_RETIRED');
+    const run = session.info.run;
+    if (validRun(run)) return ownsWriteRun(run) ? { run, expectedInstance: run.instance } : null;
+    if (!confirmedStopped(session.info)) throw new Error('TUN_RECORD_RETIRED');
+    const expectedInstance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION);
+    if (!Number.isSafeInteger(expectedInstance) || expectedInstance < 0 || session !== currentKernelSession()
+        || coreReplacementInProgress()) throw new Error('TUN_RECORD_RETIRED');
+    return { run: null, expectedInstance };
+}
+
+/** @param {HostedReset} target @param {AbortSignal} signal */
+export async function resetHostedTun({ run, expectedInstance }, signal) {
     const stale = () => new Error('TUN_RECORD_RETIRED');
     if (signal.aborted || coreReplacementInProgress()) throw stale();
     if (!run) {
-        const expectedInstance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION);
         const session = await refreshKernelSession();
         if (!Number.isSafeInteger(expectedInstance) || expectedInstance < 0 || !confirmedStopped(session?.info)
             || signal.aborted || coreReplacementInProgress() || session !== currentKernelSession()) throw stale();

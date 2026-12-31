@@ -53,17 +53,60 @@ it('refuses a later application of the same replacement instance', async () => {
     expect(client.currentKernelSession().info.run).toEqual(next.info.run);
 });
 
+async function defaultsButton(platform, reset) {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue(platform);
+    const notifications = await import('../ui/notifications.js');
+    const notify = vi.spyOn(notifications, 'showNotification').mockImplementation(() => {});
+    const confirm = vi.spyOn(notifications, 'showConfirmModal').mockResolvedValue(true);
+    const { bindRestoreDefaults } = await import('../ui/settings/restore-defaults.js');
+    const button = document.createElement('button');
+    bindRestoreDefaults(button, reset);
+    return { button, notify, confirm };
+}
+
+it.each(['managed', 'native', 'xray'])('blocks full reset before confirmation for %s even without TUN', async kind => {
+    const { invoke, appStore } = await setup();
+    appStore.set('currentLang', 'en');
+    const extension = live();
+    extension.info.kind = kind === 'xray' ? 'xray' : 'sing-box';
+    extension.info.native = kind === 'native';
+    extension.info.caps = kind === 'native' ? null : { kind: extension.info.kind, control: kind === 'managed' ? 'ClashSingBox' : 'LocalRpc' };
+    extension.info.evidence.level = { managed: 'managed_ready', native: 'process_only', xray: 'routed_ready' }[kind];
+    extension.facts = { tunEnabled: { source: 'kernel', value: false } };
+    if (kind !== 'managed') extension.controller = null;
+    invoke.mockResolvedValueOnce(extension);
+    const reset = vi.fn();
+    const { button, notify, confirm } = await defaultsButton(kind === 'managed' ? 'Win32' : 'MacIntel', reset);
+    button.click();
+    await vi.waitFor(() => expect(notify).toHaveBeenCalledWith(expect.stringContaining('mihomo'), 'warning'));
+    expect(confirm).not.toHaveBeenCalled();
+    expect(reset).not.toHaveBeenCalled();
+    expect(invoke.mock.calls).toEqual([['get_kernel_session', undefined]]);
+});
+
+it('does not mistake unconfirmed ownership for a stopped core before reset', async () => {
+    const { client, invoke } = await setup();
+    invoke.mockResolvedValueOnce({ info: { ...live().info, run: null, runtimeUnconfirmed: true,
+        evidence: { level: 'unconfirmed' } }, controller: null, facts: {} });
+    await expect(client.hostedResetTarget()).rejects.toThrow('TUN_RECORD_RETIRED');
+    expect(invoke).toHaveBeenCalledOnce();
+});
+
 it.each(['observing', 'rolled_back', 'cancelled', 'replaced', 'unknown'])('clears TUN only after verified publication (%s)', async status => {
     const original = live();
     original.facts = { tunEnabled: { source: status === 'unknown' ? 'expected' : 'observed', value: true } };
     const { client, invoke } = await setup(original);
+    invoke.mockResolvedValueOnce(original);
+    const target = await client.hostedResetTarget();
+    expect(target).toEqual({ run, expectedInstance: 2 });
+    invoke.mockClear();
     const next = live({ ...run, instance: 3 });
     const rollback = status === 'rolled_back';
     next.facts = { tunEnabled: { source: rollback ? 'observed' : 'kernel', value: rollback } };
     invoke.mockResolvedValueOnce(status === 'replaced' ? next : original);
     if (status === 'cancelled') invoke.mockRejectedValueOnce({ status: 'blocked', reason: { state: 'cancelled' } });
     else invoke.mockResolvedValueOnce({ status, run: next.info.run }).mockResolvedValueOnce(next);
-    const task = client.resetHostedTun(run, new AbortController().signal);
+    const task = client.resetHostedTun(target, new AbortController().signal);
     if (status === 'observing') {
         await expect(task).resolves.toMatchObject({ actual: false, run: next.info.run });
         expect(invoke).toHaveBeenLastCalledWith('reset_hosted_tun', { run: next.info.run, expectedInstance: 3 });
@@ -77,14 +120,20 @@ it.each(['observing', 'rolled_back', 'cancelled', 'replaced', 'unknown'])('clear
 it.each([true, false])('binds a stopped TUN reset to the original instance (still stopped=%s)', async idle => {
     const stopped = { info: { ...live().info, run: null, evidence: { level: 'stopped' } }, controller: null, facts: {} };
     const { client, invoke } = await setup(stopped);
-    invoke.mockResolvedValueOnce(4).mockResolvedValueOnce(idle ? stopped : live());
-    const reset = client.resetHostedTun(null, new AbortController().signal);
+    invoke.mockResolvedValueOnce(stopped).mockResolvedValueOnce(4).mockResolvedValueOnce(idle ? stopped : live());
+    const outcome = vi.fn();
+    const { button, confirm } = await defaultsButton('MacIntel', async target => {
+        await client.resetHostedTun(target, new AbortController().signal).then(outcome, outcome);
+    });
+    button.click();
+    await vi.waitFor(() => expect(outcome).toHaveBeenCalledOnce());
+    expect(confirm).toHaveBeenCalledOnce();
     if (idle) {
-        await expect(reset).resolves.toBeNull();
+        expect(outcome).toHaveBeenCalledWith(null);
         expect(invoke).toHaveBeenLastCalledWith('reset_hosted_tun', { run: null, expectedInstance: 4 });
     } else {
-        await expect(reset).rejects.toThrow();
-        expect(invoke).toHaveBeenCalledTimes(2);
+        expect(outcome).toHaveBeenCalledWith(expect.any(Error));
+        expect(invoke).toHaveBeenCalledTimes(3);
     }
 });
 
