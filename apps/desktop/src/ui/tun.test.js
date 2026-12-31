@@ -41,7 +41,7 @@ import { noteRunningProfile } from './active-profile.js';
 import { showNotification, showConfirmModal } from './notifications.js';
 import { appStore } from './state.js';
 import { translations } from '../i18n.js';
-import { initTunToggle, mirrorTunToggle } from './tun.js';
+import { initTunToggle, mirrorTunToggle, requestWindowsTunService } from './tun.js';
 
 const mInvoke = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (invoke));
 const mGetConfig = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (getConfig));
@@ -532,6 +532,26 @@ describe('console TUN switch follows the home toggle', () => {
     });
 });
 
+describe('Windows service delivery', () => {
+    beforeEach(() => setPlatform('Windows NT', 'Win32'));
+    it.each(['not_installed', 'outdated'])('requires consent and a new handshake for %s', async state => {
+        mInvoke.mockResolvedValueOnce({ state }).mockResolvedValueOnce({ state: 'ready' });
+        mConfirm.mockResolvedValueOnce(true);
+        await requestWindowsTunService();
+        expect(mConfirm).toHaveBeenCalledOnce();
+        expect(mInvoke.mock.calls.map(([cmd]) => cmd)).toEqual(['get_tun_service_status', 'install_tun_service']);
+    });
+
+    it('does not install after cancellation or grant access on a mismatched handshake', async () => {
+        mInvoke.mockResolvedValue({ state: 'outdated' });
+        mConfirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+        await expect(requestWindowsTunService()).rejects.toThrow('canceled');
+        expect(mInvoke).toHaveBeenCalledOnce();
+        await expect(requestWindowsTunService()).rejects.toThrow('Service unavailable');
+        expect(mInvoke).toHaveBeenCalledTimes(3);
+    });
+});
+
 describe.each(['Win32', 'MacIntel'])('%s: bundled TUN service handoff', platform => {
     const windows = platform === 'Win32';
     const failure = windows ? t.tunWindowsServiceFailed : t.tunToggleFailed;
@@ -543,6 +563,7 @@ describe.each(['Win32', 'MacIntel'])('%s: bundled TUN service handoff', platform
 
     beforeEach(() => {
         setPlatform(windows ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' : 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', platform);
+        mInvoke.mockResolvedValue({ state: 'ready' });
         launch.mockReset();
         vi.mocked(currentKernelSession).mockReturnValue({ activeConfig: 'live.yaml', info: { run: initial }, facts: {} });
         off = Bus.on(Events.CORE_RESTARTED, restarted);
@@ -550,7 +571,7 @@ describe.each(['Win32', 'MacIntel'])('%s: bundled TUN service handoff', platform
 
     afterEach(() => {
         off();
-        expect(mInvoke.mock.calls.map(([cmd]) => cmd).filter(cmd => cmd !== 'cancel_kernel_preflight')).toEqual([]);
+        expect(mInvoke.mock.calls.map(([cmd]) => cmd).filter(cmd => cmd !== 'cancel_kernel_preflight' && !(windows && cmd === 'get_tun_service_status'))).toEqual([]);
         expect(mConfirm).not.toHaveBeenCalled();
         expect(appStore.get('isNetworkUpdating')).toBe(false);
     });
@@ -621,7 +642,9 @@ describe.each(['Win32', 'MacIntel'])('%s: bundled TUN service handoff', platform
         click(home);
         await settle();
         window.dispatchEvent(new Event('pagehide'));
-        expect(mInvoke).toHaveBeenCalledExactlyOnceWith('cancel_kernel_preflight', { id: 'local-ticket' });
+        expect(mInvoke.mock.calls.filter(([cmd]) => cmd === 'cancel_kernel_preflight')).toEqual([
+            ['cancel_kernel_preflight', { id: 'local-ticket' }],
+        ]);
         expect(refreshKernelSession).not.toHaveBeenCalled();
     });
 

@@ -43,6 +43,7 @@ import {
 } from './api.js';
 import { connectTraffic, ownsResume, resumedSession, refreshKernelSession, reconcileKernelSession, releaseDisconnectRequirement, acceptOrdinaryStart } from './kernel-client.js';
 import {
+  t,
   translations,
   applyTranslations,
 } from './i18n.js';
@@ -73,7 +74,7 @@ import { initPlugins } from './ui/plugins.js';
 import { initModeSelector } from './ui/modes.js';
 import { initConsoleHome, activateConsole, deactivateConsole } from './ui/console-home.js';
 import { initUnlockEntries } from './ui/unlock/entry.js';
-import { initTunToggle } from './ui/tun.js';
+import { initTunToggle, requestWindowsTunService } from './ui/tun.js';
 import { initDnsRewriteToggle } from './ui/dns.js';
 import { initHomeNodePicker, switchNodeFromHome } from './ui/home-node-picker.js';
 import { initHomeStats } from './ui/home-stats.js';
@@ -93,7 +94,7 @@ import { initProxyToggle, refreshSysProxyStatus } from './ui/sysproxy.js';
 import { initWindowControls } from './ui/window-controls.js';
 import { initDeepLink } from './ui/deep-link.js';
 import { sendOSNotification } from './ui/os-notification.js';
-import { showCoreStartError, hideCoreStartError, PROTECTION_UNAVAILABLE, startupDecision } from './ui/core-error.js';
+import { showCoreStartError, hideCoreStartError, PROTECTION_UNAVAILABLE, HOST_REQUIRED, startupDecision } from './ui/core-error.js';
 import { initKernelExtensions } from './ui/kernel/extensions.js';
 import { initNoSubscriptionState } from './ui/no-subscription.js';
 import { initGlobalShortcut, registerDefaultShortcuts, initShortcutSettings } from './ui/global-shortcut.js';
@@ -379,6 +380,15 @@ function handleStartupRebuildResult(applyResult, elapsed) {
 
 async function startCoreAndConfigure(explicitStart = false) {
   try {
+    if (explicitStart && [PROTECTION_UNAVAILABLE, HOST_REQUIRED].includes(lastCoreStartError)) {
+      try {
+        await requestWindowsTunService();
+      } catch (error) {
+        const cancelled = /^(Error: )?canceled$/.test(String(error));
+        showNotification(t(cancelled ? 'tunAuthCanceled' : 'tunWindowsServiceFailed'), cancelled ? 'info' : 'error');
+        return false;
+      }
+    }
     const tGetSettings = performance.now();
     const settings = await invoke(COMMANDS.GET_SETTINGS);
     apiLogger.info(`[Zephyr] get_settings: +${(performance.now() - tGetSettings).toFixed(0)}ms`);

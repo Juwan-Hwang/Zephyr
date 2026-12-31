@@ -158,6 +158,62 @@ jobs:
           cargo build --locked --release -p zephyr-service --bin zephyr-service
           install -m 0755 target/release/zephyr-service apps/desktop/src-tauri/bundled/zephyr-service.bin
 
+      # Sign before bundling: signing an MSI/NSIS wrapper does not sign the
+      # service executable that will be elevated separately after installation.
+      - name: Build Windows TUN service from this checkout
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.target || 'x86_64-pc-windows-msvc' }}
+        run: |
+          cargo test --locked -j 2 -p zephyr-service --lib protocol::tests
+          cargo build --locked -j 2 --release --target "$RUST_TARGET" -p zephyr-service --bin zephyr-service
+          mkdir unsigned-service
+          cp "target/$RUST_TARGET/release/zephyr-service.exe" unsigned-service/
+
+      - name: Stage Windows TUN service for signing
+        if: runner.os == 'Windows'
+        id: upload-service
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zephyr-unsigned-service-${{ matrix.arch }}
+          path: unsigned-service/zephyr-service.exe
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Sign Windows TUN service with SignPath
+        if: runner.os == 'Windows'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: '480cc228-d09e-4d18-b654-4917b96a0611'
+          project-slug: 'Zephyr'
+          signing-policy-slug: 'release-signing'
+          github-artifact-id: ${{ steps.upload-service.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: './signed-service'
+
+      - name: Verify and include the service in Full and Lite resources
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = 'signed-service/zephyr-service.exe'
+          $signature = Get-AuthenticodeSignature $exe
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'SignPath Foundation') {
+            throw 'Invalid service signature'
+          }
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 60) + 4)
+          $expected = @{ x64 = 0x8664; arm64 = 0xaa64 }['${{ matrix.arch }}']
+          if ($machine -ne $expected) { throw 'Wrong service architecture' }
+          $desktop = 'apps/desktop/src-tauri'
+          New-Item -ItemType Directory "$desktop/service"
+          Copy-Item $exe "$desktop/service/"
+          $config = Get-Content -Raw "$desktop/tauri.conf.json" | ConvertFrom-Json
+          $config.bundle.resources += 'service/zephyr-service.exe'
+          $config | ConvertTo-Json -Depth 100 | Set-Content -Encoding utf8NoBOM "$desktop/tauri.conf.json"
+
       - name: Create artifacts directory
         run: mkdir -p dist-artifacts
         shell: bash
@@ -361,7 +417,7 @@ jobs:
         if: matrix.platform == 'windows-latest'
         run: |
           mkdir -p unsigned-staging
-          # All four Windows artifacts are expected from the build steps above.
+          # All five Windows artifacts are expected from the build steps above.
           # Fail immediately if any is missing or if multiple matches are found.
           shopt -s nullglob
           case "${{ matrix.arch }}" in
@@ -458,6 +514,7 @@ jobs:
           mkdir -p portable/core portable/profiles portable/prism/plugins
           # Use the Authenticode-signed exe from dist-artifacts
           cp dist-artifacts/Zephyr_*_${ARCH}-portable.exe portable/Zephyr.exe
+          cp signed-service/zephyr-service.exe portable/
           # Restore bundled resources (were removed before Lite build)
           python scripts/kernel_manifest.py bundle "$PLATFORM" "$ARCH"
           cp apps/desktop/src-tauri/bundled/* portable/core/
@@ -467,6 +524,11 @@ jobs:
           # Remove the standalone portable exe (now inside the ZIP)
           rm -f dist-artifacts/Zephyr_*_${ARCH}-portable.exe
         shell: bash
+
+      - name: Verify signed service in every Windows release package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/verify-windows-service.ps1
 
       # ── Minisign: sign all release artifacts ──
       - name: Install minisign

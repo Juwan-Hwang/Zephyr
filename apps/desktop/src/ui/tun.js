@@ -5,10 +5,10 @@
  */
 
 import { invoke, getCurrentWindow, coreReplacements, coreReplacementInProgress, bundledWriteRun, ownsWriteRun, refreshKernelSession } from '../api.js';
-import { restartCore, getConfig, switchBundledTun } from '../kernel-client.js';
+import { restartCore, getConfig, switchBundledTun, connectTunService, installTunService } from '../kernel-client.js';
 import { tunLogger } from '../utils/logger.js';
 import { showNotification, showConfirmModal } from './notifications.js';
-import { translations, currentLang } from '../i18n.js';
+import { translations, currentLang, t as translate } from '../i18n.js';
 import { appStore } from './state.js';
 import { COMMANDS } from '@zephyr/shared';
 import { postRestartRecovery, restartedProfile } from './lifecycle.js';
@@ -20,6 +20,21 @@ import { Bus, Events } from './events.js';
 // now rejects a non-null `tun_enabled`, which is the owner-path split this
 // command exists to serve.
 const RECORD_TUN_ENABLED = COMMANDS.RECORD_TUN_ENABLED;
+
+/** Only after a foreground TUN or protection retry. The native installer
+ * returns a fresh handshake, not just the elevated command's exit status.
+ * @param {() => boolean} [current]
+ */
+export async function requestWindowsTunService(current = () => true) {
+    if (!/windows/i.test(navigator.userAgent) && !/^win/i.test(navigator.platform)) return;
+    const status = await connectTunService();
+    if (status?.state === 'ready') return;
+    if (!['not_installed', 'outdated', 'not_authorized'].includes(status?.state)) throw new Error('Service unavailable');
+    if (!current() || !await showConfirmModal('Zephyr TUN', `${translate('kernelExtInstall')}: Zephyr Windows Service`) || !current()) {
+        throw new Error('canceled');
+    }
+    if ((await installTunService())?.state !== 'ready') throw new Error('Service unavailable');
+}
 
 /** Read TUN with the native identity that must still own its preference write. */
 async function readTunObservation() {
@@ -219,6 +234,11 @@ export function initTunToggle() {
                 if (!initialRun || !await revealMainWindow() || !ownsWriteRun(initialRun) || controller.signal.aborted) {
                     throw new Error('TUN prompt unavailable');
                 }
+                if (isWindows && enable) {
+                    const current = () => ownsWriteRun(initialRun) && !controller.signal.aborted;
+                    await requestWindowsTunService(current);
+                    if (!current()) throw new Error('canceled');
+                }
                 submitted = true;
                 const result = await switchBundledTun(initialRun, enable, controller.signal);
                 if (!ownsWriteRun(result.run)) throw new Error('Superseded TUN handoff');
@@ -240,7 +260,7 @@ export function initTunToggle() {
                     } else showUnknown();
                 }
                 const state = blocked && /** @type {any} */ (err).reason?.state;
-                if (state === 'cancelled') showNotification(t.tunAuthCanceled, 'info');
+                if (state === 'cancelled' || /^(Error: )?canceled$/.test(String(err))) showNotification(t.tunAuthCanceled, 'info');
                 else if (state === 'rebuild_profile') showNotification(t.kernelReapplyProfile, 'warning');
                 else if (submitted && !blocked) showNotification(t.kernelRecoveryWarning, 'warning');
                 else showNotification(isMac ? t.tunToggleFailed : t.tunWindowsServiceFailed, 'error');
