@@ -3,6 +3,7 @@
 mod inline;
 mod origins;
 pub(super) mod snapshot;
+pub(super) mod srs;
 use self::origins::Origin;
 use super::{post::Managed, FetchPolicy, ProviderRef};
 use serde_json::{json, Value};
@@ -294,7 +295,7 @@ impl Managed {
 }
 
 // Derive DNS requirements while the exact content is in memory. An absent
-// entry means the matching semantics could not be proved (including SRS).
+// entry means the matching semantics could not be proved.
 fn needs_destination_ip(document: &Value) -> Option<bool> {
     let rules = document.get("rules")?.as_array()?;
     let mut result = None;
@@ -305,17 +306,16 @@ fn needs_destination_ip(document: &Value) -> Option<bool> {
                 "domain" | "domain_suffix" | "domain_keyword" | "domain_regex" => false,
                 _ => return None,
             };
-            if result.is_some_and(|previous| previous != ip)
-                || !value.as_array().is_some_and(|items| {
-                    !items.is_empty()
-                        && items
-                            .iter()
-                            .all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
-                })
-            {
+            if !value.as_array().is_some_and(|items| {
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+            }) {
                 return None;
             }
-            result = Some(ip);
+            // Any address condition needs the destination IP.
+            result = Some(result.unwrap_or(false) || ip);
         }
     }
     result
@@ -336,6 +336,7 @@ impl PendingRules {
         let mut requirements = BTreeMap::new();
         let mut destination_ip = self.inline_ip;
         let mut remaining = MAX_BYTES;
+        let mut inflate_budget = srs::INFLATE_BUDGET;
         for (key, bytes) in contents {
             let policy = self.requests.remove(&key).ok_or(RuleIssue::Missing)?;
             if bytes.len() as u64 > policy.max_bytes {
@@ -346,7 +347,14 @@ impl PendingRules {
             remaining = remaining.checked_sub(bytes.len()).ok_or(RuleIssue::Limit)?;
             let mut ip = None;
             let valid = match key.format {
-                Format::Binary => bytes.len() > 4 && bytes.starts_with(b"SRS"),
+                Format::Binary => match srs::needs_destination_ip(&bytes, &mut inflate_budget) {
+                    Ok(found) => {
+                        ip = found;
+                        true
+                    }
+                    Err(srs::SrsIssue::Limit) => return Err(RuleIssue::Limit),
+                    Err(srs::SrsIssue::Invalid) => false,
+                },
                 Format::Source => super::document::parse(&bytes).is_some_and(|value| {
                     ip = needs_destination_ip(&value);
                     value.get("version").and_then(Value::as_u64).is_some()
@@ -650,24 +658,68 @@ mod tests {
     }
 
     #[test]
-    fn opaque_or_mixed_rule_sets_cannot_silently_skip_dns() -> Result<(), RuleIssue> {
-        for (format, bytes) in [
-            ("srs", b"SRS01".as_slice()),
+    fn binary_rule_sets_are_classified_by_content() -> Result<(), RuleIssue> {
+        for (bytes, ip) in [
             (
-                "sing-box-json",
-                br#"{"version":3,"rules":[{"ip_cidr":["127.0.0.0/8"]},{"domain":["a.invalid"]}]}"#
-                    .as_slice(),
+                include_bytes!("rules/fixtures/domain.srs").as_slice(),
+                false,
             ),
+            (include_bytes!("rules/fixtures/ip.srs").as_slice(), true),
+            (include_bytes!("rules/fixtures/mixed.srs").as_slice(), true),
+            (include_bytes!("rules/fixtures/port.srs").as_slice(), false),
         ] {
             let pending =
-                managed_source(&SOURCE.replace("sing-box-json", format))?.collect_rules([1; 32])?;
+                managed_source(&SOURCE.replace("sing-box-json", "srs"))?.collect_rules([1; 32])?;
             let provider = key(&pending)?;
             let bound = pending.bind(BTreeMap::from([(provider, Arc::from(bytes))]))?;
             assert_eq!(
-                bound.audit_routes().err().map(|issue| issue.code),
+                bound.destination_ip.values().copied().collect::<Vec<_>>(),
+                [ip]
+            );
+            assert!(bound.audit_routes().is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_sets_resolve_and_unproved_sets_cannot_skip_dns() -> Result<(), RuleIssue> {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write as _;
+        let bind = |format: &str, bytes: &[u8]| -> Result<BoundRules, RuleIssue> {
+            let pending =
+                managed_source(&SOURCE.replace("sing-box-json", format))?.collect_rules([1; 32])?;
+            let provider = key(&pending)?;
+            pending.bind(BTreeMap::from([(provider, Arc::from(bytes))]))
+        };
+        let mixed =
+            br#"{"version":3,"rules":[{"ip_cidr":["127.0.0.0/8"]},{"domain":["a.invalid"]}]}"#;
+        let bound = bind("sing-box-json", mixed)?;
+        assert!(bound.destination_ip.values().all(|ip| *ip));
+        assert!(bound.audit_routes().is_ok());
+        // A logical rule is not classified, nor is an unknown JSON field.
+        let mut encoder = ZlibEncoder::new(b"SRS\x03".to_vec(), Compression::best());
+        encoder
+            .write_all(&[1, 1, 0, 0])
+            .map_err(|_error| RuleIssue::InvalidContent)?;
+        let logical = encoder
+            .finish()
+            .map_err(|_error| RuleIssue::InvalidContent)?;
+        for (format, bytes) in [
+            ("srs", logical.as_slice()),
+            (
+                "sing-box-json",
+                br#"{"version":3,"rules":[{"port":[443]}]}"#.as_slice(),
+            ),
+        ] {
+            assert_eq!(
+                bind(format, bytes)?
+                    .audit_routes()
+                    .err()
+                    .map(|issue| issue.code),
                 Some(crate::ImpactCode::ProtectionLost)
             );
         }
+        assert_eq!(bind("srs", b"SRS01").err(), Some(RuleIssue::InvalidContent));
         Ok(())
     }
 
@@ -969,7 +1021,10 @@ mod tests {
             pending.requests().get(&source).map(|v| &v.interval),
             Some(&Duration::from_secs(60))
         );
-        let bound = pending.bind(BTreeMap::from([(source, Arc::from(b"SRS01".as_slice()))]))?;
+        let bound = pending.bind(BTreeMap::from([(
+            source,
+            Arc::from(include_bytes!("rules/fixtures/domain.srs").as_slice()),
+        )]))?;
         assert_eq!(bound.file_count(), 1);
         let output = &bound.managed.0.output;
         let path = output

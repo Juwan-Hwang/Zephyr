@@ -40,7 +40,10 @@ impl<'a> Networks<'a> {
                     continue;
                 }
                 Some("http") => Support::Tcp,
-                Some("direct" | "block") => Support::Both,
+                // QUIC and WireGuard based protocols always relay datagrams.
+                Some("direct" | "block" | "hysteria" | "hysteria2" | "tuic" | "wireguard") => {
+                    Support::Both
+                }
                 Some(protocol)
                     if super::super::paths::OPT_IN_DATAGRAMS
                         .iter()
@@ -80,6 +83,13 @@ impl<'a> Networks<'a> {
             }
         }
         Self(result)
+    }
+
+    /// A known outbound whose datagram support is missing or not provable.
+    pub(in crate::singbox) fn lacks_udp(&self, target: &str) -> bool {
+        self.0
+            .get(target)
+            .is_some_and(|support| *support != Support::Both)
     }
 
     pub(in crate::singbox) fn accepts_udp(&self, target: &str) -> bool {
