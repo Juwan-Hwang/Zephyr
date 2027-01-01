@@ -117,6 +117,9 @@ pub(super) struct Review {
     dropped: usize,
     impacts: Vec<ImpactCode>,
     diagnostics: Vec<(Severity, DiagKind)>,
+    /// The fallback's UDP is rejected because its target only carries TCP.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    udp_rejected: bool,
 }
 
 impl Review {
@@ -167,6 +170,7 @@ impl Review {
             dropped: 0,
             impacts: Vec::new(),
             diagnostics: Vec::new(),
+            udp_rejected: false,
         }
     }
 
@@ -199,6 +203,9 @@ impl Review {
             dropped: audit.paths().proxies.iter().filter(|p| p.is_none()).count(),
             impacts: impacts.iter().map(|v| v.code).collect(),
             diagnostics: diagnostics.iter().map(|v| (v.severity, v.kind)).collect(),
+            udp_rejected: diagnostics
+                .iter()
+                .any(|v| v.message == zephyr_kernel::render::UDP_FALLBACK_REJECTED),
         }
     }
 }
