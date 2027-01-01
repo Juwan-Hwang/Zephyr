@@ -7,8 +7,38 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Support {
     Tcp,
+    /// A native outbound restricted to datagrams.
+    Udp,
     Both,
     Unknown,
+}
+
+// An absent network, or both networks listed, keeps the protocol default.
+// A single network narrows it; anything else cannot be proved.
+fn declared(field: Option<&Value>, default: Support) -> Support {
+    let Some(network) = field else {
+        return default;
+    };
+    let mut names: Vec<&str> = match network {
+        Value::String(name) => vec![name.as_str()],
+        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => {
+            return Support::Unknown
+        }
+    };
+    if network
+        .as_array()
+        .is_some_and(|items| items.len() != names.len())
+    {
+        return Support::Unknown;
+    }
+    names.sort_unstable();
+    match names.as_slice() {
+        ["tcp"] => Support::Tcp,
+        ["udp"] if default == Support::Both => Support::Udp,
+        ["tcp", "udp"] => default,
+        _ => Support::Unknown,
+    }
 }
 
 pub(in crate::singbox) struct Networks<'a>(BTreeMap<&'a str, Support>);
@@ -41,20 +71,25 @@ impl<'a> Networks<'a> {
                 }
                 Some("http") => Support::Tcp,
                 Some("direct" | "block") => Support::Both,
+                // QUIC based protocols relay datagrams unless a native outbound
+                // narrows its network.
+                // WireGuard stays unproved: Mihomo relays its UDP only on opt-in.
+                Some("hysteria" | "hysteria2" | "tuic") => {
+                    declared(node.get("network"), Support::Both)
+                }
                 Some(protocol)
                     if super::super::paths::OPT_IN_DATAGRAMS
                         .iter()
                         .any(|&(_, kind)| protocol == kind) =>
                 {
-                    match node.get("network") {
-                        Some(network) if network == "tcp" => Support::Tcp,
-                        None if protocol != "socks"
-                            || node.get("version").and_then(Value::as_str) == Some("5") =>
-                        {
-                            Support::Both
-                        }
-                        _ => Support::Unknown,
-                    }
+                    let default = if protocol != "socks"
+                        || node.get("version").and_then(Value::as_str) == Some("5")
+                    {
+                        Support::Both
+                    } else {
+                        Support::Unknown
+                    };
+                    declared(node.get("network"), default)
                 }
                 _ => Support::Unknown,
             };
@@ -67,10 +102,14 @@ impl<'a> Networks<'a> {
                 let Some((count, partial)) = remaining.get_mut(parent) else {
                     continue;
                 };
-                let combined = if partial.is_some_and(|seen| seen != support) {
-                    Support::Unknown
-                } else {
-                    support
+                // Members that all carry datagrams keep UDP in common.
+                let combined = match (*partial, support) {
+                    (None, only) => only,
+                    (Some(seen), next) if seen == next => seen,
+                    (Some(Support::Udp | Support::Both), Support::Udp | Support::Both) => {
+                        Support::Udp
+                    }
+                    (Some(_), _) => Support::Unknown,
                 };
                 *partial = Some(combined);
                 *count -= 1;
@@ -83,7 +122,8 @@ impl<'a> Networks<'a> {
     }
 
     pub(in crate::singbox) fn accepts_udp(&self, target: &str) -> bool {
-        matches!(target, "REJECT" | "REJECT-DROP") || self.0.get(target) == Some(&Support::Both)
+        matches!(target, "REJECT" | "REJECT-DROP")
+            || matches!(self.0.get(target), Some(Support::Both | Support::Udp))
     }
 
     pub(super) fn restrict(&self, rule: &mut Value) -> Option<()> {
@@ -95,7 +135,9 @@ impl<'a> Networks<'a> {
         }
         match self.0.get(target)? {
             Support::Both => return Some(()),
-            Support::Unknown => return None,
+            // Only an explicit datagram rule fits a datagram-only target.
+            Support::Udp if rule.get("network") == Some(&json!(["udp"])) => return Some(()),
+            Support::Udp | Support::Unknown => return None,
             Support::Tcp => {}
         }
         let fields = rule.as_object_mut()?;
@@ -110,5 +152,58 @@ impl<'a> Networks<'a> {
             fields.insert("network".to_owned(), json!(["tcp"]));
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn networks(outbound: &Value) -> Networks<'_> {
+        Networks::collect(outbound)
+    }
+
+    #[test]
+    fn declared_networks_narrow_only_to_tcp() {
+        let output = json!({"outbounds": [
+            {"tag": "h", "type": "hysteria2"},
+            {"tag": "h-tcp", "type": "hysteria2", "network": "tcp"},
+            {"tag": "t-tcp", "type": "tuic", "network": ["tcp"]},
+            {"tag": "s-both", "type": "socks", "version": "5", "network": ["udp", "tcp"]},
+            {"tag": "s4-both", "type": "socks", "version": "4", "network": ["tcp", "udp"]},
+            {"tag": "v-udp", "type": "vless", "network": "udp"},
+            {"tag": "h-udp", "type": "hysteria2", "network": ["udp"]},
+            {"tag": "v4-udp", "type": "socks", "version": "4", "network": "udp"},
+            {"tag": "v-odd", "type": "vless", "network": ["tcp", 1]},
+            {"tag": "wg", "type": "wireguard"},
+            {"tag": "g-udp", "type": "selector", "outbounds": ["v-udp", "direct"]},
+            {"tag": "g-mixed", "type": "selector", "outbounds": ["h-tcp", "direct"]},
+            {"tag": "direct", "type": "direct"},
+        ]});
+        let set = networks(&output);
+        assert!(set.accepts_udp("h"));
+        assert!(set.accepts_udp("s-both"));
+        // A datagram-only fallback keeps its UDP.
+        for tag in ["v-udp", "h-udp", "g-udp"] {
+            assert!(set.accepts_udp(tag), "{tag}");
+        }
+        for tag in [
+            "h-tcp", "t-tcp", "s4-both", "v4-udp", "v-odd", "wg", "g-mixed", "missing",
+        ] {
+            assert!(!set.accepts_udp(tag), "{tag}");
+        }
+    }
+
+    #[test]
+    fn datagram_only_targets_take_only_datagram_rules() {
+        let output = json!({"outbounds": [{"tag": "u", "type": "vless", "network": "udp"}]});
+        let set = Networks::collect(&output);
+        let mut udp = json!({"network": ["udp"], "outbound": "u"});
+        assert_eq!(set.restrict(&mut udp), Some(()));
+        assert_eq!(udp, json!({"network": ["udp"], "outbound": "u"}));
+        assert_eq!(
+            set.restrict(&mut json!({"port": [53], "outbound": "u"})),
+            None
+        );
     }
 }
