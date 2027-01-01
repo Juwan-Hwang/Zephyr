@@ -55,6 +55,7 @@ export function switchSummary(ready) {
         if (review.dropped) lines.push(t('kernelExtDropped', { n: review.dropped }));
     }
     if (review.staleSeconds.length) lines.push(t('kernelExtStale', { n: review.staleSeconds.length }));
+    if (review.udpRejected === true) lines.push(t('kernelExtUdpRejected'));
     const version = typeof ready.version === 'string' && /^[vV]?\d{1,20}\.\d{1,20}(?:\.\d{1,20})?(?:-(?:alpha|beta|rc)(?:\.\d{1,4})?)?$/.test(ready.version)
         ? ` ${ready.version}` : '';
     lines.push(`${ready.kind}${version} · ${t('kernelExtChecked')}`, t('updCoreHint'));
