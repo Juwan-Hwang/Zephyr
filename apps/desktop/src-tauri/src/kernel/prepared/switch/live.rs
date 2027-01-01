@@ -691,7 +691,7 @@ async fn activate_and_undo(host: &tauri::AppHandle, kind: KernelKind) -> TestRes
     let state = host.state::<CoreState>();
     *state.0.lock().unwrap() = core;
     let target = "next.yaml";
-    let mut text = selector_source(
+    let text = selector_source(
         mixed,
         first.local_addr()?.port(),
         second.local_addr()?.port(),
@@ -708,7 +708,7 @@ async fn activate_and_undo(host: &tauri::AppHandle, kind: KernelKind) -> TestRes
         r#"{"group":null,"node":"aa"}"#.to_owned(),
     );
     let active = || settings.0.lock().unwrap().last_config.clone();
-    let trial = check_activation(host, kind, run, mixed, &mut text).await?;
+    let trial = check_activation(host, kind, run, mixed).await?;
     delivered(mixed, b"one.invalid", &second)
         .await
         .map_err(io::Error::other)?;
@@ -741,7 +741,6 @@ async fn check_activation(
     kind: KernelKind,
     run: crate::kernel::state::RunRef,
     mixed: u16,
-    text: &mut String,
 ) -> Result<crate::kernel::state::RunRef, Box<dyn std::error::Error>> {
     use super::super::profile;
     let expected = serde_json::from_value(serde_json::to_value(run)?)?;
@@ -767,24 +766,9 @@ async fn check_activation(
     assert!(while_serving(mixed, "wrong-kernel", start(other))
         .await?
         .is_err());
-    if kind == NATIVE {
-        // The selector only supplies TCP. A UDP fallthrough to direct must
-        // block activation without disrupting the original connection.
-        let Err(failure) = while_serving(mixed, "unsafe-route", start(kind)).await? else {
-            panic!("unprotected fallback was accepted")
-        };
-        assert_eq!(
-            serde_json::to_value(failure)?,
-            serde_json::json!({
-                "status":"blocked", "reason":{"audit":{"section":"rule","code":"protection_lost","index":0}}
-            })
-        );
-        *text = text.replace("'MATCH,Pick'", "'NETWORK,UDP,REJECT','MATCH,Pick'");
-        fs::write(
-            resolve_app_paths(host)?.profiles_dir.join(target),
-            text.as_bytes(),
-        )?;
-    }
+    // The selector only supplies TCP. Activation no longer blocks here:
+    // the translation rejects UDP before MATCH instead of letting it go
+    // direct, and the profile on disk stays exactly as the user wrote it.
     assert_eq!(active().as_deref(), Some("test.yaml"));
     assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
     prove_stream(tunnel).await?;
