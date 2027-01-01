@@ -54,6 +54,9 @@ pub struct Translation {
     pub(super) providers: ProviderManifest,
     pub(super) rule_indices: std::collections::BTreeMap<String, usize>,
     pub(super) expansion: super::providers::Expansion,
+    /// Position of the inserted UDP guard in `source.rules`. Audit findings
+    /// after it are reported in the user's own numbering.
+    pub(super) udp_guard: Option<usize>,
 }
 
 impl Translation {
@@ -261,103 +264,128 @@ pub fn translate(
     let mut expansion = super::providers::expand(&mut source, providers.proxies)?;
     check_names(&source)?;
     expansion.normalize_members(&mut source)?;
-    let mut report = RenderReport::default();
-    let mut speed_warnings = None;
-    let mut unsupported = BTreeSet::new();
-    let convert = |working: &Yaml| -> Result<Json, TranslationIssue> {
-        let yaml =
-            serde_yaml::to_string(working).map_err(|_error| TranslationIssue::InvalidSource)?;
-        let (mut config, findings) = parse_source(working, &yaml, &opts.parse)?;
-        if let Some(dns) = config.dns.as_mut().filter(|dns| dns.enable) {
-            // The converter maps this to a global strategy, which would also
-            // restrict application and proxy lookups. Scope it in apply_host.
-            dns.ipv6 = None;
-            // The pinned Mihomo does not enable AAAA synthesis just because
-            // fake-ip-range6 is present. Preserve real AAAA on filter hits.
-            dns.fake_ip_range6 = None;
-            for (pattern, _) in &mut dns.nameserver_policy {
-                *pattern = super::dns::policy_members(pattern)
-                    .map_err(|_lost| TranslationIssue::InvalidSource)?
-                    .join(",");
-            }
-        }
-        // submorph also writes the initial mode into route.final. With a
-        // controller that terminal action survives a later switch to Rule.
-        // Render Rule once and let the controller select the initial mode.
-        let initial_mode = if config.general.external_controller.is_some() {
-            config.general.mode.take()
-        } else {
-            None
-        };
-        let target = submorph::target_by_id(KernelKind::SingBox.id())
-            .ok_or(TranslationIssue::UnsupportedBuild)?;
-        let result = submorph::convert_config(&config, findings, target.as_ref(), &opts);
-        let rejected: BTreeSet<_> = result
-            .diagnostics
-            .items
-            .iter()
-            .filter(|item| {
-                item.kind == submorph::Kind::Unsupported
-                    && item.severity == submorph::Severity::Error
-            })
-            .map(|item| item.location.as_str())
-            .collect();
-        if !rejected.is_empty() {
-            for (index, node) in working
-                .get("proxies")
-                .and_then(Yaml::as_sequence)
-                .into_iter()
-                .flatten()
-                .enumerate()
-            {
-                let name = node
-                    .get("name")
-                    .and_then(Yaml::as_str)
-                    .ok_or(TranslationIssue::InvalidSource)?;
-                if rejected.contains(submorph::diag::proxy_loc(name).as_str()) {
-                    unsupported.insert(index);
+    let mut guarded = None;
+    let (output, report, speed_warnings, unsupported) = loop {
+        let mut report = RenderReport::default();
+        let mut speed_warnings = None;
+        let mut unsupported = BTreeSet::new();
+        let convert = |working: &Yaml| -> Result<Json, TranslationIssue> {
+            let yaml =
+                serde_yaml::to_string(working).map_err(|_error| TranslationIssue::InvalidSource)?;
+            let (mut config, findings) = parse_source(working, &yaml, &opts.parse)?;
+            if let Some(dns) = config.dns.as_mut().filter(|dns| dns.enable) {
+                // The converter maps this to a global strategy, which would also
+                // restrict application and proxy lookups. Scope it in apply_host.
+                dns.ipv6 = None;
+                // The pinned Mihomo does not enable AAAA synthesis just because
+                // fake-ip-range6 is present. Preserve real AAAA on filter hits.
+                dns.fake_ip_range6 = None;
+                for (pattern, _) in &mut dns.nameserver_policy {
+                    *pattern = super::dns::policy_members(pattern)
+                        .map_err(|_lost| TranslationIssue::InvalidSource)?
+                        .join(",");
                 }
             }
-        }
-        speed_warnings = super::speed::MemberWarnings::capture(working, &result.diagnostics.items);
-        report.diagnostics = result.diagnostics.items.iter().map(diagnostic).collect();
-        let mut output: Json = serde_json::from_str(&result.output)
-            .map_err(|_error| TranslationIssue::InvalidOutput)?;
-        if let Some(mode) = initial_mode {
-            let default_mode = output
-                .pointer_mut("/experimental/clash_api/default_mode")
-                .ok_or(TranslationIssue::InvalidOutput)?;
-            if default_mode.as_str() != Some("rule") {
-                return Err(TranslationIssue::InvalidOutput);
+            // submorph also writes the initial mode into route.final. With a
+            // controller that terminal action survives a later switch to Rule.
+            // Render Rule once and let the controller select the initial mode.
+            let initial_mode = if config.general.external_controller.is_some() {
+                config.general.mode.take()
+            } else {
+                None
+            };
+            let target = submorph::target_by_id(KernelKind::SingBox.id())
+                .ok_or(TranslationIssue::UnsupportedBuild)?;
+            let result = submorph::convert_config(&config, findings, target.as_ref(), &opts);
+            let rejected: BTreeSet<_> = result
+                .diagnostics
+                .items
+                .iter()
+                .filter(|item| {
+                    item.kind == submorph::Kind::Unsupported
+                        && item.severity == submorph::Severity::Error
+                })
+                .map(|item| item.location.as_str())
+                .collect();
+            if !rejected.is_empty() {
+                for (index, node) in working
+                    .get("proxies")
+                    .and_then(Yaml::as_sequence)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    let name = node
+                        .get("name")
+                        .and_then(Yaml::as_str)
+                        .ok_or(TranslationIssue::InvalidSource)?;
+                    if rejected.contains(submorph::diag::proxy_loc(name).as_str()) {
+                        unsupported.insert(index);
+                    }
+                }
             }
-            *default_mode = Json::String(mode.to_ascii_lowercase());
-            if !mode.eq_ignore_ascii_case("rule") {
-                super::fallback::declare_rule(&mut output)
+            speed_warnings =
+                super::speed::MemberWarnings::capture(working, &result.diagnostics.items);
+            report.diagnostics = result.diagnostics.items.iter().map(diagnostic).collect();
+            let mut output: Json = serde_json::from_str(&result.output)
+                .map_err(|_error| TranslationIssue::InvalidOutput)?;
+            if let Some(mode) = initial_mode {
+                let default_mode = output
+                    .pointer_mut("/experimental/clash_api/default_mode")
                     .ok_or(TranslationIssue::InvalidOutput)?;
+                if default_mode.as_str() != Some("rule") {
+                    return Err(TranslationIssue::InvalidOutput);
+                }
+                *default_mode = Json::String(mode.to_ascii_lowercase());
+                if !mode.eq_ignore_ascii_case("rule") {
+                    super::fallback::declare_rule(&mut output)
+                        .ok_or(TranslationIssue::InvalidOutput)?;
+                }
+            }
+            super::domains::expand_routes(&mut output);
+            Ok(output)
+        };
+        // Avoid copying an entire subscription for the ordinary managed case.
+        let mut output = if source
+            .get("proxies")
+            .and_then(Yaml::as_sequence)
+            .is_some_and(|nodes| {
+                nodes.iter().any(|node| {
+                    node.get("type").and_then(Yaml::as_str).is_some_and(|kind| {
+                        kind.eq_ignore_ascii_case(crate::canonical::NATIVE_TYPE)
+                    })
+                })
+            }) {
+            translate_with_native(source.clone(), trust, convert)?
+        } else {
+            let mut convert = convert;
+            convert(&source)?
+        };
+        super::paths::bind_datagram_network(&source, &mut output);
+        super::paths::bind_test_intervals(&mut output);
+        check_features(&output, build)?;
+        // Mihomo lets datagrams of a TCP-only MATCH fall back to a direct
+        // connection. Instead of refusing the profile, reject UDP explicitly
+        // right before MATCH and convert again, so the audits see the rule.
+        if guarded.is_none() {
+            if let Some(index) = super::fallback::udp_gap(&source, &output) {
+                let rules = source
+                    .get_mut("rules")
+                    .and_then(Yaml::as_sequence_mut)
+                    .ok_or(TranslationIssue::InvalidSource)?;
+                rules.insert(index, Yaml::String(super::fallback::UDP_GUARD.to_owned()));
+                guarded = Some(index);
+                continue;
             }
         }
-        super::domains::expand_routes(&mut output);
-        Ok(output)
+        if guarded.is_some() {
+            report
+                .diagnostics
+                .push(super::fallback::udp_guard_diagnostic());
+        }
+        break (output, report, speed_warnings, unsupported);
     };
-    // Avoid copying an entire subscription for the ordinary managed case.
-    let mut output = if source
-        .get("proxies")
-        .and_then(Yaml::as_sequence)
-        .is_some_and(|nodes| {
-            nodes.iter().any(|node| {
-                node.get("type")
-                    .and_then(Yaml::as_str)
-                    .is_some_and(|kind| kind.eq_ignore_ascii_case(crate::canonical::NATIVE_TYPE))
-            })
-        }) {
-        translate_with_native(source.clone(), trust, convert)?
-    } else {
-        let mut convert = convert;
-        convert(&source)?
-    };
-    super::paths::bind_datagram_network(&source, &mut output);
-    super::paths::bind_test_intervals(&mut output);
-    check_features(&output, build)?;
+    let mut report = report;
     if !expansion.unused.is_empty() {
         report.diagnostics.push(KernelDiagnostic {
             severity: Severity::Info,
@@ -377,6 +405,7 @@ pub fn translate(
         expansion,
         providers: manifest,
         rule_indices,
+        udp_guard: guarded,
     })
 }
 

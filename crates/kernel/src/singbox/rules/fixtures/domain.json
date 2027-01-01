@@ -1,0 +1,1 @@
+{"version":3,"rules":[{"domain":["example.com"],"domain_suffix":[".example.org"]},{"domain_keyword":["ads"],"domain_regex":["^cdn[0-9]+\\."]}]}
