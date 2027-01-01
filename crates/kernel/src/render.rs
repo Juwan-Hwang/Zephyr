@@ -98,6 +98,10 @@ pub enum ImpactCode {
     PathUnknown,
 }
 
+/// The finding a sing-box render adds when it rejects UDP before a MATCH
+/// whose target only carries TCP. Hosts may show their own guidance for it.
+pub const UDP_FALLBACK_REJECTED: &str = "UDP rejected before MATCH: its target cannot carry UDP here. Use a UDP-capable fallback node, or add udp: true where the protocol supports it (not WireGuard)";
+
 /// One finding of a render, located in the canonical config.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

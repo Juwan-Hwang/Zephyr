@@ -18,6 +18,13 @@ it('separates unchecked defaults from a passed check and puts loss before restar
     ]);
 });
 
+it('explains a rejected fallback UDP only when the review reports it', () => {
+    const summary = switchSummary({ ...ready, managed: { ...ready.managed, udpRejected: true } });
+    expect(summary.split('\n')).toContain('kernelExtUdpRejected');
+    expect(switchSummary({ ...ready, managed: { ...ready.managed, udpRejected: 'yes' } }))
+        .not.toContain('kernelExtUdpRejected');
+});
+
 it('does not conflate unchecked members or missing defaults with dropped nodes', () => {
     const selectorDefaults = { status: 'compared', changed: 1, missing: 3, unchecked: 4 };
     const summary = switchSummary({ ...ready, version: 'v1.14.10', managed: { ...ready.managed, selectorDefaults } });
