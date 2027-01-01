@@ -356,6 +356,22 @@ impl BoundRules {
     /// Compare the rules after the controller overrides. The caller must also
     /// audit listener-specific rules before the DNS interception boundary.
     pub fn audit_routes(&self) -> Result<Vec<RouteSpan>, RouteIssue> {
+        self.audit_ordered().map_err(|mut issue| {
+            // Report rules after the inserted guard in the user's numbering.
+            // A finding on the guard itself keeps MATCH's original position.
+            if self
+                .managed
+                .0
+                .udp_guard
+                .is_some_and(|guard| issue.source > guard)
+            {
+                issue.source -= 1;
+            }
+            issue
+        })
+    }
+
+    fn audit_ordered(&self) -> Result<Vec<RouteSpan>, RouteIssue> {
         match self.ordered(Some(Networks::collect(&self.managed.0.output)))? {
             Ordered::Verified(spans) => Ok(spans),
             Ordered::MissingResolve { source, .. } => Err(RouteIssue {
