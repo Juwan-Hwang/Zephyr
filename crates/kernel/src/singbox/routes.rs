@@ -314,6 +314,7 @@ impl BoundRules {
         if !self.destination_ip.values().any(|ip| *ip) {
             return;
         }
+        self.split_rule_sets();
         let Ok(Ordered::MissingResolve { target, .. }) = self.ordered(None) else {
             return;
         };
@@ -331,6 +332,69 @@ impl BoundRules {
             rules.remove(target + offset);
         }
         rules.insert(target, resolve);
+    }
+
+    // The converter merges adjacent sets with the same target into one rule.
+    // Follow the source order as the ordered audit does: the first rule that
+    // still needs a lookup is where the resolve goes. When that rule is a set
+    // merged behind others, split the merged rule there. Matching a union of
+    // sets in order with one action is the same as matching it at once, and
+    // every later set stays merged, as the audit expects.
+    fn split_rule_sets(&mut self) {
+        let Some(tag) = self.first_lookup() else {
+            return;
+        };
+        let Some(rules) = self
+            .managed
+            .0
+            .output
+            .pointer_mut("/route/rules")
+            .and_then(Value::as_array_mut)
+        else {
+            return;
+        };
+        let found = rules.iter().enumerate().find_map(|(index, rule)| {
+            let sets = rule.get("rule_set")?.as_array()?;
+            let at = sets
+                .iter()
+                .position(|set| set.as_str() == Some(tag.as_str()))?;
+            (at > 0).then(|| (index, at, sets.clone()))
+        });
+        let Some((index, at, sets)) = found else {
+            return;
+        };
+        let pieces = [sets.get(..at), sets.get(at..)].map(|slice| {
+            let part = slice.unwrap_or_default();
+            let mut copy = rules.get(index).cloned().unwrap_or_default();
+            if let Some(slot) = copy.get_mut("rule_set") {
+                *slot = Value::Array(part.to_vec());
+            }
+            copy
+        });
+        rules.splice(index..=index, pieces);
+    }
+
+    // The set named by the first source rule that needs a lookup, when that
+    // rule is a set at all.
+    fn first_lookup(&self) -> Option<String> {
+        let source = &self.managed.0.source;
+        let tags = self.managed.0.public_tags();
+        let (_, rules) = source.get("rules")?.as_sequence()?.split_last()?;
+        for rule in rules {
+            let item = condition(rule.as_str()?, &tags)?;
+            let requires_ip = if item.provider {
+                *self.destination_ip.get(item.operand.as_str()?)?
+            } else {
+                true
+            };
+            if requires_ip && item.resolve {
+                return item
+                    .provider
+                    .then(|| item.operand.as_str().map(str::to_owned))
+                    .flatten();
+            }
+        }
+        None
     }
 
     // Run after provider resolution. The final audit rebuilds each batch
@@ -356,6 +420,22 @@ impl BoundRules {
     /// Compare the rules after the controller overrides. The caller must also
     /// audit listener-specific rules before the DNS interception boundary.
     pub fn audit_routes(&self) -> Result<Vec<RouteSpan>, RouteIssue> {
+        self.audit_ordered().map_err(|mut issue| {
+            // Report rules after the inserted guard in the user's numbering.
+            // A finding on the guard itself keeps MATCH's original position.
+            if self
+                .managed
+                .0
+                .udp_guard
+                .is_some_and(|guard| issue.source > guard)
+            {
+                issue.source -= 1;
+            }
+            issue
+        })
+    }
+
+    fn audit_ordered(&self) -> Result<Vec<RouteSpan>, RouteIssue> {
         match self.ordered(Some(Networks::collect(&self.managed.0.output)))? {
             Ordered::Verified(spans) => Ok(spans),
             Ordered::MissingResolve { source, .. } => Err(RouteIssue {

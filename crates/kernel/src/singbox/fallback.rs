@@ -1,7 +1,10 @@
 //! Verify the effective terminal policy, including the special case where
 //! sing-box implements a rejecting MATCH with an unconditional last action.
 use super::{routes::Networks, rules::BoundRules};
-use crate::ImpactCode;
+use crate::{
+    render::{DiagKind, KernelDiagnostic, Severity},
+    ImpactCode,
+};
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
 
@@ -24,6 +27,7 @@ impl BoundRules {
             .ok_or(ImpactCode::PathUnknown)?;
         let mut final_target = None;
         let mut udp_handled = false;
+        let mut tcp_handled = false;
         for item in rules {
             let line = item.as_str().ok_or(ImpactCode::PathUnknown)?;
             let (kind, rest) = line.split_once(',').ok_or(ImpactCode::PathUnknown)?;
@@ -42,6 +46,8 @@ impl BoundRules {
                 if let Some((network, outbound)) = rest.split_once(',') {
                     udp_handled |= network.trim().eq_ignore_ascii_case("udp")
                         && networks.is_some_and(|set| set.accepts_udp(outbound.trim()));
+                    tcp_handled |= network.trim().eq_ignore_ascii_case("tcp")
+                        && networks.is_some_and(|set| !set.datagram_only(outbound.trim()));
                 }
             }
         }
@@ -88,7 +94,53 @@ impl BoundRules {
         if !udp_handled && networks.is_some_and(|set| !set.accepts_udp(target)) {
             return Err(ImpactCode::ProtectionLost);
         }
+        // Unless an earlier rule decides all TCP, it also reaches the terminal
+        // route, and a datagram-only target cannot carry it.
+        if !tcp_handled && networks.is_some_and(|set| set.datagram_only(target)) {
+            return Err(ImpactCode::ProtectionLost);
+        }
         Ok(())
+    }
+}
+
+/// Inserted right before a TCP-only MATCH. Mihomo also rejects these
+/// datagrams, so the rule keeps its meaning on the original kernel.
+pub(super) const UDP_GUARD: &str = "NETWORK,UDP,REJECT";
+
+/// Locate a MATCH whose target cannot carry UDP (TCP-only nodes, or a group
+/// that mixes them with UDP-capable nodes) when no earlier unconditional UDP
+/// rule decides datagrams first. Mihomo would send those datagrams directly.
+pub(super) fn udp_gap(source: &Yaml, output: &Value) -> Option<usize> {
+    let networks = Networks::collect(output);
+    let rules = source.get("rules")?.as_sequence()?;
+    for (index, item) in rules.iter().enumerate() {
+        let (raw, rest) = item.as_str()?.split_once(',')?;
+        let kind = raw.trim();
+        if kind.eq_ignore_ascii_case("match") || kind.eq_ignore_ascii_case("final") {
+            let target = rest.trim();
+            return (!rest.contains(',') && !networks.accepts_udp(target)).then_some(index);
+        }
+        if kind.eq_ignore_ascii_case("network") {
+            if let Some((network, outbound)) = rest.split_once(',') {
+                if network.trim().eq_ignore_ascii_case("udp")
+                    && networks.accepts_udp(outbound.trim())
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The profile still renders. UDP stays blocked until the fallback can carry
+/// it: a UDP-capable node, or `udp: true` where the protocol allows it.
+pub(super) fn udp_guard_diagnostic() -> KernelDiagnostic {
+    KernelDiagnostic {
+        severity: Severity::Warning,
+        kind: DiagKind::Repaired,
+        location: "rule".to_owned(),
+        message: "UDP rejected before MATCH: its target cannot carry UDP here. Use a UDP-capable fallback node, or add udp: true where the protocol supports it (not WireGuard)".to_owned(),
     }
 }
 
