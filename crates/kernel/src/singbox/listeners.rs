@@ -160,6 +160,7 @@ impl BoundRules {
         let source = &self.managed.0.source;
         let public = self.managed.0.public_tags();
         let output = &self.managed.0.output;
+        let datagrams = super::routes::Networks::collect(output);
         let modes = mode_section(output)?;
         let end = modes.start;
         let prefix = output
@@ -302,6 +303,11 @@ impl BoundRules {
                     if !matches!(destination, "REJECT" | "REJECT-DROP")
                         && !public.contains(destination)
                     {
+                        return Err(LOST);
+                    }
+                    // A listener sends all of its TCP to the override, which
+                    // a datagram-only outbound cannot carry.
+                    if datagrams.datagram_only(destination) {
                         return Err(LOST);
                     }
                     overrides.push((tag, destination));
