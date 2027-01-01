@@ -11,13 +11,14 @@ crate-type = ["rlib"]
 
 [features]
 default = []
-singbox = ["dep:submorph", "dep:saphyr-parser", "dep:sha2", "dep:hex"]
+singbox = ["dep:submorph", "dep:saphyr-parser", "dep:sha2", "dep:hex", "dep:flate2"]
 xray = ["dep:submorph", "dep:prost", "dep:sha2"]
 
 # Pure logic only: no Tauri, no reqwest, no tokio. Anything that needs I/O is
 # expressed sans-IO (a request to send, a command to run) and executed by the
 # desktop crate.
 [dependencies]
+flate2 = { version = "1", optional = true }
 hex = { version = "0.4", optional = true }
 memchr = "2"
 prost = { version = "0.14.6", optional = true }

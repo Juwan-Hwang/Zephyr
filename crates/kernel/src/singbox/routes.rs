@@ -55,6 +55,9 @@ impl<'a> InboundNames<'a> {
     }
 }
 
+/// Single splits tried to expose a lookup boundary in merged rule sets.
+const MAX_SPLIT_ATTEMPTS: usize = 64;
+
 struct Condition<'a> {
     field: &'static str,
     operand: Value,
@@ -314,6 +317,7 @@ impl BoundRules {
         if !self.destination_ip.values().any(|ip| *ip) {
             return;
         }
+        self.split_rule_sets();
         let Ok(Ordered::MissingResolve { target, .. }) = self.ordered(None) else {
             return;
         };
@@ -331,6 +335,73 @@ impl BoundRules {
             rules.remove(target + offset);
         }
         rules.insert(target, resolve);
+    }
+
+    // The converter merges adjacent sets with the same target into one rule.
+    // A merged rule hides the batch boundary where the ordered audit wants a
+    // lookup. Matching a union of sets in order with one action is the same
+    // as matching it at once, so any split keeps the meaning. Keep the output
+    // when the audit already reaches a verdict it can act on; otherwise keep
+    // the first single split that does.
+    fn split_rule_sets(&mut self) {
+        if self.settled() {
+            return;
+        }
+        let Some(rules) = self.rules() else {
+            return;
+        };
+        let candidates: Vec<(usize, usize)> = rules
+            .iter()
+            .enumerate()
+            .flat_map(|(index, rule)| {
+                let count = rule
+                    .get("rule_set")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                (1..count).map(move |at| (index, at))
+            })
+            .take(MAX_SPLIT_ATTEMPTS)
+            .collect();
+        for (index, at) in candidates {
+            let Some(original) = self.rules().and_then(|rules| rules.get(index)).cloned() else {
+                return;
+            };
+            let Some(sets) = original.get("rule_set").and_then(Value::as_array) else {
+                continue;
+            };
+            let pieces = [sets.get(..at), sets.get(at..)].map(|slice| {
+                let mut copy = original.clone();
+                if let Some(slot) = copy.get_mut("rule_set") {
+                    *slot = Value::Array(slice.unwrap_or_default().to_vec());
+                }
+                copy
+            });
+            if let Some(rules) = self.rules_mut() {
+                rules.splice(index..=index, pieces);
+            }
+            if self.settled() {
+                return;
+            }
+            if let Some(rules) = self.rules_mut() {
+                rules.splice(index..=index + 1, [original]);
+            }
+        }
+    }
+
+    fn settled(&self) -> bool {
+        self.ordered(None).is_ok()
+    }
+
+    fn rules(&self) -> Option<&Vec<Value>> {
+        self.managed.0.output.pointer("/route/rules")?.as_array()
+    }
+
+    fn rules_mut(&mut self) -> Option<&mut Vec<Value>> {
+        self.managed
+            .0
+            .output
+            .pointer_mut("/route/rules")?
+            .as_array_mut()
     }
 
     // Run after provider resolution. The final audit rebuilds each batch
@@ -356,6 +427,22 @@ impl BoundRules {
     /// Compare the rules after the controller overrides. The caller must also
     /// audit listener-specific rules before the DNS interception boundary.
     pub fn audit_routes(&self) -> Result<Vec<RouteSpan>, RouteIssue> {
+        self.audit_ordered().map_err(|mut issue| {
+            // Report rules after the inserted guard in the user's numbering.
+            // A finding on the guard itself keeps MATCH's original position.
+            if self
+                .managed
+                .0
+                .udp_guard
+                .is_some_and(|guard| issue.source > guard)
+            {
+                issue.source -= 1;
+            }
+            issue
+        })
+    }
+
+    fn audit_ordered(&self) -> Result<Vec<RouteSpan>, RouteIssue> {
         match self.ordered(Some(Networks::collect(&self.managed.0.output)))? {
             Ordered::Verified(spans) => Ok(spans),
             Ordered::MissingResolve { source, .. } => Err(RouteIssue {
