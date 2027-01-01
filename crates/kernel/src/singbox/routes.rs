@@ -314,6 +314,7 @@ impl BoundRules {
         if !self.destination_ip.values().any(|ip| *ip) {
             return;
         }
+        self.split_rule_sets();
         let Ok(Ordered::MissingResolve { target, .. }) = self.ordered(None) else {
             return;
         };
@@ -331,6 +332,58 @@ impl BoundRules {
             rules.remove(target + offset);
         }
         rules.insert(target, resolve);
+    }
+
+    // The converter merges adjacent sets with the same target into one rule.
+    // Where a set that needs the destination IP follows one that does not,
+    // split the rule so the lookup can sit between them. Matching a union of
+    // sets in order with the same action is the same as matching it at once.
+    fn split_rule_sets(&mut self) {
+        let Some(rules) = self
+            .managed
+            .0
+            .output
+            .pointer_mut("/route/rules")
+            .and_then(Value::as_array_mut)
+        else {
+            return;
+        };
+        let mut index = 0;
+        while let Some(rule) = rules.get(index) {
+            let needs = rule
+                .get("rule_set")
+                .and_then(Value::as_array)
+                .map(|sets| {
+                    sets.iter()
+                        .map(|item| {
+                            item.as_str()
+                                .and_then(|tag| self.destination_ip.get(tag).copied())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let split = needs
+                .windows(2)
+                .position(|pair| pair == [Some(false), Some(true)]);
+            let (Some(at), Some(sets)) = (
+                split,
+                rule.get("rule_set").and_then(Value::as_array).cloned(),
+            ) else {
+                index += 1;
+                continue;
+            };
+            let (head, tail) = sets.split_at(at + 1);
+            let part = |sets: &[Value]| {
+                let mut copy = rule.clone();
+                if let Some(slot) = copy.get_mut("rule_set") {
+                    *slot = Value::Array(sets.to_vec());
+                }
+                copy
+            };
+            let pieces = [part(head), part(tail)];
+            rules.splice(index..=index, pieces);
+            index += 1;
+        }
     }
 
     // Run after provider resolution. The final audit rebuilds each batch
@@ -356,6 +409,22 @@ impl BoundRules {
     /// Compare the rules after the controller overrides. The caller must also
     /// audit listener-specific rules before the DNS interception boundary.
     pub fn audit_routes(&self) -> Result<Vec<RouteSpan>, RouteIssue> {
+        self.audit_ordered().map_err(|mut issue| {
+            // Report rules after the inserted guard in the user's numbering.
+            // A finding on the guard itself keeps MATCH's original position.
+            if self
+                .managed
+                .0
+                .udp_guard
+                .is_some_and(|guard| issue.source > guard)
+            {
+                issue.source -= 1;
+            }
+            issue
+        })
+    }
+
+    fn audit_ordered(&self) -> Result<Vec<RouteSpan>, RouteIssue> {
         match self.ordered(Some(Networks::collect(&self.managed.0.output)))? {
             Ordered::Verified(spans) => Ok(spans),
             Ordered::MissingResolve { source, .. } => Err(RouteIssue {
