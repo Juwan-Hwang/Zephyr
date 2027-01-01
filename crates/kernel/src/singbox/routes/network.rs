@@ -11,6 +11,33 @@ enum Support {
     Unknown,
 }
 
+// An absent network, or both networks listed, keeps the protocol default.
+// Only TCP is a restriction; anything else cannot be proved.
+fn declared(field: Option<&Value>, default: Support) -> Support {
+    let Some(network) = field else {
+        return default;
+    };
+    let mut names: Vec<&str> = match network {
+        Value::String(name) => vec![name.as_str()],
+        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => {
+            return Support::Unknown
+        }
+    };
+    if network
+        .as_array()
+        .is_some_and(|items| items.len() != names.len())
+    {
+        return Support::Unknown;
+    }
+    names.sort_unstable();
+    match names.as_slice() {
+        ["tcp"] => Support::Tcp,
+        ["tcp", "udp"] => default,
+        _ => Support::Unknown,
+    }
+}
+
 pub(in crate::singbox) struct Networks<'a>(BTreeMap<&'a str, Support>);
 
 impl<'a> Networks<'a> {
@@ -41,20 +68,24 @@ impl<'a> Networks<'a> {
                 }
                 Some("http") => Support::Tcp,
                 Some("direct" | "block") => Support::Both,
+                // QUIC and WireGuard based protocols relay datagrams unless a
+                // native outbound narrows its network.
+                Some("hysteria" | "hysteria2" | "tuic" | "wireguard") => {
+                    declared(node.get("network"), Support::Both)
+                }
                 Some(protocol)
                     if super::super::paths::OPT_IN_DATAGRAMS
                         .iter()
                         .any(|&(_, kind)| protocol == kind) =>
                 {
-                    match node.get("network") {
-                        Some(network) if network == "tcp" => Support::Tcp,
-                        None if protocol != "socks"
-                            || node.get("version").and_then(Value::as_str) == Some("5") =>
-                        {
-                            Support::Both
-                        }
-                        _ => Support::Unknown,
-                    }
+                    let default = if protocol != "socks"
+                        || node.get("version").and_then(Value::as_str) == Some("5")
+                    {
+                        Support::Both
+                    } else {
+                        Support::Unknown
+                    };
+                    declared(node.get("network"), default)
                 }
                 _ => Support::Unknown,
             };
@@ -80,6 +111,13 @@ impl<'a> Networks<'a> {
             }
         }
         Self(result)
+    }
+
+    /// A known outbound whose datagram support is missing or not provable.
+    pub(in crate::singbox) fn lacks_udp(&self, target: &str) -> bool {
+        self.0
+            .get(target)
+            .is_some_and(|support| *support != Support::Both)
     }
 
     pub(in crate::singbox) fn accepts_udp(&self, target: &str) -> bool {
@@ -110,5 +148,33 @@ impl<'a> Networks<'a> {
             fields.insert("network".to_owned(), json!(["tcp"]));
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn networks(outbound: &Value) -> Networks<'_> {
+        Networks::collect(outbound)
+    }
+
+    #[test]
+    fn declared_networks_narrow_only_to_tcp() {
+        let output = json!({"outbounds": [
+            {"tag": "h", "type": "hysteria2"},
+            {"tag": "h-tcp", "type": "hysteria2", "network": "tcp"},
+            {"tag": "t-tcp", "type": "tuic", "network": ["tcp"]},
+            {"tag": "s-both", "type": "socks", "version": "5", "network": ["udp", "tcp"]},
+            {"tag": "s4-both", "type": "socks", "version": "4", "network": ["tcp", "udp"]},
+            {"tag": "v-udp", "type": "vless", "network": "udp"},
+            {"tag": "v-odd", "type": "vless", "network": ["tcp", 1]},
+        ]});
+        let set = networks(&output);
+        assert!(set.accepts_udp("h"));
+        assert!(set.accepts_udp("s-both"));
+        for tag in ["h-tcp", "t-tcp", "s4-both", "v-udp", "v-odd"] {
+            assert!(set.lacks_udp(tag), "{tag}");
+        }
     }
 }

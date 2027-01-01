@@ -759,13 +759,27 @@ mod tests {
 
     const SOURCE: &str = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxies:\n  - {name: A, type: socks5, server: a.invalid, port: 1234, udp: true, dialer-proxy: B}\n  - {name: B, type: socks5, server: b.invalid, port: 4321, udp: true}\nproxy-groups: [{type: select, name: G, proxies: [A, DIRECT]}]\nrules: ['MATCH,G']\n";
 
+    fn rule_lines(source: &Yaml) -> Vec<&str> {
+        source
+            .get("rules")
+            .and_then(Yaml::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter_map(Yaml::as_str)
+            .collect()
+    }
+
     fn bound(text: &str) -> Result<BoundRules, PathIssue> {
         with_providers(text, Providers::default())
     }
 
     fn with_providers(text: &str, providers: Providers) -> Result<BoundRules, PathIssue> {
         let mut build_info = build("1.14.10").map_err(|_error| PathIssue::Graph)?;
-        build_info.advertised = Some(vec![crate::Feature::ClashApi, crate::Feature::Utls]);
+        build_info.advertised = Some(vec![
+            crate::Feature::ClashApi,
+            crate::Feature::Utls,
+            crate::Feature::Quic,
+        ]);
         translate(text, &build_info, providers, NativeTrust::Unconfirmed)
             .map_err(|_error| PathIssue::Graph)?
             .apply_host(&Host {
@@ -939,22 +953,42 @@ mod tests {
                 let rules = |earlier: &str| {
                     text.replace("'MATCH,G'", &format!("'{earlier}','MATCH,{target}'"))
                 };
+                let terminal = format!("MATCH,{target}");
+                // Mihomo would send these datagrams directly. The profile still
+                // renders, with UDP explicitly rejected right before MATCH.
                 for earlier in ["DST-PORT,53,REJECT", "NETWORK,TCP,DIRECT", "NETWORK,UDP,B"] {
                     let candidate = bound(&rules(earlier))?;
-                    assert_eq!(candidate.audit_fallback(), Err(ImpactCode::ProtectionLost));
+                    assert_eq!(candidate.audit_fallback(), Ok(()));
+                    assert!(candidate.audit_routes().is_ok());
+                    let translated = &candidate.managed.0;
                     assert_eq!(
-                        candidate.audit_routes().err(),
-                        Some(crate::singbox::routes::RouteIssue {
-                            source: 1,
-                            code: ImpactCode::ProtectionLost,
-                        })
+                        rule_lines(&translated.source),
+                        [
+                            earlier,
+                            crate::singbox::fallback::UDP_GUARD,
+                            terminal.as_str()
+                        ]
+                    );
+                    assert!(translated
+                        .report
+                        .diagnostics
+                        .contains(&crate::singbox::fallback::udp_guard_diagnostic()));
+                    assert_eq!(
+                        translated.output.pointer("/route/final"),
+                        Some(&json!(target))
                     );
                 }
                 for earlier in ["NETWORK,UDP,REJECT", "NETWORK,UDP,DIRECT"] {
                     let candidate = bound(&rules(earlier))?;
                     assert!(candidate.audit_routes().is_ok());
+                    let translated = &candidate.managed.0;
+                    assert_eq!(rule_lines(&translated.source), [earlier, terminal.as_str()]);
+                    assert!(!translated
+                        .report
+                        .diagnostics
+                        .contains(&crate::singbox::fallback::udp_guard_diagnostic()));
                     assert_eq!(
-                        candidate.managed.0.output.pointer("/route/final"),
+                        translated.output.pointer("/route/final"),
                         Some(&json!(target))
                     );
                 }
@@ -1103,6 +1137,31 @@ mod tests {
     }
 
     #[test]
+    fn datagram_protocols_keep_udp_at_the_terminal_route() -> Result<(), PathIssue> {
+        for node in [
+            "{name: A, type: hysteria2, server: a.invalid, port: 1234, password: fixture}",
+            "{name: A, type: tuic, server: a.invalid, port: 1234, uuid: 00000000-0000-4000-8000-000000000001, password: fixture}",
+        ] {
+            let text = SOURCE
+                .replace(
+                    "{name: A, type: socks5, server: a.invalid, port: 1234, udp: true, dialer-proxy: B}",
+                    node,
+                )
+                .replace("[A, DIRECT]", "[A]");
+            for target in ["A", "G"] {
+                let candidate = bound(&text.replace("MATCH,G", &format!("MATCH,{target}")))?;
+                assert_eq!(candidate.audit_fallback(), Ok(()), "{node}");
+                assert!(candidate.audit_routes().is_ok(), "{node}");
+                assert_eq!(
+                    rule_lines(&candidate.managed.0.source),
+                    [format!("MATCH,{target}").as_str()]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tunneled_datagrams_require_explicit_permission_after_variant_replay() -> Result<(), PathIssue>
     {
         for protocol in [
@@ -1124,9 +1183,11 @@ mod tests {
                 for target in ["A", "G"] {
                     let terminal = bound(&text.replace("MATCH,G", &format!("MATCH,{target}")))?;
                     terminal.audit_paths(&[])?;
+                    assert_eq!(terminal.audit_fallback(), Ok(()), "{protocol} {udp}");
                     assert_eq!(
-                        terminal.audit_fallback().is_ok(),
-                        enabled,
+                        rule_lines(&terminal.managed.0.source)
+                            .contains(&crate::singbox::fallback::UDP_GUARD),
+                        !enabled,
                         "{protocol} {udp}"
                     );
                     let mut rules = bound(&text.replace(
