@@ -114,6 +114,7 @@ const tunCommands = {
     // to the running core themselves (privileged macOS restart, non-macOS config
     // patch, Linux permission-gated restart, failure rollback).
     RECORD_TUN_ENABLED: "record_tun_enabled",
+    CLAIM_TRAY_TUN: "claim_tray_tun",
     RELEASE_TUN_TOGGLE: "release_tun_toggle",
     RESTART_AS_ROOT: "restart_core_as_root_cmd",
     KILL_ALL_AS_ROOT: "kill_all_mihomo_as_root_cmd",
