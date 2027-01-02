@@ -416,7 +416,13 @@ export async function initTrayEventListeners() {
         /** @type {any} */
         const ev = event;
         if (appStore.get('isNetworkUpdating')) return;
-        if (!await invoke('claim_tray_tun').catch(() => false)) return;
+        const owner = crypto.randomUUID();
+        try {
+            if (!await invoke(COMMANDS.CLAIM_TRAY_TUN, { owner })) return;
+        } catch {
+            await invoke(COMMANDS.RELEASE_TUN_TOGGLE, { owner }).catch(() => {});
+            return;
+        }
 
         const enabled = ev.payload;
         const toggle = /** @type {HTMLInputElement | null} */ (document.getElementById('tun-proxy-toggle'));
@@ -429,7 +435,7 @@ export async function initTrayEventListeners() {
                 await toggle.onchange(new Event('change'));
             }
         } finally {
-            try { await invoke(COMMANDS.RELEASE_TUN_TOGGLE); } catch (_) {}
+            try { await invoke(COMMANDS.RELEASE_TUN_TOGGLE, { owner }); } catch (_) {}
         }
     });
     _trayEventUnlisteners.push(unlisten2);

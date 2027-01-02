@@ -1066,6 +1066,7 @@ struct ReconstructGateGuard {
     app: tauri::AppHandle,
     recreation_ready: bool,
     teardown_timed_out: bool,
+    build_timed_out: bool,
 }
 
 impl Drop for ReconstructGateGuard {
@@ -1079,6 +1080,12 @@ impl Drop for ReconstructGateGuard {
             self.app
                 .try_state::<WebviewHealth>()
                 .map_or(ReconstructFinishAction::None, |health| {
+                    if self.build_timed_out {
+                        // Drop the gate but retain the queued show and hidden-startup
+                        // intent for the delayed native callback or next tray click.
+                        health.lock_lifecycle().reconstructing = false;
+                        return ReconstructFinishAction::None;
+                    }
                     health.lock_lifecycle().finish_reconstruct(
                         self.recreation_ready,
                         self.teardown_timed_out,
@@ -1467,6 +1474,7 @@ fn schedule_main_window_recreation_impl(
             app: app_handle.clone(),
             recreation_ready: false,
             teardown_timed_out: false,
+            build_timed_out: false,
         };
 
         // Double-check: another path may have already recreated a healthy replacement.
@@ -1554,11 +1562,15 @@ fn schedule_main_window_recreation_impl(
         }
 
         if let Some(err) = last_err {
+            gate.build_timed_out = err == BUILD_TIMEOUT;
             emit_error!(
                 System,
                 SYS_WINDOW_RECREATE_FAILED,
                 "Failed to recreate main window: {err}"
             );
+            if gate.build_timed_out {
+                return;
+            }
             // `WindowEvent::Destroyed` delegated DNS restoration while reconstruction
             // owned teardown. If no replacement window exists after terminal failure,
             // restore saved DNS in the background (it yields if a window reappears).
@@ -1793,6 +1805,8 @@ async fn destroy_main_window_and_wait(app: &tauri::AppHandle) -> Result<(), Stri
     Ok(())
 }
 
+const BUILD_TIMEOUT: &str = "Main window build timed out";
+
 /// Dispatch `recreate_main_window` onto the main UI thread and await its result.
 async fn build_and_surface_main_window_on_ui(app: &tauri::AppHandle) -> Result<(), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1800,10 +1814,16 @@ async fn build_and_surface_main_window_on_ui(app: &tauri::AppHandle) -> Result<(
     app.run_on_main_thread(move || {
         // The UI queue can drain after the caller has already timed out.
         if tx.is_closed() {
+            let retry = app_ui.try_state::<WebviewHealth>().is_some_and(|h| {
+                let lifecycle = h.lock_lifecycle();
+                lifecycle.pending_show_after_recreate && !lifecycle.reconstructing
+            });
+            if retry {
+                show_or_recreate_main_window(&app_ui);
+            }
             return;
         }
         let res = match recreate_main_window(&app_ui) {
-            Ok(_) if tx.is_closed() => return,
             Ok(window) => {
                 let should_show = app_ui
                     .try_state::<WebviewHealth>()
@@ -1828,7 +1848,7 @@ async fn wait_for_ui_build(
 ) -> Result<(), String> {
     tokio::time::timeout(limit, rx)
         .await
-        .map_err(|_elapsed| "Main window build timed out".to_owned())?
+        .map_err(|_elapsed| BUILD_TIMEOUT.to_owned())?
         .map_err(|err| format!("Main thread dropped window recreation channel: {err}"))?
 }
 
@@ -1841,11 +1861,39 @@ const fn get_third_party_licenses() -> &'static str {
     include_str!("../THIRD-PARTY-LICENSES.txt")
 }
 
+// Only the renderer that owns this handoff may release it. A stale
+// completion from a destroyed window cannot cancel a replacement claim.
+static TRAY_OWNER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[tauri::command]
+fn claim_tray_tun(owner: String) -> bool {
+    if cfg!(windows) {
+        return true;
+    } // Windows uses the native admission ticket.
+    let mut current = TRAY_OWNER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if current.is_some() || !core_manager::try_acquire_tun_toggle() {
+        return false;
+    }
+    *current = Some(owner);
+    true
+}
+
+fn clear_tray_owner(owner: Option<&str>) {
+    let mut current = TRAY_OWNER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if current.is_some() && (owner.is_none() || current.as_deref() == owner) {
+        *current = None;
+        core_manager::release_tun_toggle();
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-fn claim_tray_tun() -> bool {
-    // Windows uses an admission ticket, and cannot take the legacy PATCH lock.
-    cfg!(windows) || core_manager::try_acquire_tun_toggle()
+fn release_tun_toggle(owner: String) {
+    clear_tray_owner(Some(&owner));
 }
 
 #[tauri::command]
@@ -3395,13 +3443,15 @@ pub fn run() {
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     let settings_state = window.state::<SettingsState>();
-                    let (close_to_tray, lightweight_mode) = settings_state
-                        .0
-                        // A concurrent settings write may be waiting for disk. Hide
-                        // conservatively rather than blocking the native message pump.
-                        .try_lock()
-                        .map(|guard| (guard.close_to_tray, guard.lightweight_mode))
-                        .unwrap_or((true, false));
+                    let (close_to_tray, lightweight_mode) = match settings_state.0.try_lock() {
+                        Ok(guard) => (guard.close_to_tray,guard.lightweight_mode),
+                        Err(std::sync::TryLockError::Poisoned(error)) => {
+                            let guard=error.into_inner();
+                            (guard.close_to_tray,guard.lightweight_mode)
+                        }
+                        // Do not block the message pump on a concurrent disk write.
+                        Err(std::sync::TryLockError::WouldBlock) => (true,false),
+                    };
 
                     if close_to_tray {
                         api.prevent_close();
@@ -3475,7 +3525,7 @@ pub fn run() {
                         }
                         notify_main_window_destroyed(app);
                         if main_absent {
-                            core_manager::release_tun_toggle();
+                            clear_tray_owner(None);
                             let outcome = app
                                 .try_state::<WebviewHealth>()
                                 .map_or(DestroyOutcome::NormalTeardown, |health| {
@@ -3814,7 +3864,7 @@ pub fn run() {
             // Core commands — full path required for generate_handler! macro (__cmd_ symbol resolution)
             core_manager::core::crypto::is_machine_key_persisted,
             claim_tray_tun,
-            core_manager::core::tun_manager::release_tun_toggle,
+            release_tun_toggle,
             core_manager::core::core_log::read_core_log,
             // Global shortcut commands (rate-limited wrappers)
             rate_limited_register_shortcut,

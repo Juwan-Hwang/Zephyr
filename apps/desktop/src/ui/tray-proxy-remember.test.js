@@ -18,9 +18,23 @@ describe('tray TUN ownership', () => {
         appStore.set('isNetworkUpdating', false);
         vi.clearAllMocks();
         api.invoke.mockResolvedValue(false);
+        document.body.innerHTML = '<input id="tun-proxy-toggle" type="checkbox">';
+        const toggle = document.getElementById('tun-proxy-toggle');
+        toggle.onchange = vi.fn();
         await handlers['tray-tun-changed']({ payload: true });
-        expect(api.invoke).toHaveBeenCalledWith('claim_tray_tun');
-        expect(api.invoke).not.toHaveBeenCalledWith('release_tun_toggle');
+        expect(toggle.onchange).not.toHaveBeenCalled();
+        expect(toggle.checked).toBe(false);
+        document.body.innerHTML = '';
+        expect(api.invoke).toHaveBeenCalledWith('claim_tray_tun', expect.objectContaining({ owner: expect.any(String) }));
+        expect(api.invoke).not.toHaveBeenCalledWith('release_tun_toggle', expect.anything());
+    });
+
+    it('returns its own claim if the reply was lost', async () => {
+        vi.clearAllMocks();
+        api.invoke.mockRejectedValueOnce(new Error('reply lost')).mockResolvedValue(true);
+        await handlers['tray-tun-changed']({ payload: true });
+        const owner = api.invoke.mock.calls[0][1].owner;
+        expect(api.invoke).toHaveBeenCalledWith('release_tun_toggle', { owner });
     });
 
     it('releases the native flag only after its own handler settles', async () => {
@@ -35,7 +49,7 @@ describe('tray TUN ownership', () => {
         const pending = handlers['tray-tun-changed']({ payload: true });
         try {
             await vi.waitFor(() => expect(toggle.onchange).toHaveBeenCalledOnce());
-            expect(api.invoke).not.toHaveBeenCalledWith('release_tun_toggle');
+            expect(api.invoke).not.toHaveBeenCalledWith('release_tun_toggle', expect.anything());
             finish();
             await pending;
             expect(api.invoke.mock.calls.filter(([command]) => command === 'release_tun_toggle')).toHaveLength(1);
