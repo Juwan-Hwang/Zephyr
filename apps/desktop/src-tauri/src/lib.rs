@@ -1798,7 +1798,12 @@ async fn build_and_surface_main_window_on_ui(app: &tauri::AppHandle) -> Result<(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let app_ui = app.clone();
     app.run_on_main_thread(move || {
+        // The UI queue can drain after the caller has already timed out.
+        if tx.is_closed() {
+            return;
+        }
         let res = match recreate_main_window(&app_ui) {
+            Ok(_) if tx.is_closed() => return,
             Ok(window) => {
                 let should_show = app_ui
                     .try_state::<WebviewHealth>()
@@ -1814,7 +1819,16 @@ async fn build_and_surface_main_window_on_ui(app: &tauri::AppHandle) -> Result<(
     })
     .map_err(|e| e.to_string())?;
 
-    rx.await
+    wait_for_ui_build(rx, std::time::Duration::from_secs(15)).await
+}
+
+async fn wait_for_ui_build(
+    rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    limit: std::time::Duration,
+) -> Result<(), String> {
+    tokio::time::timeout(limit, rx)
+        .await
+        .map_err(|_elapsed| "Main window build timed out".to_owned())?
         .map_err(|err| format!("Main thread dropped window recreation channel: {err}"))?
 }
 
@@ -1829,22 +1843,35 @@ const fn get_third_party_licenses() -> &'static str {
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-fn get_settings(state: tauri::State<SettingsState>) -> Settings {
-    state
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+fn claim_tray_tun() -> bool {
+    // Windows uses an admission ticket, and cannot take the legacy PATCH lock.
+    cfg!(windows) || core_manager::try_acquire_tun_toggle()
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn get_settings(app: tauri::AppHandle) -> Result<Settings, String> {
+    tokio::task::spawn_blocking(move || {
+        app.state::<SettingsState>()
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 #[allow(clippy::significant_drop_tightening)]
-fn save_settings(
-    app: tauri::AppHandle,
-    state: tauri::State<SettingsState>,
-    settings: Settings,
-) -> Result<(), String> {
+async fn save_settings(app: tauri::AppHandle, settings: Settings) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || save_settings_blocking(&app, settings))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn save_settings_blocking(app: &tauri::AppHandle, settings: Settings) -> Result<(), String> {
     // The incoming snapshot's `mode` is never read here (it is replaced by the
     // authoritative value below), so validating it could only reject a save
     // without protecting anything: a hand-edited or legacy `settings.json`
@@ -1855,6 +1882,7 @@ fn save_settings(
     // Poison is recoverable: like `commit_settings`, this writer publishes its
     // snapshot only after `persist_settings` succeeds, so a panicked holder
     // cannot have left a half-edited value behind.
+    let state = app.state::<SettingsState>();
     let mut guard = state
         .0
         .lock()
@@ -1904,7 +1932,7 @@ fn save_settings(
     // leave memory holding settings that `settings.json` does not (and vice
     // versa). The lock is still held, so the ordering is also safe against
     // `switch_mode`'s persistence: no stale snapshot can land before this one.
-    persist_settings(&app, &snapshot)?;
+    persist_settings(app, &snapshot)?;
     *guard = next;
     drop(guard);
     if global_prefs_changed {
@@ -3369,7 +3397,9 @@ pub fn run() {
                     let settings_state = window.state::<SettingsState>();
                     let (close_to_tray, lightweight_mode) = settings_state
                         .0
-                        .lock()
+                        // A concurrent settings write may be waiting for disk. Hide
+                        // conservatively rather than blocking the native message pump.
+                        .try_lock()
                         .map(|guard| (guard.close_to_tray, guard.lightweight_mode))
                         .unwrap_or((true, false));
 
@@ -3391,20 +3421,23 @@ pub fn run() {
                             } else {
                                 None
                             };
-                            if window.destroy().is_err() {
-                                if is_main {
-                                    let should_show = window
-                                        .app_handle()
-                                        .try_state::<WebviewHealth>()
-                                        .is_some_and(|health| {
-                                            health.lock_lifecycle().abort_lightweight_destroy()
-                                        });
-                                    if should_show {
-                                        show_or_recreate_main_window(window.app_handle());
-                                    }
-                                }
-                            } else if let Some(seq) = destroy_seq {
+                            // Arm before dispatch: native teardown can stall inside destroy().
+                            if let Some(seq) = destroy_seq {
                                 spawn_lightweight_destroy_watchdog(window.app_handle(), seq);
+                            }
+                            if window.destroy().is_err() && is_main {
+                                let should_show = window
+                                    .app_handle()
+                                    .try_state::<WebviewHealth>()
+                                    .is_some_and(|health| {
+                                        let mut lifecycle = health.lock_lifecycle();
+                                        lifecycle.lightweight_destroying
+                                            && Some(lifecycle.lightweight_destroy_seq) == destroy_seq
+                                            && lifecycle.abort_lightweight_destroy()
+                                    });
+                                if should_show {
+                                    show_or_recreate_main_window(window.app_handle());
+                                }
                             }
                         } else {
                             let _ = window.hide();
@@ -3442,6 +3475,7 @@ pub fn run() {
                         }
                         notify_main_window_destroyed(app);
                         if main_absent {
+                            core_manager::release_tun_toggle();
                             let outcome = app
                                 .try_state::<WebviewHealth>()
                                 .map_or(DestroyOutcome::NormalTeardown, |health| {
@@ -3779,6 +3813,7 @@ pub fn run() {
             tray::update_tray_toggle_states,
             // Core commands — full path required for generate_handler! macro (__cmd_ symbol resolution)
             core_manager::core::crypto::is_machine_key_persisted,
+            claim_tray_tun,
             core_manager::core::tun_manager::release_tun_toggle,
             core_manager::core::core_log::read_core_log,
             // Global shortcut commands (rate-limited wrappers)
@@ -4534,6 +4569,29 @@ mod tests {
             state.finish_reconstruct(true, false, Some(2)),
             ReconstructFinishAction::None
         );
+    }
+
+    #[test]
+    fn window_build_timeout_cancels_queued_work() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                assert!(super::wait_for_ui_build(rx, std::time::Duration::ZERO)
+                    .await
+                    .unwrap_err()
+                    .contains("timed out"));
+                assert!(tx.is_closed());
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tx.send(Ok(())).unwrap();
+                assert!(
+                    super::wait_for_ui_build(rx, std::time::Duration::from_secs(1))
+                        .await
+                        .is_ok()
+                );
+            });
     }
 
     #[test]

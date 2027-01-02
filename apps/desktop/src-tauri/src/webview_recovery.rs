@@ -237,6 +237,7 @@ const WATCHDOG_MAX_EXITED_RECOVERIES_PER_GEN: u8 = 2;
 struct WatchdogTracker {
     tracked_identity: Option<(u64, u32, u64)>,
     /// Total consecutive ticks where host main HWND hung alongside an unhealthy browser.
+    host_timeouts: u32,
     main_hang_streak: u32,
     /// Consecutive ticks where host main HWND hung AND browser was confirmed all-threads-suspended.
     main_suspended_hang_streak: u32,
@@ -262,6 +263,7 @@ enum WatchdogAction {
 
 impl WatchdogTracker {
     const fn reset(&mut self) {
+        self.host_timeouts = 0;
         self.tracked_identity = None;
         self.main_hang_streak = 0;
         self.main_suspended_hang_streak = 0;
@@ -290,6 +292,7 @@ impl WatchdogTracker {
             tracked.browser_creation_time,
         );
         if self.tracked_identity != Some(identity) {
+            self.host_timeouts = 0;
             self.tracked_identity = Some(identity);
             self.main_hang_streak = 0;
             self.main_suspended_hang_streak = 0;
@@ -970,8 +973,22 @@ fn run_watchdog_loop(app: &AppHandle) {
         let main_hwnd = tracked.main_hwnd as HWND;
         match probe_hwnd_responsive(main_hwnd, WATCHDOG_MAIN_HWND_TIMEOUT_MS) {
             HwndProbeResult::InvalidOrError => tracker.reset(),
-            HwndProbeResult::TimedOut => handle_watchdog_main_hung(app, &mut tracker, tracked),
+            HwndProbeResult::TimedOut => {
+                tracker.host_timeouts = tracker.host_timeouts.saturating_add(1);
+                if tracker.host_timeouts == WATCHDOG_MAIN_HANG_THRESHOLD {
+                    // Diagnose a stalled host even when the browser is healthy.
+                    // A host timeout alone never warrants killing WebView2.
+                    crate::emit_warn!(
+                        System,
+                        SYS_WEBVIEW_BROWSER_FROZEN,
+                        "Host window repeatedly missed UI probes (generation {})",
+                        tracked.generation
+                    );
+                }
+                handle_watchdog_main_hung(app, &mut tracker, tracked);
+            }
             HwndProbeResult::Responsive => {
+                tracker.host_timeouts = 0;
                 handle_watchdog_main_responsive(app, &mut tracker, tracked);
             }
         }

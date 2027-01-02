@@ -415,18 +415,14 @@ export async function initTrayEventListeners() {
     const unlisten2 = await listen('tray-tun-changed', async (event) => {
         /** @type {any} */
         const ev = event;
-        // `toggle_tun` took the backend toggle lock before emitting; a dropped
-        // event must hand it back or every later tray toggle is ignored.
-        if (appStore.get('isNetworkUpdating')) {
-            invoke(COMMANDS.RELEASE_TUN_TOGGLE).catch(() => {});
-            return;
-        }
+        if (appStore.get('isNetworkUpdating')) return;
+        if (!await invoke('claim_tray_tun').catch(() => false)) return;
 
         const enabled = ev.payload;
         const toggle = /** @type {HTMLInputElement | null} */ (document.getElementById('tun-proxy-toggle'));
 
         try {
-            if (toggle?.onchange) {
+            if (!appStore.get('isNetworkUpdating') && toggle?.onchange) {
                 toggle.checked = enabled;
                 // This event owns the native tray lock; wait for its handler
                 // before releasing, including any administrator prompt.
