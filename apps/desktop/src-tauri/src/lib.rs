@@ -3832,6 +3832,7 @@ pub fn run() {
             prism::rule_subscribe,
             prism::rule_refresh,
             prism::rule_unsubscribe,
+            prism::rule_set_interval,
             prism::rule_group_list,
             prism::rule_group_create,
             prism::rule_group_rename,

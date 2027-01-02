@@ -46,7 +46,7 @@ const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
 /** @type {'rule-sets'|'active-rules'} */
 let activeTab = 'rule-sets';
 
-/** @type {{filename: string, rule_count: number, source: string, enabled?: boolean, subscribed?: boolean, read_only?: boolean, read_only_reason?: string}[]} */
+/** @type {{filename: string, rule_count: number, source: string, enabled?: boolean, subscription_hours?: number|null, read_only?: boolean, read_only_reason?: string}[]} */
 let ruleFiles = [];
 let ownershipWarning = '';
 
@@ -1167,18 +1167,20 @@ function showFileContextMenu(e, file) {
             { label: t.ruleLibraryRenameRule || 'Rename', action: () => handleRenameRule(file.filename) },
         );
     }
-    if (file.subscribed) {
-        /** @param {string} command */
-        const update = async (command) => {
+    if (file.subscription_hours != null) {
+        /** @param {string} command @param {number} [hours] */
+        const update = async (command, hours) => {
             try {
-                await invoke(command, { filename: file.filename });
+                await invoke(command, { filename: file.filename, hours });
                 await refreshData({ loadActiveRules: true });
                 render();
                 showNotification(file.filename, 'success');
             } catch (err) { showNotification(String(err), 'error'); }
         };
         if (enabled) items.push({ label: t.updateNow, action: () => void update('rule_refresh') });
-        items.push({ label: t.autoUpdateInterval + ' · ' + t.autoUpdateDisabled, action: () => void update('rule_unsubscribe') });
+        const nextHours = file.subscription_hours === 0 ? 24 : 0;
+        items.push({ label: t.autoUpdateInterval + ' · ' + (nextHours ? t.autoUpdate1d : t.autoUpdateDisabled), action: () => void update('rule_set_interval', nextHours) });
+        items.push({ label: t.delete + ' URL', action: () => void update('rule_unsubscribe') });
     }
     if (groups.length > 0) {
         items.push({ label: t.ruleLibraryMoveToGroup || 'Move to Group', action: () => handleMoveToGroup(file.filename) });
@@ -2416,7 +2418,8 @@ async function handleImportRules() {
                 <label class="flex items-center gap-2 text-xs">
                     ${escapeHtml(t.autoUpdateInterval)}
                     <select id="rl-subscribe-hours" class="form-control">
-                        <option value="0">${escapeHtml(t.autoUpdateDisabled)}</option>
+                        <option value="-1">${escapeHtml(t.ruleLibraryImportUrl)}</option>
+                        <option value="0">${escapeHtml(t.ruleLibraryManual)}</option>
                         <option value="12">${escapeHtml(t.autoUpdate12h)}</option>
                         <option value="24">${escapeHtml(t.autoUpdate1d)}</option>
                         <option value="72">${escapeHtml(t.autoUpdate3d)}</option>
@@ -2552,8 +2555,8 @@ contentArea.querySelector('#rl-import-url-paste-btn')?.addEventListener('click',
                     if (importMode === 'paste') createdFile = await invoke(COMMANDS.RULE_IMPORT_TEXT, { text, name });
                     else if (importMode === 'file') createdFile = await invoke(COMMANDS.RULE_IMPORT_TEXT, { text: fileText, name });
                     else {
-                        const hours = Number(/** @type {HTMLSelectElement|null} */ (contentArea.querySelector('#rl-subscribe-hours'))?.value || 0);
-                        createdFile = hours ? await invoke('rule_subscribe', { url, name, hours }) : await invoke(COMMANDS.RULE_IMPORT_URL, { url, name });
+                        const hours = Number(/** @type {HTMLSelectElement|null} */ (contentArea.querySelector('#rl-subscribe-hours'))?.value ?? -1);
+                        createdFile = hours >= 0 ? await invoke('rule_subscribe', { url, name, hours }) : await invoke(COMMANDS.RULE_IMPORT_URL, { url, name });
                     }
 
                     close(null);

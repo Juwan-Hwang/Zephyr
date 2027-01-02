@@ -133,7 +133,7 @@ pub async fn rule_subscribe(
     hours: u64,
 ) -> Result<String, String> {
     check_name_size(&name, "Rule name")?;
-    if !matches!(hours, 12 | 24 | 72) {
+    if !matches!(hours, 0 | 12 | 24 | 72) {
         return Err("Unsupported update interval".into());
     }
     state.check_rate_limit("rule_import_url")?;
@@ -158,6 +158,40 @@ pub async fn rule_subscribe(
     result
 }
 
+fn read_source(path: &Path) -> Result<Source, String> {
+    if path.is_symlink() {
+        return Err("Invalid subscription link".into());
+    }
+    serde_json::from_str(&read_profile_file(path)?)
+        .map_err(|_error| "Invalid rule subscription".into())
+}
+
+pub(super) fn interval(dir: &Path, filename: &str) -> Option<u64> {
+    let path = metadata(dir, filename);
+    if !path.is_file() {
+        return None;
+    }
+    read_source(&path).ok().map(|s| s.hours)
+}
+
+#[tauri::command]
+pub async fn rule_set_interval(
+    state: State<'_, PrismState>,
+    filename: String,
+    hours: u64,
+) -> Result<(), String> {
+    if !matches!(hours, 0 | 12 | 24 | 72) {
+        return Err("Unsupported update interval".into());
+    }
+    let _guard = UPDATES.lock().await;
+    let dir = state.get_prism_workspace()?;
+    resolve_rule_path(&dir, &filename)?;
+    let path = metadata(&dir, &filename);
+    let mut source = read_source(&path)?;
+    source.hours = hours;
+    save(&path, &source)
+}
+
 #[tauri::command]
 pub async fn rule_unsubscribe(
     state: State<'_, PrismState>,
@@ -176,8 +210,9 @@ pub async fn rule_refresh(state: State<'_, PrismState>, filename: String) -> Res
 }
 
 const fn due(source: &Source, time: u64) -> bool {
-    source.checked > time
-        || time.saturating_sub(source.checked) >= source.hours.saturating_mul(3600)
+    source.hours != 0
+        && (source.checked > time
+            || time.saturating_sub(source.checked) >= source.hours.saturating_mul(3600))
 }
 
 async fn refresh(state: &PrismState, name: &str, manual: bool) -> Result<(), String> {
@@ -185,9 +220,8 @@ async fn refresh(state: &PrismState, name: &str, manual: bool) -> Result<(), Str
     let dir = state.get_prism_workspace()?;
     let path = resolve_rule_path(&dir, name)?;
     let meta = metadata(&dir, name);
-    let mut source: Source = serde_json::from_str(&read_profile_file(&meta)?)
-        .map_err(|_error| "Invalid rule subscription")?;
-    if !matches!(source.hours, 12 | 24 | 72) {
+    let mut source = read_source(&meta)?;
+    if !matches!(source.hours, 0 | 12 | 24 | 72) {
         return Err("Invalid interval".into());
     }
     if !manual && !due(&source, now()) {
@@ -298,5 +332,8 @@ mod tests {
         assert!(due(&source, 43210));
         assert!(due(&source, 1));
         assert_ne!(source.digest, digest("local edit"));
+        let manual = Source { hours: 0, ..source };
+        assert!(!due(&manual, u64::MAX));
+        assert!(!due(&manual, 0));
     }
 }

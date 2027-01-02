@@ -357,7 +357,7 @@ fn rule_list_blocking(
             format!("{}.disabled", file.filename)
         };
         let content = std::fs::read_to_string(prism_dir.join(filename)).unwrap_or_default();
-        file.subscribed = subscriptions::metadata(&prism_dir, &file.filename).is_file();
+        file.subscription_hours = subscriptions::interval(&prism_dir, &file.filename);
         file.rule_count = count_rules(&content);
         detect_source(&content).clone_into(&mut file.source);
     }
@@ -375,7 +375,7 @@ fn scan_rule_files(directory: &std::path::Path) -> Result<Vec<RuleFileInfo>, Str
         if base.ends_with(".prism.yaml") {
             files.push(RuleFileInfo {
                 filename: base.to_owned(),
-                subscribed: false,
+                subscription_hours: None,
                 rule_count: 0,
                 source: String::new(),
                 enabled,
