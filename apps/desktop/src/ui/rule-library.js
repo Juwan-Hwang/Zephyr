@@ -46,7 +46,7 @@ const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
 /** @type {'rule-sets'|'active-rules'} */
 let activeTab = 'rule-sets';
 
-/** @type {{filename: string, rule_count: number, source: string, enabled?: boolean, read_only?: boolean, read_only_reason?: string}[]} */
+/** @type {{filename: string, rule_count: number, source: string, enabled?: boolean, subscription_hours?: number|null, read_only?: boolean, read_only_reason?: string}[]} */
 let ruleFiles = [];
 let ownershipWarning = '';
 
@@ -1164,8 +1164,39 @@ function showFileContextMenu(e, file) {
         items.push(
             { label: t.ruleLibraryEditRule || 'Edit Rule', action: () => handleEditRule(file.filename) },
             { label: t.ruleLibraryViewChanges || 'View Impact on Config', action: () => handleViewChanges(file.filename) },
-            { label: t.ruleLibraryRenameRule || 'Rename', action: () => handleRenameRule(file.filename) },
         );
+        // A subscribed file keeps its name until its source URL is removed.
+        if (file.subscription_hours == null) {
+            items.push({ label: t.ruleLibraryRenameRule || 'Rename', action: () => handleRenameRule(file.filename) });
+        }
+    }
+    if (file.subscription_hours != null) {
+        /** @param {string} command @param {number} [hours] */
+        const update = async (command, hours) => {
+            try {
+                await invoke(command, { filename: file.filename, hours });
+                await refreshData({ loadActiveRules: true });
+                render();
+                showNotification(file.filename, 'success');
+            } catch (err) { showNotification(String(err), 'error'); }
+        };
+        if (enabled) items.push({ label: t.updateNow, action: () => void update(COMMANDS.RULE_REFRESH) });
+        for (const [hours, label] of /** @type {[number, string][]} */ ([[0, t.autoUpdateDisabled], [12, t.autoUpdate12h], [24, t.autoUpdate1d], [72, t.autoUpdate3d]])) {
+            if (hours !== file.subscription_hours) {
+                items.push({ label: t.autoUpdateInterval + ' · ' + label, action: () => void update(COMMANDS.RULE_SET_INTERVAL, hours) });
+            }
+        }
+        items.push({
+            label: t.ruleLibraryRemoveSource || 'Remove source URL',
+            action: async () => {
+                const confirmed = await showConfirmModal(
+                    `${t.ruleLibraryRemoveSource || 'Remove source URL'}: ${file.filename}`,
+                    t.ruleLibraryRemoveSourceConfirm || 'The rule file stays, but its source URL is removed and it can no longer be updated. Continue?',
+                    { danger: true, confirmText: t.delete || 'Delete' },
+                );
+                if (confirmed) await update(COMMANDS.RULE_UNSUBSCRIBE);
+            },
+        });
     }
     if (groups.length > 0) {
         items.push({ label: t.ruleLibraryMoveToGroup || 'Move to Group', action: () => handleMoveToGroup(file.filename) });
@@ -2400,6 +2431,16 @@ async function handleImportRules() {
                     <input id="rl-import-url-input" aria-label="${escapeAttr(t.ruleLibraryImportUrl || 'Import from URL')}" type="text" class="form-control form-control-lg" placeholder="https://..." />
                     ${renderPasteButtonHtml('rl-import-url-paste-btn', t.paste || 'Paste', false)}
                 </div>
+                <label class="flex items-center gap-2 text-xs">
+                    ${escapeHtml(t.autoUpdateInterval)}
+                    <select id="rl-subscribe-hours" class="form-control">
+                        <option value="-1">${escapeHtml(t.ruleLibraryImportOnce || 'Import once')}</option>
+                        <option value="0">${escapeHtml(t.ruleLibraryManualUpdates || 'Manual updates only')}</option>
+                        <option value="12">${escapeHtml(t.autoUpdate12h)}</option>
+                        <option value="24">${escapeHtml(t.autoUpdate1d)}</option>
+                        <option value="72">${escapeHtml(t.autoUpdate3d)}</option>
+                    </select>
+                </label>
             </div>
             <div class="space-y-2">
                 <label for="rl-import-name" class="text-xs text-[var(--text-muted)]">${escapeHtml(t.ruleLibraryRuleSetName || 'Rule set name')}</label>
@@ -2529,7 +2570,10 @@ contentArea.querySelector('#rl-import-url-paste-btn')?.addEventListener('click',
                     let createdFile = '';
                     if (importMode === 'paste') createdFile = await invoke(COMMANDS.RULE_IMPORT_TEXT, { text, name });
                     else if (importMode === 'file') createdFile = await invoke(COMMANDS.RULE_IMPORT_TEXT, { text: fileText, name });
-                    else createdFile = await invoke(COMMANDS.RULE_IMPORT_URL, { url, name });
+                    else {
+                        const hours = Number(/** @type {HTMLSelectElement|null} */ (contentArea.querySelector('#rl-subscribe-hours'))?.value ?? -1);
+                        createdFile = hours >= 0 ? await invoke(COMMANDS.RULE_SUBSCRIBE, { url, name, hours }) : await invoke(COMMANDS.RULE_IMPORT_URL, { url, name });
+                    }
 
                     close(null);
                     try { await prism.apply(); } catch (e) { rulesLogger.warn("[prism] apply failed:", e); }

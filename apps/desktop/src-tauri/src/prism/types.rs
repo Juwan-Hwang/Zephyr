@@ -21,6 +21,7 @@ pub(super) const BUILTIN_POLICIES: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP"
 
 #[derive(Serialize)]
 pub struct RuleFileInfo {
+    pub subscription_hours: Option<u64>,
     pub filename: String,
     pub rule_count: usize,
     pub source: String,
