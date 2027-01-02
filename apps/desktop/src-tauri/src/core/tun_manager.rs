@@ -53,7 +53,6 @@ pub fn try_acquire_tun_toggle() -> bool {
 }
 
 /// Release TUN toggle lock
-#[tauri::command]
 pub fn release_tun_toggle() {
     TUN_TOGGLING.store(false, Ordering::SeqCst);
 }

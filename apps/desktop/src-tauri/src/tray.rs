@@ -1001,14 +1001,7 @@ fn toggle_sys_proxy(app: &AppHandle) {
 }
 
 fn toggle_tun(app: &AppHandle) {
-    // The Windows handoff uses the same renderer guard and single-use
-    // admission ticket as the main switch. A legacy PATCH lock would
-    // disqualify its own request at desktop admission.
-    if !cfg!(windows) && !crate::core_manager::try_acquire_tun_toggle() {
-        // TUN is already being toggled, ignore duplicate click
-        return;
-    }
-
+    // Only claim the legacy lock once a renderer actually handles the event.
     // Decide the direction from the state the tray item displays (see
     // `tray_tun_shown_enabled`), not the frontend-fed menu state: an
     // override hot-reload can have flipped TUN on the running core
@@ -1016,22 +1009,13 @@ fn toggle_tun(app: &AppHandle) {
     // stale value would emit the state the core is already in — a
     // no-op the user has to click twice to escape.
     let Some(current) = tray_tun_shown_enabled(app) else {
-        crate::core_manager::release_tun_toggle();
         return;
     };
 
-    // The toggle runs in the frontend, which also releases the lock. With no
-    // main webview (lightweight mode destroyed it), or one whose page has
-    // stopped answering (stale heartbeat), nothing would hear the event and
-    // the lock would stay taken, blocking every later TUN toggle: release it
-    // and open (or recreate) the window instead, where TUN can be switched.
     if app.get_webview_window("main").is_none() || !crate::is_webview_alive(app) {
-        crate::core_manager::release_tun_toggle();
         show_or_recreate_window(app);
         return;
     }
-
-    // The frontend releases the legacy lock where applicable.
     crate::backend_event::emit_to_main(app, "tray-tun-changed", !current);
 }
 

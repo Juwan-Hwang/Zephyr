@@ -293,9 +293,9 @@ describe('Backend ↔ Frontend IPC command contract', () => {
 
     it('RULE namespace covers all rule_* commands', () => {
         const ruleValues = Object.values(RULE);
-        expect(ruleValues).toHaveLength(18);
+        expect(ruleValues).toHaveLength(22);
         // Most entries start with rule_, but some may not (e.g. open_prism_folder)
-        expect(ruleValues.filter(v => v.startsWith('rule_')).length).toBeGreaterThanOrEqual(17);
+        expect(ruleValues.filter(v => v.startsWith('rule_')).length).toBeGreaterThanOrEqual(21);
     });
 });
 
