@@ -50,5 +50,6 @@ vi.mock('@zephyr/shared', () => ({ COMMANDS: {
     LIST_CONFIGS: 'list_configs',
     UPDATE_TRAY_MENU: 'update_tray_menu',
     UPDATE_TRAY_FULL_MENU: 'update_tray_full_menu',
+    CLAIM_TRAY_TUN: 'claim_tray_tun',
     RELEASE_TUN_TOGGLE: 'release_tun_toggle',
 } }));

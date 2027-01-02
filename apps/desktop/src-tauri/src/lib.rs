@@ -1066,6 +1066,7 @@ struct ReconstructGateGuard {
     app: tauri::AppHandle,
     recreation_ready: bool,
     teardown_timed_out: bool,
+    build_timed_out: bool,
 }
 
 impl Drop for ReconstructGateGuard {
@@ -1079,6 +1080,12 @@ impl Drop for ReconstructGateGuard {
             self.app
                 .try_state::<WebviewHealth>()
                 .map_or(ReconstructFinishAction::None, |health| {
+                    if self.build_timed_out {
+                        // Drop the gate but retain the queued show and hidden-startup
+                        // intent for the delayed native callback or next tray click.
+                        health.lock_lifecycle().reconstructing = false;
+                        return ReconstructFinishAction::None;
+                    }
                     health.lock_lifecycle().finish_reconstruct(
                         self.recreation_ready,
                         self.teardown_timed_out,
@@ -1467,6 +1474,7 @@ fn schedule_main_window_recreation_impl(
             app: app_handle.clone(),
             recreation_ready: false,
             teardown_timed_out: false,
+            build_timed_out: false,
         };
 
         // Double-check: another path may have already recreated a healthy replacement.
@@ -1554,14 +1562,16 @@ fn schedule_main_window_recreation_impl(
         }
 
         if let Some(err) = last_err {
+            gate.build_timed_out = err == BUILD_TIMEOUT;
             emit_error!(
                 System,
                 SYS_WINDOW_RECREATE_FAILED,
                 "Failed to recreate main window: {err}"
             );
             // `WindowEvent::Destroyed` delegated DNS restoration while reconstruction
-            // owned teardown. If no replacement window exists after terminal failure,
-            // restore saved DNS in the background (it yields if a window reappears).
+            // owned teardown. If no replacement window exists after terminal failure
+            // or a build timeout, restore saved DNS in the background (it yields if a
+            // window reappears, including one a timed-out build registers late).
             if app_handle.get_webview_window("main").is_none() {
                 crate::prism::spawn_runtime_dns_restore(&app_handle);
             }
@@ -1793,12 +1803,30 @@ async fn destroy_main_window_and_wait(app: &tauri::AppHandle) -> Result<(), Stri
     Ok(())
 }
 
+const BUILD_TIMEOUT: &str = "Main window build timed out";
+
 /// Dispatch `recreate_main_window` onto the main UI thread and await its result.
 async fn build_and_surface_main_window_on_ui(app: &tauri::AppHandle) -> Result<(), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let app_ui = app.clone();
     app.run_on_main_thread(move || {
-        let res = match recreate_main_window(&app_ui) {
+        // The UI queue can drain after the caller has already timed out.
+        if tx.is_closed() {
+            let retry = app_ui.try_state::<WebviewHealth>().is_some_and(|h| {
+                let lifecycle = h.lock_lifecycle();
+                lifecycle.pending_show_after_recreate && !lifecycle.reconstructing
+            });
+            if retry {
+                show_or_recreate_main_window(&app_ui);
+            }
+            return;
+        }
+        // A build that outlived an earlier timeout may already have registered
+        // `main`: adopt it instead of failing on the existing label.
+        let built = app_ui
+            .get_webview_window("main")
+            .map_or_else(|| recreate_main_window(&app_ui), Ok);
+        let res = match built {
             Ok(window) => {
                 let should_show = app_ui
                     .try_state::<WebviewHealth>()
@@ -1814,7 +1842,16 @@ async fn build_and_surface_main_window_on_ui(app: &tauri::AppHandle) -> Result<(
     })
     .map_err(|e| e.to_string())?;
 
-    rx.await
+    wait_for_ui_build(rx, std::time::Duration::from_secs(15)).await
+}
+
+async fn wait_for_ui_build(
+    rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    limit: std::time::Duration,
+) -> Result<(), String> {
+    tokio::time::timeout(limit, rx)
+        .await
+        .map_err(|_elapsed| BUILD_TIMEOUT.to_owned())?
         .map_err(|err| format!("Main thread dropped window recreation channel: {err}"))?
 }
 
@@ -1827,24 +1864,67 @@ const fn get_third_party_licenses() -> &'static str {
     include_str!("../THIRD-PARTY-LICENSES.txt")
 }
 
+// Only the renderer that owns this handoff may release it. A stale
+// completion from a destroyed window cannot cancel a replacement claim.
+static TRAY_OWNER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[tauri::command]
+fn claim_tray_tun(owner: String) -> bool {
+    // Windows uses the native admission ticket instead of the legacy flag.
+    if cfg!(windows) {
+        return true;
+    }
+    let mut current = TRAY_OWNER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if current.is_some() || !core_manager::try_acquire_tun_toggle() {
+        return false;
+    }
+    *current = Some(owner);
+    true
+}
+
+// The flag and its owner must change together under the same lock.
+#[allow(clippy::significant_drop_tightening)]
+fn clear_tray_owner(owner: Option<&str>) {
+    let mut current = TRAY_OWNER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if current.is_some() && (owner.is_none() || current.as_deref() == owner) {
+        *current = None;
+        core_manager::release_tun_toggle();
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-fn get_settings(state: tauri::State<SettingsState>) -> Settings {
-    state
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+fn release_tun_toggle(owner: String) {
+    clear_tray_owner(Some(&owner));
+}
+
+#[tauri::command]
+async fn get_settings(app: tauri::AppHandle) -> Result<Settings, String> {
+    tokio::task::spawn_blocking(move || {
+        app.state::<SettingsState>()
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 #[allow(clippy::significant_drop_tightening)]
-fn save_settings(
-    app: tauri::AppHandle,
-    state: tauri::State<SettingsState>,
-    settings: Settings,
-) -> Result<(), String> {
+async fn save_settings(app: tauri::AppHandle, settings: Settings) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || save_settings_blocking(&app, settings))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn save_settings_blocking(app: &tauri::AppHandle, settings: Settings) -> Result<(), String> {
     // The incoming snapshot's `mode` is never read here (it is replaced by the
     // authoritative value below), so validating it could only reject a save
     // without protecting anything: a hand-edited or legacy `settings.json`
@@ -1855,6 +1935,7 @@ fn save_settings(
     // Poison is recoverable: like `commit_settings`, this writer publishes its
     // snapshot only after `persist_settings` succeeds, so a panicked holder
     // cannot have left a half-edited value behind.
+    let state = app.state::<SettingsState>();
     let mut guard = state
         .0
         .lock()
@@ -1904,7 +1985,7 @@ fn save_settings(
     // leave memory holding settings that `settings.json` does not (and vice
     // versa). The lock is still held, so the ordering is also safe against
     // `switch_mode`'s persistence: no stale snapshot can land before this one.
-    persist_settings(&app, &snapshot)?;
+    persist_settings(app, &snapshot)?;
     *guard = next;
     drop(guard);
     if global_prefs_changed {
@@ -3118,8 +3199,17 @@ pub fn run() {
     let explicit_exit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let explicit_exit_run = Arc::clone(&explicit_exit);
 
-    let mut builder =
-        tauri::Builder::default().manage(ExplicitExitFlag(Arc::clone(&explicit_exit)));
+    let mut builder = tauri::Builder::default()
+        .manage(ExplicitExitFlag(Arc::clone(&explicit_exit)))
+        .on_page_load(|webview, payload| {
+            // A reloaded main renderer never runs the old page's release, so a
+            // tray TUN claim it held would block every later toggle.
+            if webview.label() == "main"
+                && payload.event() == tauri::webview::PageLoadEvent::Started
+            {
+                clear_tray_owner(None);
+            }
+        });
 
     #[cfg(desktop)]
     {
@@ -3313,6 +3403,7 @@ pub fn run() {
 
             // Initialize Prism Engine extension
             app.manage(prism::PrismState::new(app.handle()));
+            prism::start_rule_updates(app.handle().clone());
             kernel::prepared::native::startup::begin(app.handle(), settings_authoritative);
 
             // Start subscription auto-update scheduler (each sub has its own interval in metadata)
@@ -3367,11 +3458,15 @@ pub fn run() {
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     let settings_state = window.state::<SettingsState>();
-                    let (close_to_tray, lightweight_mode) = settings_state
-                        .0
-                        .lock()
-                        .map(|guard| (guard.close_to_tray, guard.lightweight_mode))
-                        .unwrap_or((true, false));
+                    let (close_to_tray, lightweight_mode) = match settings_state.0.try_lock() {
+                        Ok(guard) => (guard.close_to_tray, guard.lightweight_mode),
+                        Err(std::sync::TryLockError::Poisoned(error)) => {
+                            let guard = error.into_inner();
+                            (guard.close_to_tray, guard.lightweight_mode)
+                        }
+                        // Do not block the message pump on a concurrent disk write.
+                        Err(std::sync::TryLockError::WouldBlock) => (true, false),
+                    };
 
                     if close_to_tray {
                         api.prevent_close();
@@ -3391,20 +3486,23 @@ pub fn run() {
                             } else {
                                 None
                             };
-                            if window.destroy().is_err() {
-                                if is_main {
-                                    let should_show = window
-                                        .app_handle()
-                                        .try_state::<WebviewHealth>()
-                                        .is_some_and(|health| {
-                                            health.lock_lifecycle().abort_lightweight_destroy()
-                                        });
-                                    if should_show {
-                                        show_or_recreate_main_window(window.app_handle());
-                                    }
-                                }
-                            } else if let Some(seq) = destroy_seq {
+                            // Arm before dispatch: native teardown can stall inside destroy().
+                            if let Some(seq) = destroy_seq {
                                 spawn_lightweight_destroy_watchdog(window.app_handle(), seq);
+                            }
+                            if window.destroy().is_err() && is_main {
+                                let should_show = window
+                                    .app_handle()
+                                    .try_state::<WebviewHealth>()
+                                    .is_some_and(|health| {
+                                        let mut lifecycle = health.lock_lifecycle();
+                                        lifecycle.lightweight_destroying
+                                            && Some(lifecycle.lightweight_destroy_seq) == destroy_seq
+                                            && lifecycle.abort_lightweight_destroy()
+                                    });
+                                if should_show {
+                                    show_or_recreate_main_window(window.app_handle());
+                                }
                             }
                         } else {
                             let _ = window.hide();
@@ -3441,6 +3539,10 @@ pub fn run() {
                             );
                         }
                         notify_main_window_destroyed(app);
+                        // Release the destroyed renderer's tray claim even when a
+                        // replacement `main` registered first; it cannot claim
+                        // past a stale owner.
+                        clear_tray_owner(None);
                         if main_absent {
                             let outcome = app
                                 .try_state::<WebviewHealth>()
@@ -3779,7 +3881,8 @@ pub fn run() {
             tray::update_tray_toggle_states,
             // Core commands — full path required for generate_handler! macro (__cmd_ symbol resolution)
             core_manager::core::crypto::is_machine_key_persisted,
-            core_manager::core::tun_manager::release_tun_toggle,
+            claim_tray_tun,
+            release_tun_toggle,
             core_manager::core::core_log::read_core_log,
             // Global shortcut commands (rate-limited wrappers)
             rate_limited_register_shortcut,
@@ -3828,6 +3931,10 @@ pub fn run() {
             prism::rule_import_text,
             prism::rule_import_file,
             prism::rule_import_url,
+            prism::rule_subscribe,
+            prism::rule_refresh,
+            prism::rule_unsubscribe,
+            prism::rule_set_interval,
             prism::rule_group_list,
             prism::rule_group_create,
             prism::rule_group_rename,
@@ -4534,6 +4641,29 @@ mod tests {
             state.finish_reconstruct(true, false, Some(2)),
             ReconstructFinishAction::None
         );
+    }
+
+    #[test]
+    fn window_build_timeout_cancels_queued_work() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                assert!(super::wait_for_ui_build(rx, std::time::Duration::ZERO)
+                    .await
+                    .unwrap_err()
+                    .contains("timed out"));
+                assert!(tx.is_closed());
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tx.send(Ok(())).unwrap();
+                assert!(
+                    super::wait_for_ui_build(rx, std::time::Duration::from_secs(1))
+                        .await
+                        .is_ok()
+                );
+            });
     }
 
     #[test]
