@@ -272,6 +272,17 @@ async fn publish_rule_file(
     filename: String,
     content: String,
 ) -> Result<String, String> {
+    publish_rule_file_as(app, filename, content, false).await
+}
+
+/// `subscribed` marks the caller that just wrote this name's source record;
+/// any other new rule drops a record its name inherited.
+async fn publish_rule_file_as(
+    app: tauri::AppHandle,
+    filename: String,
+    content: String,
+    subscribed: bool,
+) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         let safe_content = sanitize_rule_yaml(&content)?;
         let _config = crate::prism::pipeline::RUN_CONFIG_LOCK
@@ -283,6 +294,9 @@ async fn publish_rule_file(
         let _files = lock_rule_files()?;
         if name_taken(&path)? {
             return Err(format!("Rule file '{filename}' already exists"));
+        }
+        if !subscribed {
+            subscriptions::forget_stale_source(&state.get_prism_workspace()?, &filename)?;
         }
         crate::core_manager::core::secure_io::write_file_secure_atomic(&path, &safe_content)?;
         super::host::invalidate_rule_insert_cache();
@@ -661,7 +675,8 @@ pub async fn rule_delete(state: State<'_, PrismState>, filename: String) -> Resu
                 },
             );
         }
-        let _ = std::fs::remove_file(subscriptions::metadata(&prism_dir, &safe));
+        // A record this leaves behind is dropped when a new rule takes the name.
+        let _ = std::fs::remove_file(subscriptions::metadata(&prism_dir, &identity.name));
         super::host::invalidate_rule_insert_cache();
         Ok(())
     })
@@ -690,18 +705,20 @@ pub async fn rule_rename(
         }
         let safe_new = ensure_prism_ext(&sanitize_filename(&new_filename)?);
         ensure_user_rule(&state, &safe_new)?;
-        if subscriptions::metadata(&prism_dir, &safe_old).exists() {
-            return Err("Unsubscribe before renaming a rule".into());
-        }
         let old_path = prism_dir.join(&safe_old);
         let new_path = prism_dir.join(&safe_new);
         let _files = lock_rule_files()?;
-
         if !old_path.exists() {
             return Err(format!("Rule file '{safe_old}' not found"));
         }
         let identity = RuleFileIdentity::resolve(&prism_dir, &safe_old)?;
+        // Checked under the rule-file lock that subscribing also takes, by the
+        // stored spelling the record is keyed on.
+        if subscriptions::metadata(&prism_dir, &identity.name).exists() {
+            return Err("Unsubscribe before renaming a rule".into());
+        }
         ensure_rule_rename_target(&prism_dir, &identity, &safe_new)?;
+        subscriptions::forget_stale_source(&prism_dir, &safe_new)?;
         let mut groups = super::types::read_groups(&prism_dir)?;
         for group in &mut groups.groups {
             for file in &mut group.files {

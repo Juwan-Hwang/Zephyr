@@ -1164,8 +1164,11 @@ function showFileContextMenu(e, file) {
         items.push(
             { label: t.ruleLibraryEditRule || 'Edit Rule', action: () => handleEditRule(file.filename) },
             { label: t.ruleLibraryViewChanges || 'View Impact on Config', action: () => handleViewChanges(file.filename) },
-            { label: t.ruleLibraryRenameRule || 'Rename', action: () => handleRenameRule(file.filename) },
         );
+        // A subscribed file keeps its name until its source URL is removed.
+        if (file.subscription_hours == null) {
+            items.push({ label: t.ruleLibraryRenameRule || 'Rename', action: () => handleRenameRule(file.filename) });
+        }
     }
     if (file.subscription_hours != null) {
         /** @param {string} command @param {number} [hours] */
@@ -1183,7 +1186,17 @@ function showFileContextMenu(e, file) {
                 items.push({ label: t.autoUpdateInterval + ' · ' + label, action: () => void update(COMMANDS.RULE_SET_INTERVAL, hours) });
             }
         }
-        items.push({ label: t.delete + ' URL', action: () => void update(COMMANDS.RULE_UNSUBSCRIBE) });
+        items.push({
+            label: t.ruleLibraryRemoveSource || 'Remove source URL',
+            action: async () => {
+                const confirmed = await showConfirmModal(
+                    `${t.ruleLibraryRemoveSource || 'Remove source URL'}: ${file.filename}`,
+                    t.ruleLibraryRemoveSourceConfirm || 'The rule file stays, but its source URL is removed and it can no longer be updated. Continue?',
+                    { danger: true, confirmText: t.delete || 'Delete' },
+                );
+                if (confirmed) await update(COMMANDS.RULE_UNSUBSCRIBE);
+            },
+        });
     }
     if (groups.length > 0) {
         items.push({ label: t.ruleLibraryMoveToGroup || 'Move to Group', action: () => handleMoveToGroup(file.filename) });
@@ -2421,8 +2434,8 @@ async function handleImportRules() {
                 <label class="flex items-center gap-2 text-xs">
                     ${escapeHtml(t.autoUpdateInterval)}
                     <select id="rl-subscribe-hours" class="form-control">
-                        <option value="-1">${escapeHtml(t.ruleLibraryImportUrl)}</option>
-                        <option value="0">${escapeHtml(t.ruleLibraryManual)}</option>
+                        <option value="-1">${escapeHtml(t.ruleLibraryImportOnce || 'Import once')}</option>
+                        <option value="0">${escapeHtml(t.ruleLibraryManualUpdates || 'Manual updates only')}</option>
                         <option value="12">${escapeHtml(t.autoUpdate12h)}</option>
                         <option value="24">${escapeHtml(t.autoUpdate1d)}</option>
                         <option value="72">${escapeHtml(t.autoUpdate3d)}</option>

@@ -56,6 +56,7 @@ diagnostics! {
     PRISM_SCRIPT_EXEC_FAILED = 3005 => "Prism script execution failed.",
     PRISM_SCRIPT_INFO = 3006 => "Prism script produced a diagnostic.",
     PRISM_SANDBOX_CHANGED = 3007 => "Prism sandbox permissions changed.",
+    PRISM_RULE_SUBSCRIPTION_SKIPPED = 3008 => "A rule subscription update was skipped.",
     CONFIG_SAVE_FAILED = 4001 => "Could not save the profile.",
     CONFIG_PARSE_FAILED = 4002 => "Could not parse the profile.",
     CONFIG_DELETE_FAILED = 4003 => "Could not delete the profile.",
