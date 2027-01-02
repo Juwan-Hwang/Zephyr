@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.2.0",
   "type": "module",
-  "packageManager": "pnpm@12.30.1",
+  "packageManager": "pnpm@12.31.0",
   "engines": {
     "node": "^22.13.0 || ^24.0.0 || >=26.0.0"
   },
@@ -20,7 +20,7 @@
     "prepare": "husky"
   },
   "devDependencies": {
-    "@cyclonedx/cdxgen": "12.9.3",
+    "@cyclonedx/cdxgen": "12.9.4",
     "@tauri-apps/cli": "2.13.1",
     "@unocss/cli": "^66.13.0",
     "@unocss/preset-wind4": "^66.13.0",
@@ -32,7 +32,7 @@
     "style-dictionary": "^5.8.0",
     "typescript": "^7.0.2",
     "unocss": "^66.13.0",
-    "vite": "8.4.4",
+    "vite": "8.4.6",
     "vitest": "5.1.2"
   }
 }
