@@ -55,6 +55,55 @@ impl<'a> InboundNames<'a> {
     }
 }
 
+// Two rules with one action match as one rule when they differ only in the
+// lists the ordered audit batches together: rule sets, or destination
+// domains and addresses, which sing-box matches as alternatives.
+type Entry = (String, Value);
+
+fn joined(pair: &[Value]) -> Option<Value> {
+    let [first, second] = pair else {
+        return None;
+    };
+    let lists = |rule: &Value| {
+        let (taken, rest): (Vec<Entry>, Vec<Entry>) = rule
+            .as_object()?
+            .clone()
+            .into_iter()
+            .partition(|(key, _)| key.as_str() == "rule_set" || alternative(key));
+        Some((rest.into_iter().collect::<serde_json::Map<_, _>>(), taken))
+    };
+    let (fields, mut merged) = lists(first)?;
+    let (others, more) = lists(second)?;
+    let sets = |items: &[Entry]| items.iter().any(|(key, _)| key == "rule_set");
+    if fields != others || merged.is_empty() || more.is_empty() || sets(&merged) != sets(&more) {
+        return None;
+    }
+    if sets(&merged) && (merged.len() != 1 || more.len() != 1) {
+        return None;
+    }
+    for (key, value) in more {
+        let extra = value.as_array()?;
+        if let Some((_, existing)) = merged.iter_mut().find(|(name, _)| *name == key) {
+            let list = existing.as_array_mut()?;
+            for item in extra {
+                if !list.contains(item) {
+                    list.push(item.clone());
+                }
+            }
+        } else {
+            merged.push((key, value));
+        }
+    }
+    let mut rule = fields;
+    for (key, value) in merged {
+        rule.insert(key, value);
+    }
+    Some(Value::Object(rule))
+}
+
+/// Single splits tried to expose a lookup boundary in merged rule sets.
+const MAX_SPLIT_ATTEMPTS: usize = 64;
+
 struct Condition<'a> {
     field: &'static str,
     operand: Value,
@@ -314,6 +363,7 @@ impl BoundRules {
         if !self.destination_ip.values().any(|ip| *ip) {
             return;
         }
+        self.split_rule_sets();
         let Ok(Ordered::MissingResolve { target, .. }) = self.ordered(None) else {
             return;
         };
@@ -331,6 +381,111 @@ impl BoundRules {
             rules.remove(target + offset);
         }
         rules.insert(target, resolve);
+        self.merge_rule_sets();
+    }
+
+    // Moving the lookup forward can leave two rules with the same action side
+    // by side, which the converter had kept apart only because the lookup sat
+    // between them. Rejoin a pair only when the ordered audit needs it.
+    fn merge_rule_sets(&mut self) {
+        if self.settled() {
+            return;
+        }
+        let count = self.rules().map_or(0, Vec::len);
+        let mut attempts = 0;
+        for index in 0..count.saturating_sub(1) {
+            let Some(pair) = self
+                .rules()
+                .and_then(|rules| rules.get(index..index + 2))
+                .map(<[Value]>::to_vec)
+            else {
+                return;
+            };
+            // Only joinable pairs count toward the limit.
+            let Some(merged) = joined(&pair) else {
+                continue;
+            };
+            attempts += 1;
+            if attempts > MAX_SPLIT_ATTEMPTS {
+                return;
+            }
+            if let Some(rules) = self.rules_mut() {
+                rules.splice(index..index + 2, [merged]);
+            }
+            if self.settled() {
+                return;
+            }
+            if let Some(rules) = self.rules_mut() {
+                rules.splice(index..=index, pair);
+            }
+        }
+    }
+
+    // The converter merges adjacent sets with the same target into one rule.
+    // A merged rule hides the batch boundary where the ordered audit wants a
+    // lookup. Matching a union of sets in order with one action is the same
+    // as matching it at once, so any split keeps the meaning. Keep the output
+    // when the audit already reaches a verdict it can act on; otherwise keep
+    // the first single split that does.
+    fn split_rule_sets(&mut self) {
+        if self.settled() {
+            return;
+        }
+        let Some(rules) = self.rules() else {
+            return;
+        };
+        let candidates: Vec<(usize, usize)> = rules
+            .iter()
+            .enumerate()
+            .flat_map(|(index, rule)| {
+                let count = rule
+                    .get("rule_set")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                (1..count).map(move |at| (index, at))
+            })
+            .take(MAX_SPLIT_ATTEMPTS)
+            .collect();
+        for (index, at) in candidates {
+            let Some(original) = self.rules().and_then(|rules| rules.get(index)).cloned() else {
+                return;
+            };
+            let Some(sets) = original.get("rule_set").and_then(Value::as_array) else {
+                continue;
+            };
+            let pieces = [sets.get(..at), sets.get(at..)].map(|slice| {
+                let mut copy = original.clone();
+                if let Some(slot) = copy.get_mut("rule_set") {
+                    *slot = Value::Array(slice.unwrap_or_default().to_vec());
+                }
+                copy
+            });
+            if let Some(rules) = self.rules_mut() {
+                rules.splice(index..=index, pieces);
+            }
+            if self.settled() {
+                return;
+            }
+            if let Some(rules) = self.rules_mut() {
+                rules.splice(index..=index + 1, [original]);
+            }
+        }
+    }
+
+    fn settled(&self) -> bool {
+        self.ordered(None).is_ok()
+    }
+
+    fn rules(&self) -> Option<&Vec<Value>> {
+        self.managed.0.output.pointer("/route/rules")?.as_array()
+    }
+
+    fn rules_mut(&mut self) -> Option<&mut Vec<Value>> {
+        self.managed
+            .0
+            .output
+            .pointer_mut("/route/rules")?
+            .as_array_mut()
     }
 
     // Run after provider resolution. The final audit rebuilds each batch
@@ -356,6 +511,25 @@ impl BoundRules {
     /// Compare the rules after the controller overrides. The caller must also
     /// audit listener-specific rules before the DNS interception boundary.
     pub fn audit_routes(&self) -> Result<Vec<RouteSpan>, RouteIssue> {
+        // Report everything in the user's numbering. A finding on the guard
+        // itself keeps MATCH's original position; the guard has no span.
+        let guard = self.managed.0.udp_guard;
+        let shift = |index: usize| index - usize::from(guard.is_some_and(|at| index > at));
+        let spans = self.audit_ordered().map_err(|mut issue| {
+            issue.source = shift(issue.source);
+            issue
+        })?;
+        Ok(spans
+            .into_iter()
+            .filter(|span| guard.is_none_or(|at| span.source != (at..at + 1)))
+            .map(|span| RouteSpan {
+                source: shift(span.source.start)..shift(span.source.end),
+                target: span.target,
+            })
+            .collect())
+    }
+
+    fn audit_ordered(&self) -> Result<Vec<RouteSpan>, RouteIssue> {
         match self.ordered(Some(Networks::collect(&self.managed.0.output)))? {
             Ordered::Verified(spans) => Ok(spans),
             Ordered::MissingResolve { source, .. } => Err(RouteIssue {

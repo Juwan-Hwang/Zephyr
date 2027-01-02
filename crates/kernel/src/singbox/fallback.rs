@@ -1,7 +1,10 @@
 //! Verify the effective terminal policy, including the special case where
 //! sing-box implements a rejecting MATCH with an unconditional last action.
 use super::{routes::Networks, rules::BoundRules};
-use crate::ImpactCode;
+use crate::{
+    render::{DiagKind, KernelDiagnostic, Severity},
+    ImpactCode,
+};
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
 
@@ -39,9 +42,9 @@ impl BoundRules {
             // Only an unconditional UDP decision can make a TCP-only final
             // safe. The ordered audit separately proves its exact delivery.
             if kind.trim().eq_ignore_ascii_case("network") {
-                if let Some((network, outbound)) = rest.split_once(',') {
-                    udp_handled |= network.trim().eq_ignore_ascii_case("udp")
-                        && networks.is_some_and(|set| set.accepts_udp(outbound.trim()));
+                if let Some((network, outbound)) = network_rule(rest) {
+                    udp_handled |= network.eq_ignore_ascii_case("udp")
+                        && networks.is_some_and(|set| set.accepts_udp(outbound));
                 }
             }
         }
@@ -88,7 +91,65 @@ impl BoundRules {
         if !udp_handled && networks.is_some_and(|set| !set.accepts_udp(target)) {
             return Err(ImpactCode::ProtectionLost);
         }
+        // A datagram-only outbound stays unproved as a terminal route.
+        if networks.is_some_and(|set| set.datagram_only(target)) {
+            return Err(ImpactCode::ProtectionLost);
+        }
         Ok(())
+    }
+}
+
+/// The network and target of a `NETWORK` rule, without a trailing
+/// `no-resolve`, which the converter accepts and ignores for it.
+fn network_rule(rest: &str) -> Option<(&str, &str)> {
+    let mut parts = rest.split(',').map(str::trim);
+    let network = parts.next()?;
+    let target = parts.next()?;
+    match parts.next() {
+        None => Some((network, target)),
+        Some(flag) if flag.eq_ignore_ascii_case("no-resolve") && parts.next().is_none() => {
+            Some((network, target))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Inserted right before a TCP-only MATCH. Mihomo also rejects these
+/// datagrams, so the rule keeps its meaning on the original kernel.
+pub(super) const UDP_GUARD: &str = "NETWORK,UDP,REJECT";
+
+/// Locate a MATCH whose target cannot carry UDP (TCP-only nodes, or a group
+/// that mixes them with UDP-capable nodes) when no earlier unconditional UDP
+/// rule decides datagrams first. Mihomo would send those datagrams directly.
+pub(super) fn udp_gap(source: &Yaml, output: &Value) -> Option<usize> {
+    let networks = Networks::collect(output);
+    let rules = source.get("rules")?.as_sequence()?;
+    for (index, item) in rules.iter().enumerate() {
+        let (raw, rest) = item.as_str()?.split_once(',')?;
+        let kind = raw.trim();
+        if kind.eq_ignore_ascii_case("match") || kind.eq_ignore_ascii_case("final") {
+            let target = rest.trim();
+            return (!rest.contains(',') && !networks.accepts_udp(target)).then_some(index);
+        }
+        if kind.eq_ignore_ascii_case("network") {
+            if let Some((network, outbound)) = network_rule(rest) {
+                if network.eq_ignore_ascii_case("udp") && networks.accepts_udp(outbound) {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The profile still renders. UDP stays blocked until the fallback can carry
+/// it: a UDP-capable node, or `udp: true` where the protocol allows it.
+pub(super) fn udp_guard_diagnostic() -> KernelDiagnostic {
+    KernelDiagnostic {
+        severity: Severity::Warning,
+        kind: DiagKind::Repaired,
+        location: "rule".to_owned(),
+        message: crate::render::UDP_FALLBACK_REJECTED.to_owned(),
     }
 }
 
@@ -218,5 +279,18 @@ impl ModePolicy {
                             self.allows(name) == list.iter().any(|v| v.as_str() == Some(name))
                         })
                 })
+    }
+}
+
+#[cfg(test)]
+mod network_rule_tests {
+    use super::network_rule;
+
+    #[test]
+    fn network_rules_ignore_only_a_trailing_no_resolve() {
+        assert_eq!(network_rule("UDP,DIRECT"), Some(("UDP", "DIRECT")));
+        assert_eq!(network_rule(" tcp , G , no-resolve"), Some(("tcp", "G")));
+        assert_eq!(network_rule("UDP,DIRECT,src"), None);
+        assert_eq!(network_rule("UDP"), None);
     }
 }
