@@ -155,7 +155,7 @@ pub async fn rule_subscribe(
     };
     let _guard = UPDATES.lock().await;
     let path = metadata(&state.get_prism_workspace()?, &filename);
-    let path = file_task(move || {
+    let published_path = file_task(move || {
         if path.exists() {
             return Err("Rule subscription already exists".into());
         }
@@ -165,7 +165,7 @@ pub async fn rule_subscribe(
     .await?;
     let result = publish_rule_file(state.app.clone(), filename, content).await;
     if result.is_err() {
-        let _ = tokio::fs::remove_file(path).await;
+        let _ = tokio::fs::remove_file(published_path).await;
     }
     result
 }
