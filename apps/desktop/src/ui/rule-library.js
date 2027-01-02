@@ -1177,13 +1177,13 @@ function showFileContextMenu(e, file) {
                 showNotification(file.filename, 'success');
             } catch (err) { showNotification(String(err), 'error'); }
         };
-        if (enabled) items.push({ label: t.updateNow, action: () => void update('rule_refresh') });
+        if (enabled) items.push({ label: t.updateNow, action: () => void update(COMMANDS.RULE_REFRESH) });
         for (const [hours, label] of /** @type {[number, string][]} */ ([[0, t.autoUpdateDisabled], [12, t.autoUpdate12h], [24, t.autoUpdate1d], [72, t.autoUpdate3d]])) {
             if (hours !== file.subscription_hours) {
-                items.push({ label: t.autoUpdateInterval + ' · ' + label, action: () => void update('rule_set_interval', hours) });
+                items.push({ label: t.autoUpdateInterval + ' · ' + label, action: () => void update(COMMANDS.RULE_SET_INTERVAL, hours) });
             }
         }
-        items.push({ label: t.delete + ' URL', action: () => void update('rule_unsubscribe') });
+        items.push({ label: t.delete + ' URL', action: () => void update(COMMANDS.RULE_UNSUBSCRIBE) });
     }
     if (groups.length > 0) {
         items.push({ label: t.ruleLibraryMoveToGroup || 'Move to Group', action: () => handleMoveToGroup(file.filename) });
@@ -2559,7 +2559,7 @@ contentArea.querySelector('#rl-import-url-paste-btn')?.addEventListener('click',
                     else if (importMode === 'file') createdFile = await invoke(COMMANDS.RULE_IMPORT_TEXT, { text: fileText, name });
                     else {
                         const hours = Number(/** @type {HTMLSelectElement|null} */ (contentArea.querySelector('#rl-subscribe-hours'))?.value ?? -1);
-                        createdFile = hours >= 0 ? await invoke('rule_subscribe', { url, name, hours }) : await invoke(COMMANDS.RULE_IMPORT_URL, { url, name });
+                        createdFile = hours >= 0 ? await invoke(COMMANDS.RULE_SUBSCRIBE, { url, name, hours }) : await invoke(COMMANDS.RULE_IMPORT_URL, { url, name });
                     }
 
                     close(null);

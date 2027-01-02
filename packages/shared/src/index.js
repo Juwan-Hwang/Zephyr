@@ -286,6 +286,10 @@ export const RULE = Object.freeze({
     // Rule import
     RULE_IMPORT_TEXT: "rule_import_text",
     RULE_IMPORT_FILE: "rule_import_file",
+    RULE_SUBSCRIBE: "rule_subscribe",
+    RULE_REFRESH: "rule_refresh",
+    RULE_UNSUBSCRIBE: "rule_unsubscribe",
+    RULE_SET_INTERVAL: "rule_set_interval",
     RULE_IMPORT_URL: "rule_import_url",
     // Group management
     RULE_GROUP_LIST: "rule_group_list",
