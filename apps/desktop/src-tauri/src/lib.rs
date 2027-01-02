@@ -3313,6 +3313,7 @@ pub fn run() {
 
             // Initialize Prism Engine extension
             app.manage(prism::PrismState::new(app.handle()));
+            prism::start_rule_updates(app.handle().clone());
             kernel::prepared::native::startup::begin(app.handle(), settings_authoritative);
 
             // Start subscription auto-update scheduler (each sub has its own interval in metadata)
@@ -3828,6 +3829,9 @@ pub fn run() {
             prism::rule_import_text,
             prism::rule_import_file,
             prism::rule_import_url,
+            prism::rule_subscribe,
+            prism::rule_refresh,
+            prism::rule_unsubscribe,
             prism::rule_group_list,
             prism::rule_group_create,
             prism::rule_group_rename,

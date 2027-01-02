@@ -2,6 +2,8 @@
 
 #![allow(clippy::needless_pass_by_value)]
 
+mod subscriptions;
+pub use subscriptions::*;
 use tauri::State;
 use unicode_normalization::UnicodeNormalization as _;
 
@@ -355,6 +357,7 @@ fn rule_list_blocking(
             format!("{}.disabled", file.filename)
         };
         let content = std::fs::read_to_string(prism_dir.join(filename)).unwrap_or_default();
+        file.subscribed = subscriptions::metadata(&prism_dir, &file.filename).is_file();
         file.rule_count = count_rules(&content);
         detect_source(&content).clone_into(&mut file.source);
     }
@@ -372,6 +375,7 @@ fn scan_rule_files(directory: &std::path::Path) -> Result<Vec<RuleFileInfo>, Str
         if base.ends_with(".prism.yaml") {
             files.push(RuleFileInfo {
                 filename: base.to_owned(),
+                subscribed: false,
                 rule_count: 0,
                 source: String::new(),
                 enabled,
@@ -657,6 +661,7 @@ pub async fn rule_delete(state: State<'_, PrismState>, filename: String) -> Resu
                 },
             );
         }
+        let _ = std::fs::remove_file(subscriptions::metadata(&prism_dir, &safe));
         super::host::invalidate_rule_insert_cache();
         Ok(())
     })
@@ -685,6 +690,9 @@ pub async fn rule_rename(
         }
         let safe_new = ensure_prism_ext(&sanitize_filename(&new_filename)?);
         ensure_user_rule(&state, &safe_new)?;
+        if subscriptions::metadata(&prism_dir, &safe_old).exists() {
+            return Err("Unsubscribe before renaming a rule".into());
+        }
         let old_path = prism_dir.join(&safe_old);
         let new_path = prism_dir.join(&safe_new);
         let _files = lock_rule_files()?;

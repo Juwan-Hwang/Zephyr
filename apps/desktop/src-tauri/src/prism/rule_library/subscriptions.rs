@@ -1,0 +1,302 @@
+use super::{
+    check_input_size, check_name_size, ensure_prism_ext, ensure_user_rule, fetch_url_content,
+    generated_rule_files, normalize_to_prism_yaml, publish_rule_file, resolve_rule_path,
+    resolve_rule_save_target, sanitize_filename, sanitize_rule_yaml, scan_rule_files,
+    update_rule_file, PrismState, State,
+};
+use crate::core_manager::core::crypto::{read_profile_file, write_profile_file};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::Manager as _;
+
+static UPDATES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Serialize, Deserialize)]
+struct Source {
+    url: String,
+    digest: String,
+    checked: u64,
+    hours: u64,
+}
+
+fn digest(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub(super) fn metadata(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!(".rule-{}.source", digest(name)))
+}
+
+fn save(path: &Path, source: &Source) -> Result<(), String> {
+    if !crate::core_manager::core::crypto::is_machine_key_persisted() {
+        return Err("Cannot protect the rule subscription URL".into());
+    }
+    let data = serde_json::to_string(source).map_err(|e| e.to_string())?;
+    write_profile_file(path, &data, true)
+}
+
+fn public_https(url: &str) -> Result<(), String> {
+    let (_, _, private) = zephyr_core::config::subscription::validate_subscription_url_basic(url)?;
+    if private || !url.starts_with("https://") {
+        return Err("Rule subscriptions require public HTTPS".into());
+    }
+    Ok(())
+}
+
+// Accept a list or a rule-only document. Never merge arbitrary remote config
+// fields (DNS, listeners, scripts, profile selectors) into a running profile.
+fn parse_rules(raw: &str) -> Result<String, String> {
+    check_input_size(raw, "Rules")?;
+    let mut doc: serde_yaml::Value =
+        serde_yaml::from_str(raw).map_err(|_error| "Invalid subscription YAML")?;
+    if doc.is_sequence() {
+        doc = serde_yaml::from_str(&normalize_to_prism_yaml(raw))
+            .map_err(|_error| "Invalid rule list")?;
+    }
+    let root = doc
+        .as_mapping()
+        .ok_or("Expected a rule list or rules document")?;
+    if !root
+        .keys()
+        .all(|k| matches!(k.as_str(), Some("rules" | "rule-providers")))
+    {
+        return Err("Unexpected subscription field".into());
+    }
+    if let Some(providers) = doc.get("rule-providers") {
+        for provider in providers.as_mapping().ok_or("Invalid providers")?.values() {
+            let map = provider.as_mapping().ok_or("Invalid rule provider")?;
+            if provider["type"].as_str() != Some("http")
+                || !map.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        Some("type" | "behavior" | "format" | "url" | "interval" | "path")
+                    )
+                })
+            {
+                return Err("Expected an HTTP rule provider".into());
+            }
+            public_https(provider["url"].as_str().ok_or("Missing provider URL")?)?;
+        }
+    }
+    let rules = doc.get("rules").ok_or("Missing rules")?;
+    let list = if let Some(map) = rules.as_mapping() {
+        if map.len() != 1
+            || !map
+                .keys()
+                .all(|k| matches!(k.as_str(), Some("$append" | "$prepend" | "$override")))
+        {
+            return Err("Invalid rule operation".into());
+        }
+        map.values().next().and_then(serde_yaml::Value::as_sequence)
+    } else {
+        rules.as_sequence()
+    }
+    .ok_or("Missing rule list")?;
+    if list.is_empty()
+        || !list.iter().all(|r| {
+            r.as_str()
+                .is_some_and(|v| v.contains(',') && !v.contains(['\n', '\r']))
+        })
+    {
+        return Err("Invalid or empty rule list".into());
+    }
+    if rules.is_sequence() {
+        let replacement = serde_yaml::to_value(serde_json::json!({"$override":list}))
+            .map_err(|e| e.to_string())?;
+        *doc.get_mut("rules").ok_or("Missing rules")? = replacement;
+    }
+    sanitize_rule_yaml(&serde_yaml::to_string(&doc).map_err(|e| e.to_string())?)
+}
+
+async fn download(state: &PrismState, url: &str) -> Result<String, String> {
+    public_https(url)?;
+    let raw = fetch_url_content(url, &state.app)
+        .await
+        .map_err(|_error| "Rule subscription download failed")?;
+    parse_rules(&raw)
+}
+
+#[tauri::command]
+pub async fn rule_subscribe(
+    state: State<'_, PrismState>,
+    url: String,
+    name: String,
+    hours: u64,
+) -> Result<String, String> {
+    check_name_size(&name, "Rule name")?;
+    if !matches!(hours, 12 | 24 | 72) {
+        return Err("Unsupported update interval".into());
+    }
+    state.check_rate_limit("rule_import_url")?;
+    let filename = ensure_prism_ext(&sanitize_filename(&name)?);
+    let content = download(&state, &url).await?;
+    let source = Source {
+        url,
+        hours,
+        digest: digest(&content),
+        checked: now(),
+    };
+    let _guard = UPDATES.lock().await;
+    let path = metadata(&state.get_prism_workspace()?, &filename);
+    if path.exists() {
+        return Err("Rule subscription already exists".into());
+    }
+    save(&path, &source)?;
+    let result = publish_rule_file(state.app.clone(), filename, content).await;
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn rule_unsubscribe(
+    state: State<'_, PrismState>,
+    filename: String,
+) -> Result<(), String> {
+    let _guard = UPDATES.lock().await;
+    let dir = state.get_prism_workspace()?;
+    resolve_rule_path(&dir, &filename)?;
+    std::fs::remove_file(metadata(&dir, &filename)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn rule_refresh(state: State<'_, PrismState>, filename: String) -> Result<(), String> {
+    state.check_rate_limit("rule_import_url")?;
+    refresh(&state, &filename, true).await
+}
+
+const fn due(source: &Source, time: u64) -> bool {
+    source.checked > time
+        || time.saturating_sub(source.checked) >= source.hours.saturating_mul(3600)
+}
+
+async fn refresh(state: &PrismState, name: &str, manual: bool) -> Result<(), String> {
+    let _guard = UPDATES.lock().await;
+    let dir = state.get_prism_workspace()?;
+    let path = resolve_rule_path(&dir, name)?;
+    let meta = metadata(&dir, name);
+    let mut source: Source = serde_json::from_str(&read_profile_file(&meta)?)
+        .map_err(|_error| "Invalid rule subscription")?;
+    if !matches!(source.hours, 12 | 24 | 72) {
+        return Err("Invalid interval".into());
+    }
+    if !manual && !due(&source, now()) {
+        return Ok(());
+    }
+    if path.is_symlink() || meta.is_symlink() {
+        return Err("Invalid subscription link".into());
+    }
+    let before = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    if digest(&before) != source.digest {
+        return Err("RULE_FILE_CHANGED: Local changes preserved".into());
+    }
+    let next = download(state, &source.url).await?;
+    if !meta.exists() {
+        return Err("Subscription removed".into());
+    }
+    if next != before {
+        let write = |from: String, to: String| {
+            let app = state.app.clone();
+            let filename = name.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let _lock = crate::prism::pipeline::RUN_CONFIG_LOCK
+                    .lock()
+                    .map_err(|_error| "Config lock failed")?;
+                let state = app.state::<PrismState>();
+                let dir = state.get_prism_workspace()?;
+                ensure_user_rule(&state, &filename)?;
+                let path = resolve_rule_path(&dir, &filename)?;
+                let target = resolve_rule_save_target(&path, &dir, &generated_rule_files(&state)?)?;
+                update_rule_file(&target, &to, Some(&from))?;
+                crate::prism::host::invalidate_rule_insert_cache();
+                Ok::<(), String>(())
+            })
+        };
+        write(before.clone(), next.clone())
+            .await
+            .map_err(|e| e.to_string())??;
+        let applied = state.apply_internal(None, false).await;
+        if !applied.is_ok_and(|(status, _)| status.is_success()) {
+            write(next, before).await.map_err(|e| e.to_string())??;
+            state
+                .apply_internal(None, false)
+                .await
+                .map_err(|_error| "Previous file restored, reload failed")?;
+            return Err("Rule reload not confirmed. Previous file restored".into());
+        }
+        source.digest = digest(&next);
+    }
+    source.checked = now();
+    if meta.exists() {
+        save(&meta, &source)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn start_rule_updates(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            let state = app.state::<PrismState>();
+            if let Ok(dir) = state.get_prism_workspace() {
+                if let Ok(files) = scan_rule_files(&dir) {
+                    for file in files {
+                        if file.enabled
+                            && metadata(&dir, &file.filename).is_file()
+                            && refresh(&state, &file.filename, false).await.is_err()
+                        {
+                            crate::emit_warn!(Prism, PRISM_APPLY_FAILED,
+                                "Rule subscription refresh skipped. Check connectivity and local edits.");
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(900)).await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rule_subscription_rejects_invalid_or_unrelated_fields() {
+        for raw in [
+            "rules: []",
+            "rules: [broken]",
+            "dns: {}\nrules: ['MATCH,DIRECT']",
+            "<html>error</html>",
+            "rule-providers: {x: {type: file}}\nrules: ['MATCH,DIRECT']",
+        ] {
+            assert!(parse_rules(raw).is_err());
+        }
+        assert!(public_https("http://example.org/a").is_err());
+        assert!(public_https("https://127.0.0.1/a").is_err());
+    }
+    #[test]
+    fn rule_subscription_preserves_order_and_intervals() {
+        let parsed = parse_rules("rules:\n  - DOMAIN,example.org,DIRECT\n  - MATCH,Proxy").unwrap();
+        assert!(parsed.contains("$override"));
+        assert!(parsed.find("example.org") < parsed.find("MATCH"));
+        let source = Source {
+            checked: 10,
+            hours: 12,
+            url: String::new(),
+            digest: digest(&parsed),
+        };
+        assert!(!due(&source, 43209));
+        assert!(due(&source, 43210));
+        assert!(due(&source, 1));
+        assert_ne!(source.digest, digest("local edit"));
+    }
+}
