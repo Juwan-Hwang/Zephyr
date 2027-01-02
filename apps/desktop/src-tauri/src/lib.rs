@@ -1880,6 +1880,8 @@ fn claim_tray_tun(owner: String) -> bool {
     true
 }
 
+// The flag and its owner must change together under the same lock.
+#[allow(clippy::significant_drop_tightening)]
 fn clear_tray_owner(owner: Option<&str>) {
     let mut current = TRAY_OWNER
         .lock()
