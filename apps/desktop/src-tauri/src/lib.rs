@@ -1568,12 +1568,10 @@ fn schedule_main_window_recreation_impl(
                 SYS_WINDOW_RECREATE_FAILED,
                 "Failed to recreate main window: {err}"
             );
-            if gate.build_timed_out {
-                return;
-            }
             // `WindowEvent::Destroyed` delegated DNS restoration while reconstruction
-            // owned teardown. If no replacement window exists after terminal failure,
-            // restore saved DNS in the background (it yields if a window reappears).
+            // owned teardown. If no replacement window exists after terminal failure
+            // or a build timeout, restore saved DNS in the background (it yields if a
+            // window reappears, including one a timed-out build registers late).
             if app_handle.get_webview_window("main").is_none() {
                 crate::prism::spawn_runtime_dns_restore(&app_handle);
             }
@@ -1823,7 +1821,12 @@ async fn build_and_surface_main_window_on_ui(app: &tauri::AppHandle) -> Result<(
             }
             return;
         }
-        let res = match recreate_main_window(&app_ui) {
+        // A build that outlived an earlier timeout may already have registered
+        // `main`: adopt it instead of failing on the existing label.
+        let built = app_ui
+            .get_webview_window("main")
+            .map_or_else(|| recreate_main_window(&app_ui), Ok);
+        let res = match built {
             Ok(window) => {
                 let should_show = app_ui
                     .try_state::<WebviewHealth>()
@@ -1867,9 +1870,10 @@ static TRAY_OWNER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None
 
 #[tauri::command]
 fn claim_tray_tun(owner: String) -> bool {
+    // Windows uses the native admission ticket instead of the legacy flag.
     if cfg!(windows) {
         return true;
-    } // Windows uses the native admission ticket.
+    }
     let mut current = TRAY_OWNER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1899,7 +1903,6 @@ fn release_tun_toggle(owner: String) {
 }
 
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
 async fn get_settings(app: tauri::AppHandle) -> Result<Settings, String> {
     tokio::task::spawn_blocking(move || {
         app.state::<SettingsState>()
@@ -3196,8 +3199,17 @@ pub fn run() {
     let explicit_exit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let explicit_exit_run = Arc::clone(&explicit_exit);
 
-    let mut builder =
-        tauri::Builder::default().manage(ExplicitExitFlag(Arc::clone(&explicit_exit)));
+    let mut builder = tauri::Builder::default()
+        .manage(ExplicitExitFlag(Arc::clone(&explicit_exit)))
+        .on_page_load(|webview, payload| {
+            // A reloaded main renderer never runs the old page's release, so a
+            // tray TUN claim it held would block every later toggle.
+            if webview.label() == "main"
+                && payload.event() == tauri::webview::PageLoadEvent::Started
+            {
+                clear_tray_owner(None);
+            }
+        });
 
     #[cfg(desktop)]
     {
@@ -3446,13 +3458,13 @@ pub fn run() {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     let settings_state = window.state::<SettingsState>();
                     let (close_to_tray, lightweight_mode) = match settings_state.0.try_lock() {
-                        Ok(guard) => (guard.close_to_tray,guard.lightweight_mode),
+                        Ok(guard) => (guard.close_to_tray, guard.lightweight_mode),
                         Err(std::sync::TryLockError::Poisoned(error)) => {
-                            let guard=error.into_inner();
-                            (guard.close_to_tray,guard.lightweight_mode)
+                            let guard = error.into_inner();
+                            (guard.close_to_tray, guard.lightweight_mode)
                         }
                         // Do not block the message pump on a concurrent disk write.
-                        Err(std::sync::TryLockError::WouldBlock) => (true,false),
+                        Err(std::sync::TryLockError::WouldBlock) => (true, false),
                     };
 
                     if close_to_tray {
@@ -3526,8 +3538,11 @@ pub fn run() {
                             );
                         }
                         notify_main_window_destroyed(app);
+                        // Release the destroyed renderer's tray claim even when a
+                        // replacement `main` registered first; it cannot claim
+                        // past a stale owner.
+                        clear_tray_owner(None);
                         if main_absent {
-                            clear_tray_owner(None);
                             let outcome = app
                                 .try_state::<WebviewHealth>()
                                 .map_or(DestroyOutcome::NormalTeardown, |health| {

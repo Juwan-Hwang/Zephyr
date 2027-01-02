@@ -236,8 +236,9 @@ const WATCHDOG_MAX_EXITED_RECOVERIES_PER_GEN: u8 = 2;
 #[derive(Debug, Default)]
 struct WatchdogTracker {
     tracked_identity: Option<(u64, u32, u64)>,
-    /// Total consecutive ticks where host main HWND hung alongside an unhealthy browser.
+    /// Consecutive ticks where the host main HWND missed its probe, whatever the browser state.
     host_timeouts: u32,
+    /// Total consecutive ticks where host main HWND hung alongside an unhealthy browser.
     main_hang_streak: u32,
     /// Consecutive ticks where host main HWND hung AND browser was confirmed all-threads-suspended.
     main_suspended_hang_streak: u32,
@@ -980,7 +981,7 @@ fn run_watchdog_loop(app: &AppHandle) {
                     // A host timeout alone never warrants killing WebView2.
                     crate::emit_warn!(
                         System,
-                        SYS_WEBVIEW_BROWSER_FROZEN,
+                        SYS_WEBVIEW_HOST_UNRESPONSIVE,
                         "Host window repeatedly missed UI probes (generation {})",
                         tracked.generation
                     );

@@ -108,6 +108,7 @@ diagnostics! {
     SYS_LINK_TOO_LONG = 6032 => "Subscription URL exceeds the length limit.",
     SYS_LINK_NOT_HTTP = 6033 => "Subscription URL must use HTTP or HTTPS.",
     SYS_LINK_USER_INFO = 6034 => "Subscription URL must not include credentials.",
+    SYS_WEBVIEW_HOST_UNRESPONSIVE = 6035 => "The main window stopped answering system messages.",
     UPDATE_CHECK_FAILED = 7001 => "Could not check for updates.",
     UPDATE_DOWNLOAD_FAILED = 7002 => "Update download failed.",
     UPDATE_LOCK_FAILED = 7003 => "Update state is unavailable.",
