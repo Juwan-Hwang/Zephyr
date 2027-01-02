@@ -1178,8 +1178,11 @@ function showFileContextMenu(e, file) {
             } catch (err) { showNotification(String(err), 'error'); }
         };
         if (enabled) items.push({ label: t.updateNow, action: () => void update('rule_refresh') });
-        const nextHours = file.subscription_hours === 0 ? 24 : 0;
-        items.push({ label: t.autoUpdateInterval + ' · ' + (nextHours ? t.autoUpdate1d : t.autoUpdateDisabled), action: () => void update('rule_set_interval', nextHours) });
+        for (const [hours, label] of /** @type {[number, string][]} */ ([[0, t.autoUpdateDisabled], [12, t.autoUpdate12h], [24, t.autoUpdate1d], [72, t.autoUpdate3d]])) {
+            if (hours !== file.subscription_hours) {
+                items.push({ label: t.autoUpdateInterval + ' · ' + label, action: () => void update('rule_set_interval', hours) });
+            }
+        }
         items.push({ label: t.delete + ' URL', action: () => void update('rule_unsubscribe') });
     }
     if (groups.length > 0) {

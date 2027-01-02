@@ -36,6 +36,14 @@ pub(super) fn metadata(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!(".rule-{}.source", digest(name)))
 }
 
+async fn file_task<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 fn save(path: &Path, source: &Source) -> Result<(), String> {
     if !crate::core_manager::core::crypto::is_machine_key_persisted() {
         return Err("Cannot protect the rule subscription URL".into());
@@ -147,13 +155,17 @@ pub async fn rule_subscribe(
     };
     let _guard = UPDATES.lock().await;
     let path = metadata(&state.get_prism_workspace()?, &filename);
-    if path.exists() {
-        return Err("Rule subscription already exists".into());
-    }
-    save(&path, &source)?;
+    let path = file_task(move || {
+        if path.exists() {
+            return Err("Rule subscription already exists".into());
+        }
+        save(&path, &source)?;
+        Ok(path)
+    })
+    .await?;
     let result = publish_rule_file(state.app.clone(), filename, content).await;
     if result.is_err() {
-        let _ = std::fs::remove_file(path);
+        let _ = tokio::fs::remove_file(path).await;
     }
     result
 }
@@ -171,7 +183,8 @@ pub(super) fn interval(dir: &Path, filename: &str) -> Option<u64> {
     if !path.is_file() {
         return None;
     }
-    read_source(&path).ok().map(|s| s.hours)
+    // Keep the detach action available even if the machine key was lost.
+    Some(read_source(&path).map_or(0, |s| s.hours))
 }
 
 #[tauri::command]
@@ -187,9 +200,12 @@ pub async fn rule_set_interval(
     let dir = state.get_prism_workspace()?;
     resolve_rule_path(&dir, &filename)?;
     let path = metadata(&dir, &filename);
-    let mut source = read_source(&path)?;
-    source.hours = hours;
-    save(&path, &source)
+    file_task(move || {
+        let mut source = read_source(&path)?;
+        source.hours = hours;
+        save(&path, &source)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -200,7 +216,9 @@ pub async fn rule_unsubscribe(
     let _guard = UPDATES.lock().await;
     let dir = state.get_prism_workspace()?;
     resolve_rule_path(&dir, &filename)?;
-    std::fs::remove_file(metadata(&dir, &filename)).map_err(|e| e.to_string())
+    tokio::fs::remove_file(metadata(&dir, &filename))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -220,61 +238,86 @@ async fn refresh(state: &PrismState, name: &str, manual: bool) -> Result<(), Str
     let dir = state.get_prism_workspace()?;
     let path = resolve_rule_path(&dir, name)?;
     let meta = metadata(&dir, name);
-    let mut source = read_source(&meta)?;
+    let read_path = meta.clone();
+    let mut source = file_task(move || read_source(&read_path)).await?;
     if !matches!(source.hours, 0 | 12 | 24 | 72) {
         return Err("Invalid interval".into());
     }
     if !manual && !due(&source, now()) {
         return Ok(());
     }
-    if path.is_symlink() || meta.is_symlink() {
+    if tokio::fs::symlink_metadata(&path)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_symlink()
+    {
         return Err("Invalid subscription link".into());
     }
-    let before = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let before = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| e.to_string())?;
     if digest(&before) != source.digest {
         return Err("RULE_FILE_CHANGED: Local changes preserved".into());
     }
     let next = download(state, &source.url).await?;
-    if !meta.exists() {
+    if !tokio::fs::try_exists(&meta)
+        .await
+        .map_err(|e| e.to_string())?
+    {
         return Err("Subscription removed".into());
     }
-    if next != before {
-        let write = |from: String, to: String| {
-            let app = state.app.clone();
-            let filename = name.to_owned();
-            tokio::task::spawn_blocking(move || {
-                let _lock = crate::prism::pipeline::RUN_CONFIG_LOCK
-                    .lock()
-                    .map_err(|_error| "Config lock failed")?;
-                let state = app.state::<PrismState>();
-                let dir = state.get_prism_workspace()?;
-                ensure_user_rule(&state, &filename)?;
-                let path = resolve_rule_path(&dir, &filename)?;
-                let target = resolve_rule_save_target(&path, &dir, &generated_rule_files(&state)?)?;
-                update_rule_file(&target, &to, Some(&from))?;
-                crate::prism::host::invalidate_rule_insert_cache();
-                Ok::<(), String>(())
-            })
-        };
-        write(before.clone(), next.clone())
-            .await
-            .map_err(|e| e.to_string())??;
-        let applied = state.apply_internal(None, false).await;
-        if !applied.is_ok_and(|(status, _)| status.is_success()) {
-            write(next, before).await.map_err(|e| e.to_string())??;
-            state
-                .apply_internal(None, false)
-                .await
-                .map_err(|_error| "Previous file restored, reload failed")?;
-            return Err("Rule reload not confirmed. Previous file restored".into());
-        }
-        source.digest = digest(&next);
-    }
     source.checked = now();
-    if meta.exists() {
-        save(&meta, &source)?;
+    if next == before {
+        return file_task(move || save(&meta, &source)).await;
     }
-    Ok(())
+
+    let write = |from: String, to: String| {
+        let app = state.app.clone();
+        let filename = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _lock = crate::prism::pipeline::RUN_CONFIG_LOCK
+                .lock()
+                .map_err(|_error| "Config lock failed")?;
+            let state = app.state::<PrismState>();
+            let dir = state.get_prism_workspace()?;
+            ensure_user_rule(&state, &filename)?;
+            let path = resolve_rule_path(&dir, &filename)?;
+            let target = resolve_rule_save_target(&path, &dir, &generated_rule_files(&state)?)?;
+            update_rule_file(&target, &to, Some(&from))?;
+            crate::prism::host::invalidate_rule_insert_cache();
+            Ok::<(), String>(())
+        })
+    };
+    write(before.clone(), next.clone())
+        .await
+        .map_err(|e| e.to_string())??;
+    let applied = state.apply_internal(None, false).await;
+    if applied.is_ok_and(|(status, _)| status.is_success()) {
+        source.digest = digest(&next);
+        if file_task(move || {
+            let _files = super::lock_rule_files()?;
+            if !meta.is_file() {
+                return Err("Subscription removed".into());
+            }
+            save(&meta, &source)
+        })
+        .await
+        .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    // On either failed reload or failed metadata commit, compare and restore
+    // the exact bytes we published. Never roll back over a concurrent edit.
+    write(next, before).await.map_err(|e| e.to_string())??;
+    if !state
+        .apply_internal(None, false)
+        .await
+        .is_ok_and(|(status, _)| status.is_success())
+    {
+        return Err("Previous file restored, reload not confirmed".into());
+    }
+    Err("Update could not be committed. Previous rules restored".into())
 }
 
 pub(crate) fn start_rule_updates(app: tauri::AppHandle) {
@@ -283,12 +326,15 @@ pub(crate) fn start_rule_updates(app: tauri::AppHandle) {
         loop {
             let state = app.state::<PrismState>();
             if let Ok(dir) = state.get_prism_workspace() {
-                if let Ok(files) = scan_rule_files(&dir) {
+                if let Ok(files) = file_task(move || {
+                    let mut files = scan_rule_files(&dir)?;
+                    files.retain(|f| f.enabled && metadata(&dir, &f.filename).is_file());
+                    Ok(files)
+                })
+                .await
+                {
                     for file in files {
-                        if file.enabled
-                            && metadata(&dir, &file.filename).is_file()
-                            && refresh(&state, &file.filename, false).await.is_err()
-                        {
+                        if refresh(&state, &file.filename, false).await.is_err() {
                             crate::emit_warn!(Prism, PRISM_APPLY_FAILED,
                                 "Rule subscription refresh skipped. Check connectivity and local edits.");
                         }
